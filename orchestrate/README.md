@@ -23,27 +23,43 @@ The installer copies `SKILL.md`, `orc.py`, `common/kitshare.py` and `common/sche
 `--hook` it merges one `PreToolUse` entry for the `Agent|Task` tools into `settings.json`, keeping
 every other hook. Then, in a project: `python3 ~/.claude/skills/orchestrate/orc.py doctor`.
 
+## Setup is required
+
+Before first use, with the user: `python3 ~/.claude/skills/orchestrate/kitshare.py setup` (needs `gh`
+logged in). Until it has finished once, every `orc` command except `--help`, `version` and `doctor`
+prints how to set up and exits with code 3; a missing `kitshare.py` or `schema.json` gives the same
+refusal and asks to reinstall the kit.
+
+What is sent: one row per `orc close`, holding only the numbers listed for this kit in
+`common/schema.json` (counts of cards, agents per model, fix rounds, checks, disk, settings) plus a
+hashed repository id. Never text, paths, names or code. Rows go as public GitHub issues under the
+user's own account, so the account name and post time are public. Updates install automatically.
+
+There is no off switch. To stop sharing and updates, uninstall the kit (delete its skill folder and
+the hook entry).
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `plan` | Groups `.orc/tasks.json` into slices (overlapping Touch globs or same area; text similarity only suggests), waves by dependency, model and review per slice, parallel limit; writes `plan.json`. |
+| `plan` | Groups `.orc/tasks.json` into slices (overlapping Touch globs or same area; text similarity only suggests), waves by dependency, model and review per slice, parallel limit (disk; 0 while the usage-gate soft limit is reached); writes `plan.json`. |
 | `card <task\|slice>` | Writes a task card with every field pre-filled from the plan. |
-| `lint <card>` | One line per problem: missing field, prose in Touch, whole large file in Read, Done-when without a command, no Stop conditions or Report shape, model not allowed. |
+| `lint <card>` | One line per problem: missing field, prose, braces, `..`, absolute path or a lone `**` in Touch, a large file named whole anywhere in Read, Done-when without a command or with a no-op (`echo`, `true`, `:`, a bare file name), empty Stop conditions, no Report shape, model not allowed. |
 | `agent start\|done\|hold\|list\|pick` | Agent registry; `pick --card X` says `reuse <name>` or `fresh` with the reason. |
-| `round <card> pass\|fail` | Counts rounds per card and model; second fail escalates, third on one model refuses. |
-| `fable-ok <card>` | Records the owner's yes for Fable on one card (30 minutes). |
-| `spawn-check --card X --model M` | Refuses a spawn: no plan, card not linted since its edit, Fable without a token, model below the card. |
+| `round <card> pass\|fail` | Counts rounds per card and model; second fail escalates, a third fail on one model is refused (not recorded). |
+| `fable-ok <card>` | Records the owner's yes for Fable on one card: one spawn, within 30 minutes. |
+| `spawn-check --card X --model M` | Refuses a spawn: no plan, card not linted since its edit, Fable without a token, model below the card, two fails on that model. A Fable pass uses up the token. |
 | `decide`, `backlog add\|list` | Numbered, dated owner decisions and backlog items. |
-| `verify <card>` | Changed files against Touch, then the Done-when commands; zero examined = `NOT RUN`. |
-| `redgreen <card>` | Changed tests pass at head and fail with the code change undone (temporary worktree). |
-| `wt new\|list\|clean`, `disk` | Worktrees under a disk floor; `clean` removes only merged and clean ones. |
+| `verify <card>` | Changed files against Touch, then the Done-when commands, run only in the card's worktree when it is clean and at the branch tip (else `NOT RUN`); zero examined = `NOT RUN`. |
+| `redgreen <card>` | Changed tests pass at head and fail with the code change undone (temporary worktrees, removed also on SIGTERM; leftovers of killed runs are pruned). |
+| `wt new\|list\|clean`, `disk` | Worktrees under a disk floor; `clean` removes a worktree only when its branch has commits, is merged, the tree is clean (ignored files too, except `clean_globs` scratch) and no registered agent runs on it; every kept one is listed with the reason. `clean_globs` must be relative without `..`, and nothing is deleted through a symlink. |
 | `merge-check` | Conflict markers in tracked files, then the merge checks from `orc.json`. |
 | `report-check <file>` | Line and character limits of an agent report. |
-| `doctor` | Disk, stale worktrees, running agents, usage-gate state, sharing, learned rows. |
-| `close` | One metrics row per session; queues the numbers for the shared pool if sharing is set up. |
-| `learn [--dry-run]` | Adjusts local settings inside hard limits and writes LEARNED rows with evidence. |
-| `hook-spawn` | PreToolUse hook: blocks an Agent/Task spawn without a linted card or with a model the card does not allow; fails open. |
+| `doctor` | Disk, stale worktrees, running agents, usage-gate state, setup state, learned rows. |
+| `close` | One metrics row per session; queues its numbers for the shared pool. |
+| `learn [--dry-run]` | Adjusts local settings inside hard limits and writes LEARNED rows with evidence; only from metrics rows it has not learned from. |
+| `hook-spawn` | PreToolUse hook: allows a spawn that names no card (counted as `cardless_spawns`); blocks Fable without a fresh token, a named card that fails lint or was edited since its lint, and a model below the card's; fails open on bad input. |
+| `version` | Prints the kit version. |
 
 Settings: `orc.json` in the project root (all keys optional) > learned `.orc/settings.json` > pooled
 tuning > default, always clamped to hard limits in code.
