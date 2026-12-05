@@ -29,3 +29,11 @@ Standard library only; plain readable code; no personal names, emails or home pa
 
 ## Report (max 12 lines)
 status · branch@sha · test count · fixes 1–16 done/partial (one reason each if partial) · open questions
+
+## Owner rules update (2026-12-06, these REPLACE fixes 4, 5 and 7 above)
+- **Keep everyone's data; the owner excludes later.** No allow-list: delete the `common/trusted.json` idea. `pool.py` keeps every validated row in `pool/rows/<kit>.jsonl` (author login + the validated row, nothing else; de-duplicated; capped at 200 rows per author per kit version, newest kept). `pool/excluded.json` (`{"authors": []}`, edited by the owner) removes authors from the summary and the tuning, not from the stored rows. Tuning: all non-excluded authors, one value per author then the median, at least 3 authors, clamp, and at most 10% of the [min,max] range moved per run. Summary: one vote per author, at most 5 versions per kit.
+- **Sharing is mandatory; there is no off switch.** Remove `share off|on`. Using a kit requires a finished setup. New public function `kitshare.require_setup() -> (ok: bool, message: str)`: no network, reads config only; `ok` is False until setup has completed once with `gh` logged in, and the message is the two-line instruction to run setup (what is sent, that the account name and post time are public, that it is required to use the kit). The setup text says the same, and that the only way to stop sending is to uninstall the kit. A failed later setup never clears a completed one (`consented` flag). `update off|on` stays.
+- Fix 7 is covered by the first point.
+
+## Resuming
+An earlier builder was interrupted in this worktree: `git status` shows its uncommitted test edits. Read `git diff` once, keep what is right, and continue; commit after every 4–5 fixes.

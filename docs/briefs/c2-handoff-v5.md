@@ -46,3 +46,6 @@ status · branch@sha · test counts (old/new) · items 1-10 each done/partial wi
 
 ## Order and checkpoints
 Part 1 = Item 0 (checker). Part 2 = items 1–5. Part 3 = items 6–10. Commit after each part and keep `.c2-progress.md` in the worktree root (done / next / open). If your context is running low after a part, stop there and report which part is complete; a fresh builder continues from the progress file.
+
+## Resuming
+An earlier builder was interrupted in this worktree with uncommitted work (hk.py, tests/test_hk.py, tests/test_hk_v5.py) and no progress file. First: `git diff --stat`, run the tests, read the new test file's test names, decide what is finished, commit that as a checkpoint, write `.c2-progress.md`, then continue from there. Do not start over.
