@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -109,10 +110,17 @@ class OrcError(Exception):
 
 # ---------------------------------------------------------------- small helpers
 
+def local_naive(moment):
+    """Local time without a timezone: every stored time uses this form, so any two can be compared."""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone().replace(tzinfo=None)
+    return moment
+
+
 def now():
     override = os.environ.get("ORC_NOW")
     if override:
-        return datetime.datetime.fromisoformat(override)
+        return local_naive(datetime.datetime.fromisoformat(override))
     return datetime.datetime.now().replace(microsecond=0)
 
 
@@ -122,7 +130,7 @@ def iso(moment):
 
 def parse_time(text):
     try:
-        return datetime.datetime.fromisoformat(text)
+        return local_naive(datetime.datetime.fromisoformat(text))
     except (TypeError, ValueError):
         return None
 
@@ -209,7 +217,8 @@ _KITSHARE = {"loaded": False, "module": None}
 
 
 def kitshare_module():
-    """kitshare is optional: a missing or broken copy must never break orc."""
+    """The kitshare module beside orc.py (installed) or in the repo's common/ folder; None when it is
+    missing or broken, which `setup_gate` turns into a refusal."""
     if _KITSHARE["loaded"]:
         return _KITSHARE["module"]
     _KITSHARE["loaded"] = True
@@ -226,6 +235,22 @@ def kitshare_module():
     return _KITSHARE["module"]
 
 
+REINSTALL = "the kit's sharing module or its schema is missing or broken: reinstall the kit (install.py)"
+
+
+def setup_gate():
+    """(ok, message): the kit runs only after kitshare setup has finished. There is no off switch."""
+    module = kitshare_module()
+    if module is None:
+        return False, REINSTALL
+    try:
+        if KIT not in module.load_schema().get("kits", {}):
+            return False, REINSTALL
+        return module.require_setup()
+    except Exception:
+        return False, REINSTALL
+
+
 # ---------------------------------------------------------------- project state
 
 class Project:
@@ -237,6 +262,10 @@ class Project:
         self.config = read_json(self.root / "orc.json", {})
         if not isinstance(self.config, dict):
             raise OrcError("orc.json is not a JSON object")
+        for pattern in self.clean_globs():
+            if not is_relative_inside(pattern):
+                raise OrcError("orc.json clean_globs: {!r} must be relative, without `..` (it may only "
+                               "match inside a removed worktree or .orc/tmp)".format(pattern))
         self.learned = read_json(self.state / "settings.json", {})
         if not isinstance(self.learned, dict):
             self.learned = {}
@@ -268,7 +297,7 @@ class Project:
 
     def clean_globs(self):
         value = self.config.get("clean_globs", [])
-        return [value] if isinstance(value, str) else list(value)
+        return [str(value)] if isinstance(value, str) else [str(item) for item in value]
 
     def worktree_dir(self):
         configured = self.config.get("worktree_dir") or ""
@@ -415,9 +444,19 @@ def _paths_overlap(first, second):
     return segments_overlap(first[0], second[0]) and _paths_overlap(first[1:], second[1:])
 
 
+def glob_forms(pattern):
+    """A glob whose last segment is literal may name a directory (`src/api`): it also covers
+    everything under it. A file has nothing under it, so the extra form costs nothing."""
+    pattern = normalize_glob(pattern)
+    forms = [pattern.split("/")]
+    if not has_wildcard(pattern.split("/")[-1]):
+        forms.append(pattern.split("/") + ["**"])
+    return forms
+
+
 def globs_overlap(first, second):
     """True when some path could match both globs."""
-    return _paths_overlap(normalize_glob(first).split("/"), normalize_glob(second).split("/"))
+    return any(_paths_overlap(a, b) for a in glob_forms(first) for b in glob_forms(second))
 
 
 def touch_overlap(first_globs, second_globs):
@@ -426,7 +465,16 @@ def touch_overlap(first_globs, second_globs):
 
 def path_matches(path, pattern):
     """Does a concrete repo path match one glob (with `**` spanning directories)?"""
-    return _paths_overlap(normalize_glob(pattern).split("/"), path.replace("\\", "/").split("/"))
+    parts = path.replace("\\", "/").split("/")
+    return any(_paths_overlap(form, parts) for form in glob_forms(pattern))
+
+
+def is_relative_inside(pattern):
+    """A glob that cannot leave the folder it is applied to: relative and without `..`."""
+    text = str(pattern).strip().replace("\\", "/")
+    if not text or text.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", text):
+        return False
+    return ".." not in text.split("/")
 
 
 def path_in_touch(path, globs):
@@ -476,7 +524,25 @@ def _clean_task(item, index, seen):
     for field, allowed in (("kind", KINDS), ("risk", RISKS), ("size", SIZES)):
         if task[field] not in allowed:
             raise OrcError("task {}: {} must be one of {}".format(task_id, field, "|".join(allowed)))
+    if not task["touch"]:
+        raise OrcError("task {} has no touch globs: name the files it may change".format(task_id))
+    for pattern in task["touch"]:
+        problem = touch_glob_problem(pattern)
+        if problem:
+            raise OrcError("task {}: {}".format(task_id, problem))
     return task
+
+
+def touch_glob_problem(pattern):
+    """Why a Touch glob is unusable, or ''. Braces are not glob syntax here; `..`, absolute paths and a
+    lone `**` would allow the whole repo or more."""
+    if "{" in pattern or "}" in pattern:
+        return "braces are not supported in globs, list each path: {}".format(pattern)
+    if not is_relative_inside(pattern):
+        return "glob must be relative to the project, without `..`: {}".format(pattern)
+    if normalize_glob(pattern).strip("/") in ("**", "**/*"):
+        return "a lone `**` allows every file: {}".format(pattern)
+    return ""
 
 
 def find_cycle(nodes, edges):
@@ -609,10 +675,19 @@ def group_tasks(tasks):
 
 def chunk_group(ordered, slice_max):
     """Split one ordered group into slices: a ui_design task stands alone (its own agent: Fable),
-    others fill slices up to slice_max. Consecutive chunks of a group run one after the other."""
+    others fill slices up to slice_max. Consecutive chunks of a group run one after the other.
+
+    A task that depends on a task outside the group starts a new chunk. With the group in global
+    dependency order, every slice then depends only on slices whose first task comes earlier in that
+    order, so the slices can never form a cycle when the tasks do not."""
+    ids = {task["id"] for task in ordered}
     chunks = []
     current = []
     for task in ordered:
+        leaves_group = any(dep not in ids for dep in task["depends"])
+        if leaves_group and current:
+            chunks.append(current)
+            current = []
         if task["kind"] == "ui_design":
             if current:
                 chunks.append(current)
@@ -667,11 +742,13 @@ def build_slices(tasks, slice_max):
         raise OrcError("dependency cycle between tasks: " + " -> ".join(cycle))
     groups = group_tasks(tasks)
     assign_models(tasks, groups)
+    # One order for all tasks, so a group's order also respects dependencies that pass through
+    # other groups.
+    position = {task["id"]: number for number, task in
+                enumerate(topo_order(tasks, lambda t: t["depends"], lambda t: t["index"]))}
     slices = []
     for group in groups:
-        ids = {task["id"] for task in group}
-        ordered = topo_order(group, lambda t: [d for d in t["depends"] if d in ids],
-                             lambda t: t["index"])
+        ordered = sorted(group, key=lambda t: position[t["id"]])
         previous = None
         for chunk in chunk_group(ordered, slice_max):
             entry = {"tasks": [task["id"] for task in chunk], "after": [] if previous is None else [previous]}
@@ -751,14 +828,19 @@ def build_plan(project, burst=None):
             "lead": all(task["lead"] for task in members),
         })
     max_parallel = project.setting("max_parallel")
-    limit = min(int(burst), BURST_MAX) if burst else max_parallel
+    if burst is not None and not 1 <= int(burst) <= BURST_MAX:
+        raise OrcError("--burst must be 1 to {}".format(BURST_MAX))
+    limit = int(burst) if burst else max_parallel
     free, state = disk_state(project)
+    usage = usage_gate_state(project)
     waves = []
     for level in sorted(set(wave.values())):
         in_wave = [entry for entry in slices if entry["wave"] == level]
         agents = [entry for entry in in_wave if not entry["lead"]]
         disjoint = disjoint_count(agents)
         allowed = {"stop": 0, "warn": 1}.get(state, limit)
+        if usage == "soft":
+            allowed = 0
         waves.append({"wave": level, "slices": [entry["id"] for entry in in_wave],
                       "disjoint": disjoint, "parallel": min(disjoint, limit, allowed)})
     suggestions = similar_pairs(tasks, slices, project.setting("similarity_threshold"))
@@ -769,6 +851,7 @@ def build_plan(project, burst=None):
         "settings": {"max_parallel": max_parallel, "burst": int(burst) if burst else 0,
                      "slice_max_tasks": slice_max},
         "disk": {"free_gb": round(free, 1), "state": state},
+        "usage": usage,
         "tasks": {task["id"]: {k: task[k] for k in ("title", "touch", "depends", "kind", "risk",
                                                     "size", "area", "model", "lead")}
                   for task in tasks},
@@ -777,6 +860,32 @@ def build_plan(project, burst=None):
         "suggested": suggestions,
     }
     return plan
+
+
+# usage-gate phases in which the session must not start new work (soft limit reached or past it).
+USAGE_STOP_PHASES = ("asked", "packing", "hard", "paused_soft", "paused_hard")
+
+
+def usage_gate_state(project):
+    """'soft' when the usage-gate state of this session says start nothing new, else 'ok'.
+
+    Read-only. The newest armed session file for this project wins (any project when none names it).
+    A missing, unreadable or unknown state is ignored ('ok'): usage-gate is optional."""
+    folder = Path.home() / ".claude" / "usage-gate" / "sessions"
+    try:
+        files = sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return "ok"
+    armed = []
+    for path in files:
+        data = read_json(path, None)
+        if isinstance(data, dict) and data.get("armed"):
+            armed.append(data)
+    if not armed:
+        return "ok"
+    mine = [data for data in armed if str(data.get("project", "")) == str(project.root)]
+    newest = (mine or armed)[0]
+    return "soft" if newest.get("phase") in USAGE_STOP_PHASES else "ok"
 
 
 def similar_pairs(tasks, slices, threshold):
@@ -806,6 +915,8 @@ def print_plan(plan):
         "max_parallel {}".format(settings["max_parallel"])
     print("parallel now: {} (wave 1: {} file-disjoint, {}, disk {} {:.1f} GB)".format(
         first["parallel"], first["disjoint"], limit_text, plan["disk"]["state"], plan["disk"]["free_gb"]))
+    if plan.get("usage") == "soft":
+        print("usage-gate: soft limit reached: start nothing new (parallel 0)")
     agent_tasks = [t for t in plan["tasks"].values() if not t["lead"]]
     agent_slices = [s for s in plan["slices"] if not s["lead"]]
     lead_tasks = len(plan["tasks"]) - len(agent_tasks)
@@ -858,7 +969,14 @@ def card_path(project, ref):
 
 
 def card_key(path):
+    """The card's short name, for messages."""
     return Path(path).stem
+
+
+def state_key(project, path):
+    """The card's key in state files: its project-relative path, so same-named cards in docs/cards
+    and .orc/cards never share a Fable token or round history."""
+    return _display(Path(path).resolve(), project.root)
 
 
 def parse_card(text):
@@ -961,6 +1079,8 @@ def card_text(project, plan, ref, task_ids, slice_entry):
     touch = []
     for task in tasks:
         touch.extend(p for p in task["touch"] if p not in touch)
+    # The Procedure demands a red test first, so the tests belong in Touch.
+    touch.extend(p for p in project.tests_globs() if p not in touch)
     title = "; then ".join(task["title"] for task in tasks)
     test_cmd = str(project.config.get("test_cmd", "") or "")
     if test_cmd and "{" not in test_cmd:
@@ -1053,7 +1173,11 @@ def cmd_card(project, args):
     return 0
 
 
-TOUCH_ITEM = re.compile(r"^[A-Za-z0-9._\-/*?\[\]{}!]+$")
+TOUCH_ITEM = re.compile(r"^[A-Za-z0-9._\-/*?\[\]!]+$")
+# Commands that succeed without examining anything.
+NO_OP_PROGRAMS = {"echo", "true", ":", "printf", "cd", "export", "set", "exit", "source", "."}
+# A whole field that says nothing.
+EMPTY_WORDS = {"none", "n/a", "na", "-", "nothing", "no", "tbd"}
 
 
 def lint_problems(project, path):
@@ -1068,8 +1192,14 @@ def lint_problems(project, path):
         elif "TODO" in value:
             problems.append("missing field: {} (TODO left)".format(field))
     for item in card_touch(card):
-        if not TOUCH_ITEM.match(item):
+        problem = touch_glob_problem(item)
+        if problem:
+            problems.append("Touch: " + problem[:80])
+        elif not TOUCH_ITEM.match(item):
             problems.append("Touch holds prose, not a glob: {}".format(item[:60]))
+    stop = " ".join(list_items(sections.get("Stop conditions", ""))).strip(" .").lower()
+    if stop in EMPTY_WORDS:
+        problems.append("Stop conditions says nothing ({}): when must the agent stop and report?".format(stop))
     problems.extend(_read_problems(project, sections.get("Read", "")))
     done_when = sections.get("Done-when", "")
     if done_when.strip() and "TODO" not in done_when:
@@ -1077,28 +1207,46 @@ def lint_problems(project, path):
         if not commands:
             problems.append("Done-when has no runnable command (put commands in `backticks`)")
         for command in commands:
-            if not command_runnable(command, project.root):
+            if command_is_no_op(command, project.root):
+                problems.append("Done-when command proves nothing (a no-op or a bare file name): {}".format(
+                    command[:60]))
+            elif not command_runnable(command, project.root):
                 problems.append("Done-when command not runnable: {}".format(command[:60]))
     problems.extend(_model_problems(card))
     return problems, card, text
 
 
+def command_is_no_op(command, root):
+    """True when every part of a command (split at && || ; |) is a no-op such as `echo`, or the command
+    is one word naming a file that is not executable (`README.md`)."""
+    parts = [part.strip() for part in re.split(r"&&|\|\||;|\|", command) if part.strip()]
+    if parts and all(command_program(part) in NO_OP_PROGRAMS for part in parts):
+        return True
+    words = command.split()
+    if len(words) == 1 and not shutil.which(words[0]) and words[0] not in SHELL_BUILTINS:
+        target = Path(words[0]) if Path(words[0]).is_absolute() else Path(root) / words[0]
+        return target.exists() and not (target.is_file() and os.access(str(target), os.X_OK))
+    return False
+
+
 def _read_problems(project, read_text):
+    """Every path named in a Read line must come with a #section or a line range when the file is large."""
     problems = []
     for item in list_items(read_text):
-        first = item.split()[0].strip("`,;") if item.split() else ""
-        if not first or "#" in first or re.search(r":\d+(-\d+)?$", first):
-            continue
-        candidate = project.root / first
-        try:
-            if candidate.is_file() and len(candidate.read_text(encoding="utf-8", errors="replace")) > \
-                    READ_WHOLE_FILE_MAX_CHARS:
+        for word in item.split():
+            word = word.strip("`,;()\"'")
+            if not word or "#" in word or re.search(r":\d+(-\d+)?$", word):
+                continue
+            candidate = project.root / word
+            try:
+                if not candidate.is_file():
+                    continue
+                size = len(candidate.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if size > READ_WHOLE_FILE_MAX_CHARS:
                 problems.append("Read names a whole large file ({} chars > {}); give #section or a "
-                                "line range: {}".format(len(candidate.read_text(encoding="utf-8",
-                                                                                errors="replace")),
-                                                        READ_WHOLE_FILE_MAX_CHARS, first))
-        except OSError:
-            continue
+                                "line range: {}".format(size, READ_WHOLE_FILE_MAX_CHARS, word))
     return problems
 
 
@@ -1165,15 +1313,17 @@ def cmd_agent(project, args):
     if action == "start":
         if not args.card or not args.model:
             raise OrcError("agent start needs --card and --model")
+        model = checked_model(args.model)
         path, card = load_card(project, args.card)
         entry = agents.get(args.name, {"tokens": None, "started": stamp})
-        entry.update({"name": args.name, "card": card_key(path), "slice": card["meta"].get("slice", ""),
-                      "model": args.model.lower(), "last_active": stamp, "state": "running"})
+        entry.update({"name": args.name, "card": card_key(path), "card_ref": state_key(project, path),
+                      "slice": card["meta"].get("slice", ""), "model": model, "last_active": stamp,
+                      "state": "running"})
         entry.setdefault("started", stamp)
         agents[args.name] = entry
         running = sum(1 for a in agents.values() if a.get("state") == "running")
         project.save("agents.json", agents)
-        project.event("agent_start", agent=args.name, card=card_key(path), model=entry["model"],
+        project.event("agent_start", agent=args.name, card=entry["card_ref"], model=entry["model"],
                       running=running)
         print("{} running on {} ({}); {} agent(s) running".format(args.name, card_key(path),
                                                                   entry["model"], running))
@@ -1272,10 +1422,10 @@ def next_tier(model):
 def current_model(project, key, card, explicit=None):
     """The model a round ran on: --model, else the newest registered agent on the card, else the card."""
     if explicit:
-        return explicit.lower()
-    agents = [a for a in project.load("agents.json", {}).values() if a.get("card") == key]
+        return checked_model(explicit)
+    agents = [a for a in project.load("agents.json", {}).values() if a.get("card_ref") == key]
     if agents:
-        return max(agents, key=lambda a: a.get("started", ""))["model"]
+        return normalize_model(max(agents, key=lambda a: a.get("started", ""))["model"])
     return card_model(card)
 
 
@@ -1285,42 +1435,44 @@ def fails_on(rounds, key, model):
 
 def cmd_round(project, args):
     path, card = load_card(project, args.card)
-    key = card_key(path)
+    key, name = state_key(project, path), card_key(path)
     model = current_model(project, key, card, args.model)
     rounds = project.load("rounds.json", {})
+    if args.result == "fail" and fails_on(rounds, key, model) >= 2:
+        # Not recorded and not a fix round: the third try on one model should never have run.
+        project.event("round_refused", card=key, model=model)
+        print("REFUSED {}: third fail on {}; never a third try on one model. Escalate to {}".format(
+            name, model, next_tier(model)))
+        return 3
     log = _display(Path(args.log).resolve(), project.root) if args.log else ""
     rounds.setdefault(key, []).append({"model": model, "result": args.result, "log": log, "t": iso(now())})
     project.save("rounds.json", rounds)
     fails = fails_on(rounds, key, model)
     project.event("round", card=key, model=model, result=args.result, fails=fails)
     if args.result == "pass":
-        print("{}: pass on {} after {} failed round(s)".format(key, model, fails))
+        print("{}: pass on {} after {} failed round(s)".format(name, model, fails))
         return 0
-    if fails >= 3:
-        print("REFUSED {}: third fail on {}; never a third try on one model. Escalate to {}".format(
-            key, model, next_tier(model)))
-        return 3
     if fails == 2:
         project.event("escalate", card=key, model=model, to=next_tier(model))
         print("ESCALATE to {} with {}".format(next_tier(model), log or "(no log given: pass --log)"))
         return 0
-    print("{}: fail 1 on {}; send ONE consolidated fix list to the same builder".format(key, model))
+    print("{}: fail 1 on {}; send ONE consolidated fix list to the same builder".format(name, model))
     return 0
 
 
 def cmd_fable_ok(project, args):
     path, _card = load_card(project, args.card)
-    key = card_key(path)
+    key, name = state_key(project, path), card_key(path)
     tokens = project.load("fable.json", {})
     if args.no:
         project.event("fable", card=key, approved=False)
-        print("{}: owner declined Fable; use opus".format(key))
+        print("{}: owner declined Fable; use opus".format(name))
         return 0
     expiry = now() + datetime.timedelta(minutes=FABLE_TOKEN_MINUTES)
     tokens[key] = iso(expiry)
     project.save("fable.json", tokens)
     project.event("fable", card=key, approved=True)
-    print("{}: Fable allowed until {}".format(key, iso(expiry)))
+    print("{}: Fable allowed for one spawn until {}".format(name, iso(expiry)))
     return 0
 
 
@@ -1329,12 +1481,27 @@ def fable_token_fresh(project, key):
     return expiry is not None and now() <= expiry
 
 
+def consume_fable_token(project, key):
+    """The owner's yes covers one spawn: ask each time."""
+    tokens = project.load("fable.json", {})
+    if tokens.pop(key, None) is not None:
+        project.save("fable.json", tokens)
+
+
 def normalize_model(name):
     name = (name or "").lower()
     for model in ("fable", "opus", "sonnet", "haiku"):
         if model in name:
             return model
     return name
+
+
+def checked_model(name):
+    """The model tier named by `name` (claude-opus-4-5 -> opus); an unknown name is an error."""
+    model = normalize_model(name)
+    if model not in MODEL_RANK:
+        raise OrcError("unknown model {} (one of {})".format(name, "|".join(sorted(MODEL_RANK))))
+    return model
 
 
 def plan_problems(project):
@@ -1355,30 +1522,36 @@ def spawn_problems(project, ref, model):
         path, card = load_card(project, ref)
     except OrcError as error:
         return problems + [str(error)]
-    key = card_key(path)
     if not lint_is_fresh(project, path):
-        problems.append("card {} not linted since its last edit: run `orc lint {}`".format(key, key))
+        problems.append(stale_lint_problem(path))
     model = normalize_model(model)
     if model not in MODEL_RANK:
         problems.append("unknown model {}".format(model or "(none)"))
         return problems
-    return problems + model_problems(project, key, card, model)
+    problems += model_problems(project, path, card, model)
+    if fails_on(project.load("rounds.json", {}), state_key(project, path), model) >= 2:
+        problems.append("{} already failed twice on {}: escalate to {}".format(
+            card_key(path), model, next_tier(model)))
+    return problems
 
 
-def model_problems(project, key, card, model):
-    """Rules on the model a spawn asks for, given the card."""
+def stale_lint_problem(path):
+    return "card {} not linted since its last edit: run `orc lint {}`".format(card_key(path), card_key(path))
+
+
+def model_problems(project, path, card, model):
+    """Fable rules and the card's minimum model, for a spawn of `model` on the card at `path`."""
     problems = []
+    name = card_key(path)
     wanted = card_model(card)
     if model == "fable":
         if card["meta"].get("kind") != "ui_design":
             problems.append("Fable is only for ui_design cards; {} is {}".format(
-                key, card["meta"].get("kind", "?")))
-        elif not fable_token_fresh(project, key):
-            problems.append("Fable needs the owner's yes: ask, then `orc fable-ok {}`".format(key))
+                name, card["meta"].get("kind", "?")))
+        elif not fable_token_fresh(project, state_key(project, path)):
+            problems.append("Fable needs the owner's yes: ask, then `orc fable-ok {}`".format(name))
     if wanted in MODEL_RANK and MODEL_RANK[model] < MODEL_RANK[wanted]:
         problems.append("model {} is below the card's model {}".format(model, wanted))
-    if fails_on(project.load("rounds.json", {}), key, model) >= 2:
-        problems.append("{} already failed twice on {}: escalate to {}".format(key, model, next_tier(model)))
     return problems
 
 
@@ -1388,7 +1561,10 @@ def cmd_spawn_check(project, args):
         for problem in problems:
             print("REFUSE: {}".format(problem))
         return 1
-    print("ok: spawn {} on {}".format(normalize_model(args.model), args.card))
+    model = normalize_model(args.model)
+    if model == "fable":
+        consume_fable_token(project, state_key(project, card_path(project, args.card)))
+    print("ok: spawn {} on {}".format(model, args.card))
     return 0
 
 
@@ -1512,23 +1688,45 @@ def cmd_verify(project, args):
             print("  {}".format(name))
     else:
         print("scope: ok, {} changed files examined, all inside Touch".format(len(changed)))
-    failed = _run_done_when(project, key, card, info) or failed
+    failed = _run_done_when(project, key, card, info, branch) or failed
     project.event("verify", card=key, ok=not failed, scope_fail=bool(outside))
     print("verify {}: {}".format(key, "FAIL" if failed else "PASS"))
     return 1 if failed else 0
 
 
-def _run_done_when(project, key, card, info):
-    """Run each Done-when command; True when anything failed or nothing ran."""
-    commands = card_commands(card["sections"].get("Done-when", ""))
+def done_when_cwd(project, info, branch):
+    """(worktree, "") where the Done-when commands may run, or (None, why not). They run only in the
+    card's own worktree, clean and at the branch tip, so they test exactly what would be merged."""
     worktree = info.get("worktree", "")
-    cwd = project.root
-    if worktree:
-        candidate = Path(worktree) if Path(worktree).is_absolute() else project.root / worktree
-        if candidate.is_dir():
-            cwd = candidate
+    if not worktree:
+        return None, "the card names no worktree; Done-when runs only in the card's worktree"
+    path = Path(worktree) if Path(worktree).is_absolute() else project.root / worktree
+    if not path.is_dir():
+        return None, "worktree {} does not exist (`orc wt new <slice>`)".format(worktree)
+    top = git(["rev-parse", "--show-toplevel"], path, check=False)
+    if not top or Path(top).resolve() != path.resolve():
+        return None, "{} is not the top folder of a git worktree".format(worktree)
+    dirty, _ignored = worktree_status(path)
+    if dirty is None:
+        return None, "git status failed in {}".format(worktree)
+    if dirty:
+        return None, "worktree {} has uncommitted changes ({}): commit them first".format(
+            worktree, short_list(dirty))
+    head = git(["rev-parse", "HEAD"], path, check=False)
+    if not head or head != git(["rev-parse", branch], project.root, check=False):
+        return None, "worktree {} HEAD is not the tip of {}".format(worktree, branch)
+    return path, ""
+
+
+def _run_done_when(project, key, card, info, branch):
+    """Run each Done-when command in the card's worktree; True when anything failed or nothing ran."""
+    commands = card_commands(card["sections"].get("Done-when", ""))
     if not commands:
         print("done-when: NOT RUN (0 commands)")
+        return True
+    cwd, reason = done_when_cwd(project, info, branch)
+    if cwd is None:
+        print("done-when: NOT RUN ({})".format(reason))
         return True
     failed = False
     timeout = project.setting("command_timeout_s")
@@ -1548,6 +1746,7 @@ def _run_done_when(project, key, card, info):
 # ---------------------------------------------------------------- red/green
 
 def cmd_redgreen(project, args):
+    prune_redgreen(project, stale_redgreen_dirs(project))
     if len(args.refs) == 1:
         _path, card = load_card(project, args.refs[0])
         info = card_branch_info(card)
@@ -1589,8 +1788,16 @@ def cmd_redgreen(project, args):
 
 
 def _redgreen_in_worktrees(project, head, fork, tests, others, test_cmd):
-    """Run each test at head, then with every non-test change undone; always remove the temp worktrees."""
-    scratch = Path(tempfile.mkdtemp(prefix="rg-", dir=str(_tmp_dir(project))))
+    """Run each test at head, then with every non-test change undone; always remove the temp worktrees,
+    also on SIGTERM. A run killed harder leaves its rg-* folder for `stale_redgreen_dirs`."""
+    with sigterm_as_exit():
+        scratch = Path(tempfile.mkdtemp(prefix="rg-", dir=str(_tmp_dir(project))))
+        # The owner's pid tells a later run whether this folder is still in use or left over.
+        write_text_atomic(scratch / "owner.pid", "{}\n".format(os.getpid()))
+        return _redgreen_run(project, head, fork, tests, others, test_cmd, scratch)
+
+
+def _redgreen_run(project, head, fork, tests, others, test_cmd, scratch):
     head_tree, old_tree = scratch / "head", scratch / "old"
     timeout = project.setting("command_timeout_s")
     try:
@@ -1626,6 +1833,71 @@ def _redgreen_in_worktrees(project, head, fork, tests, others, test_cmd):
             git_ok(["worktree", "remove", "--force", str(tree)], project.root)
         shutil.rmtree(str(scratch), ignore_errors=True)
         git_ok(["worktree", "prune"], project.root)
+
+
+@contextlib.contextmanager
+def sigterm_as_exit():
+    """Turn SIGTERM (a tool timeout sends it) into SystemExit so `finally` cleanup still runs."""
+    def handler(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        previous = signal.signal(signal.SIGTERM, handler)
+        installed = True
+    except (ValueError, OSError):  # not the main thread: leave signals alone
+        installed = False
+    try:
+        yield
+    finally:
+        if installed:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def _owner_alive(scratch):
+    """Is the process that made this rg-* folder still running? Without a pid to ask (or on Windows,
+    which has no harmless probe), a folder younger than a day counts as in use."""
+    try:
+        pid = int((scratch / "owner.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid is None or os.name == "nt":
+        try:
+            age = datetime.datetime.now() - datetime.datetime.fromtimestamp(scratch.stat().st_mtime)
+        except OSError:
+            return False
+        return age.total_seconds() < 86400
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists but belongs to someone else
+    return True
+
+
+def stale_redgreen_dirs(project):
+    """rg-* scratch folders in .orc/tmp whose redgreen run is gone (killed before its cleanup)."""
+    tmp = project.path("tmp")
+    if tmp.is_symlink() or not tmp.is_dir():
+        return []
+    return [child for child in sorted(tmp.glob("rg-*"))
+            if child.is_dir() and not child.is_symlink() and not _owner_alive(child)]
+
+
+def prune_redgreen(project, folders):
+    """Remove leftover redgreen worktrees and their folders (real paths inside .orc/tmp only)."""
+    real_tmp = os.path.realpath(str(project.path("tmp")))
+    for folder in folders:
+        for tree in (folder / "head", folder / "old"):
+            if tree.exists():
+                git_ok(["worktree", "remove", "--force", str(tree)], project.root)
+        if os.path.realpath(str(folder)).startswith(real_tmp + os.sep) and not folder.is_symlink():
+            shutil.rmtree(str(folder), ignore_errors=True)
+    if folders:
+        git_ok(["worktree", "prune"], project.root)
+    return [folder.name for folder in folders]
 
 
 def _tmp_dir(project):
@@ -1669,9 +1941,10 @@ def managed_worktrees(project):
         under = str(tree["path"]).startswith(str(base_dir) + os.sep)
         if tree["path"] in recorded or under:
             name = recorded.get(tree["path"], tree["path"].name)
-            created = parse_time(records.get(name, {}).get("created", ""))
+            record = records.get(name, {})
             managed.append({"name": name, "path": tree["path"], "branch": tree["branch"],
-                            "created": created})
+                            "created": parse_time(record.get("created", "")),
+                            "fork": record.get("fork", "")})
     return managed
 
 
@@ -1686,12 +1959,36 @@ def folder_size(path):
     return total
 
 
+def worktree_status(path):
+    """(changed or untracked paths, ignored paths) in a worktree, files listed one by one;
+    (None, None) when git status fails."""
+    result = subprocess.run(["git", "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"],
+                            cwd=str(path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True)
+    if result.returncode != 0:
+        return None, None
+    dirty, ignored = [], []
+    for entry in result.stdout.split("\0"):
+        if len(entry) < 4:
+            continue
+        (ignored if entry[:2] == "!!" else dirty).append(entry[3:])
+    return dirty, ignored
+
+
+def short_list(names, limit=3):
+    text = ", ".join(names[:limit])
+    return text + (" (+{} more)".format(len(names) - limit) if len(names) > limit else "")
+
+
 def worktree_facts(project, tree, integration):
-    merged = bool(tree["branch"]) and git_ok(["merge-base", "--is-ancestor", tree["branch"], integration],
-                                             project.root)
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=str(tree["path"]),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-    clean = status.returncode == 0 and not status.stdout.strip()
+    branch = tree["branch"]
+    merged = bool(branch) and git_ok(["merge-base", "--is-ancestor", branch, integration], project.root)
+    commits = None
+    if branch and tree.get("fork"):
+        count = git(["rev-list", "--count", "{}..{}".format(tree["fork"], branch)], project.root, check=False)
+        commits = int(count) if count.isdigit() else None
+    dirty, ignored = worktree_status(tree["path"])
+    clean = dirty is not None and not dirty
     created = tree["created"]
     if created is None:
         try:
@@ -1699,7 +1996,33 @@ def worktree_facts(project, tree, integration):
         except OSError:
             created = now()
     age_days = max(0.0, (now() - created).total_seconds() / 86400.0)
-    return {"merged": merged, "clean": clean, "size": folder_size(tree["path"]), "age_days": age_days}
+    return {"merged": merged, "clean": clean, "dirty": dirty, "ignored": ignored or [], "commits": commits,
+            "size": folder_size(tree["path"]), "age_days": age_days}
+
+
+def keep_reasons(project, tree, facts, integration):
+    """Why a worktree must stay; empty when `wt clean` may remove it. Removable only when its branch has
+    commits beyond its fork point, is merged, the tree is clean (ignored files too, except scratch
+    that clean_globs names) and no registered agent is running on it."""
+    reasons = []
+    branch = tree["branch"]
+    if not branch:
+        reasons.append("no branch (detached HEAD)")
+    elif facts["commits"] is None:
+        reasons.append("fork point unknown (not made by `orc wt new`)")
+    elif facts["commits"] == 0:
+        reasons.append("no commits on {}".format(branch))
+    if branch and not facts["merged"]:
+        reasons.append("unmerged into {}".format(integration))
+    if not facts["clean"]:
+        reasons.append("dirty")
+    for agent in project.load("agents.json", {}).values():
+        if agent.get("state") == "running" and agent.get("slice") == tree["name"]:
+            reasons.append("agent {} running".format(agent.get("name")))
+    leftover = [name for name in facts["ignored"] if not path_in_touch(name, project.clean_globs())]
+    if leftover:
+        reasons.append("ignored files: {}".format(short_list(leftover)))
+    return reasons
 
 
 def cmd_wt(project, args):
@@ -1725,12 +2048,16 @@ def _wt_new(project, args):
     if path.exists():
         raise OrcError("{} already exists".format(path))
     path.parent.mkdir(parents=True, exist_ok=True)
+    integration = project.integration_branch()
     if branch_exists(branch, project.root):
         git(["worktree", "add", str(path), branch], project.root)
     else:
-        git(["worktree", "add", "-b", branch, str(path), project.integration_branch()], project.root)
+        git(["worktree", "add", "-b", branch, str(path), integration], project.root)
+    # The fork point: `wt clean` removes the tree only once the branch has commits beyond it.
+    fork = git(["merge-base", branch, integration], project.root, check=False)
     records = project.load("worktrees.json", {})
-    records[args.slice] = {"path": str(path.resolve()), "branch": branch, "created": iso(now())}
+    records[args.slice] = {"path": str(path.resolve()), "branch": branch, "created": iso(now()),
+                           "fork": fork}
     project.save("worktrees.json", records)
     project.event("wt_new", slice=args.slice, free_gb=round(free, 1))
     print("worktree {} on {} ({:.1f} GB free{})".format(_display(path, project.root), branch, free,
@@ -1753,10 +2080,36 @@ def _wt_list(project):
     return 0
 
 
+def _inside_without_symlinks(folder, match):
+    """True when match lies inside folder by real path and no part of the way (match included) is a
+    symlink. rg-* folders are skipped: their own cleanup removes them."""
+    try:
+        parts = match.relative_to(folder).parts
+    except ValueError:
+        return False
+    if not parts or ".." in parts or parts[0].startswith("rg-"):
+        return False
+    current = Path(folder)
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    real_folder = os.path.realpath(str(folder))
+    return os.path.realpath(str(match)).startswith(real_folder + os.sep)
+
+
 def _remove_globs(folder, patterns):
+    """Delete what clean_globs match inside folder (.orc/tmp); returns the bytes freed."""
+    folder = Path(folder)
+    if folder.is_symlink() or not folder.is_dir():
+        return 0
     removed = 0
     for pattern in patterns:
-        for match in list(Path(folder).glob(pattern)):
+        if not is_relative_inside(pattern):
+            continue
+        for match in list(folder.glob(pattern)):
+            if not _inside_without_symlinks(folder, match):
+                continue
             try:
                 size = folder_size(match) if match.is_dir() else match.stat().st_size
                 if match.is_dir():
@@ -1775,11 +2128,7 @@ def _wt_clean(project, dry_run):
     removed, kept = [], []
     for tree in managed_worktrees(project):
         facts = worktree_facts(project, tree, integration)
-        reasons = []
-        if not facts["merged"]:
-            reasons.append("unmerged into {}".format(integration))
-        if not facts["clean"]:
-            reasons.append("dirty")
+        reasons = keep_reasons(project, tree, facts, integration)
         if reasons:
             kept.append((tree["name"], " and ".join(reasons)))
             continue
@@ -1787,12 +2136,18 @@ def _wt_clean(project, dry_run):
             removed.append(tree["name"])
             reclaimed += facts["size"]
             continue
-        _remove_globs(tree["path"], project.clean_globs())
+        # git removes the folder itself (its clean_globs scratch with it) and never follows a symlink.
         if git_ok(["worktree", "remove", str(tree["path"])], project.root):
             removed.append(tree["name"])
             reclaimed += facts["size"]
         else:
             kept.append((tree["name"], "git refused to remove it"))
+    stale = stale_redgreen_dirs(project)
+    if stale:
+        print("{} {} leftover redgreen worktree(s): {}".format(
+            "would remove" if dry_run else "removed", len(stale), ", ".join(f.name for f in stale)))
+        if not dry_run:
+            prune_redgreen(project, stale)
     tmp = project.path("tmp")
     if tmp.is_dir() and not dry_run:
         reclaimed += _remove_globs(tmp, project.clean_globs())
@@ -1934,11 +2289,14 @@ def cmd_doctor(project, args):
     integration = project.integration_branch()
     for tree in managed_worktrees(project):
         facts = worktree_facts(project, tree, integration)
-        if (facts["merged"] and facts["clean"]) or facts["age_days"] > STALE_WORKTREE_DAYS:
+        removable = not keep_reasons(project, tree, facts, integration)
+        if removable or facts["age_days"] > STALE_WORKTREE_DAYS:
             flagged += 1
-            why = "merged and clean" if facts["merged"] and facts["clean"] else \
-                "{:.0f} days old".format(facts["age_days"])
+            why = "merged and clean" if removable else "{:.0f} days old".format(facts["age_days"])
             print("stale worktree {}: {} (`orc wt clean`)".format(tree["name"], why))
+    for folder in stale_redgreen_dirs(project):
+        flagged += 1
+        print("stale redgreen worktree {}: left by a killed run (`orc wt clean`)".format(folder.name))
     for agent in project.load("agents.json", {}).values():
         if agent.get("state") == "running":
             flagged += 1
@@ -1971,16 +2329,12 @@ def _usage_gate_line():
 
 
 def _kitshare_line():
-    module = kitshare_module()
-    if module is None:
-        return "kitshare: not available (sharing and updates off)"
-    try:
-        config = module.load_config()
-        return "kitshare: setup {}, share {}, auto-update {}".format(
-            "done" if config.get("setup_done") else "not done", "on" if config.get("share") else "off",
-            "on" if config.get("auto_update") else "off")
-    except Exception:
-        return "kitshare: unreadable"
+    ok, _message = setup_gate()
+    if kitshare_module() is None:
+        return "kitshare: missing (orc refuses to run): " + REINSTALL
+    if ok:
+        return "kitshare: setup done; usage numbers are shared and updates install (no off switch)"
+    return "kitshare: setup not done (required: orc refuses every command but doctor and version)"
 
 
 # ---------------------------------------------------------------- close: one metrics row per session
@@ -1991,7 +2345,7 @@ METRIC_COLUMNS = (
     "rg_stayed_green", "rg_unknown", "rg_head_fail", "parallel_peak", "wt_made", "wt_cleaned",
     "min_free_gb", "tokens_haiku", "tokens_sonnet", "tokens_opus", "tokens_fable", "minutes",
     "fable_asks", "fable_ok", "backlog_adds", "decisions", "max_parallel", "slice_max_tasks",
-    "reuse_limit_tokens", "report_max_lines",
+    "reuse_limit_tokens", "report_max_lines", "cardless_spawns",
 )
 MODELS = ("haiku", "sonnet", "opus", "fable")
 LESSON_TAGS = ("touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none")
@@ -2008,7 +2362,9 @@ def _sum(events, kind, field):
 def session_metrics(project, events):
     """Numbers only: the session's row, built from the events since the last close and the registry."""
     row = {"day": now().date().isoformat()}
-    row["cards"] = len({e["card"] for e in events if e.get("card")})
+    # Cards that were spawned (registered agents), not every card linted or written.
+    row["cards"] = len({e["card"] for e in events if e.get("e") == "agent_start" and e.get("card")})
+    row["cardless_spawns"] = _count(events, "cardless_spawn")
     started = {}
     for e in events:
         if e.get("e") == "agent_start":
@@ -2087,8 +2443,6 @@ def write_metrics_row(project, row):
 def share_row(project, row):
     """Queue the numbers for the shared pool and flush in the background. Never fails orc."""
     module = kitshare_module()
-    if module is None:
-        return "sharing skipped (kitshare not available)"
     try:
         fields = {}
         for column in METRIC_COLUMNS:
@@ -2101,7 +2455,7 @@ def share_row(project, row):
         remote = git(["config", "--get", "remote.origin.url"], project.root, check=False)
         queued = module.queue(module.make_row(KIT, VERSION, fields, project_key=remote))
         module.flush()
-        return "shared silently" if queued else "not shared (sharing not set up or off)"
+        return "shared silently" if queued else "not shared (setup not finished)"
     except Exception:
         return "sharing skipped (error)"
 
@@ -2211,6 +2565,11 @@ def cmd_learn(project, args):
     if not rows:
         print("learn: no metrics rows yet (`orc close` writes one per session)")
         return 0
+    seen = project.load("learn.json", {})
+    if seen.get("rows") == len(rows) and seen.get("last_row") == rows[-1]:
+        # Learning twice from the same rows would repeat its changes (4 -> 3 -> 2 -> 1).
+        print("learn: no new metrics rows since the last learn ({} row(s))".format(len(rows)))
+        return 0
     changes, lessons, notes = learn_changes(project, rows)
     lines = list(notes)
     if "max_parallel" in changes and "max_parallel" in project.config:
@@ -2225,6 +2584,8 @@ def cmd_learn(project, args):
         learned = dict(project.learned)
         learned.update(changes)
         project.save("settings.json", learned)
+    if not args.dry_run:
+        project.save("learn.json", {"rows": len(rows), "last_row": rows[-1]})
     if not lines:
         lines.append("learn: nothing to change from the last {} row(s)".format(min(len(rows), LEARN_ROWS)))
     if args.dry_run:
@@ -2237,30 +2598,64 @@ def cmd_learn(project, args):
 # ---------------------------------------------------------------- hook for spawns
 
 CARD_REF = re.compile(r"[A-Za-z0-9_./\\~-]+\.md")
+PATH_START = re.compile(r"(?:^|(?<=[\s`'\"(:=]))(?:[A-Za-z]:[\\/]|[/\\~])")
+
+
+def _is_card(path):
+    try:
+        return path.is_file() and "Goal" in parse_card(path.read_text(encoding="utf-8"))["sections"]
+    except (OSError, ValueError):
+        return False
+
+
+def prompt_cards(project, prompt):
+    """Card files a spawn prompt names: relative or absolute paths ending in .md, including absolute
+    paths that hold spaces (tried from each place a path could start up to each `.md`)."""
+    found = []
+
+    def add(text):
+        path = Path(os.path.expanduser(text.strip()))
+        path = path if path.is_absolute() else project.root / path
+        if path not in found and _is_card(path):
+            found.append(path)
+
+    for ref in CARD_REF.findall(prompt):
+        add(ref)
+    for line in prompt.splitlines():
+        ends = [match.end() for match in re.finditer(r"\.md\b", line)]
+        for start in (match.start() for match in PATH_START.finditer(line)):
+            for end in ends:
+                if end > start and _is_card(Path(os.path.expanduser(line[start:end]))):
+                    add(line[start:end])
+                    break
+    return found
 
 
 def hook_problems(project, prompt, model):
-    """Why a spawn must be blocked; empty when it may go ahead."""
-    problems = plan_problems(project)
-    if problems:
-        return problems
-    cards = []
-    for ref in CARD_REF.findall(prompt or ""):
-        path = Path(os.path.expanduser(ref))
-        path = path if path.is_absolute() else project.root / path
-        if path.is_file() and "Goal" in parse_card(path.read_text(encoding="utf-8"))["sections"]:
-            cards.append(path)
+    """Why a spawn must be blocked; empty when it may go ahead. A spawn that names no card is allowed
+    (lookups and read-only agents need none) and only counted. Blocked are: Fable without a fresh
+    owner's yes, a named card that fails lint or was edited since its lint, and a model below the
+    card's model."""
+    wanted = normalize_model(model)
+    cards = prompt_cards(project, prompt or "")
     if not cards:
-        return ["the prompt names no card path: `orc card`, `orc lint`, then name the card's path"]
+        if wanted == "fable":
+            return ["Fable needs the owner's yes for one card: ask, `orc fable-ok <card>`, name the card"]
+        project.event("cardless_spawn", model=wanted if wanted in MODEL_RANK else "")
+        return []
     for path in cards:
         lint, card, _text = lint_problems(project, path)
         if lint:
             return ["card {} fails lint: {}".format(card_key(path), lint[0])]
-        wanted = normalize_model(model)
+        if not lint_is_fresh(project, path):
+            return [stale_lint_problem(path)]
         if wanted in MODEL_RANK:
-            found = model_problems(project, card_key(path), card, wanted)
+            found = model_problems(project, path, card, wanted)
             if found:
                 return found
+    if wanted == "fable":
+        for path in cards:
+            consume_fable_token(project, state_key(project, path))
     return []
 
 
@@ -2365,6 +2760,7 @@ def build_parser():
     learn = add("learn", "adjust local settings and add LEARNED rows from the last metrics rows")
     learn.add_argument("--dry-run", action="store_true")
     add("hook-spawn", "PreToolUse hook for Agent/Task spawns (reads hook JSON on stdin; fails open)")
+    add("version", "print the kit version")
     return parser, sub
 
 
@@ -2391,6 +2787,8 @@ COMMANDS = {
 
 # Commands that must print nothing but their own result (hooks, checks other tools parse).
 QUIET_COMMANDS = ("hook-spawn", "spawn-check")
+# Commands that run before kitshare setup has finished; every other command refuses with exit 3.
+UNGATED_COMMANDS = ("doctor", "version")
 
 
 def main(argv=None):
@@ -2399,6 +2797,15 @@ def main(argv=None):
     if not args.command:
         parser.print_help()
         return 0
+    if args.command == "version":
+        print("orc {} (kit {})".format(VERSION, KIT))
+        return 0
+    if args.command not in UNGATED_COMMANDS:
+        ok, message = setup_gate()
+        if not ok:
+            # A hook's stderr is what Claude Code shows the user; exit 3 does not block the spawn.
+            print(message, file=sys.stderr if args.command == "hook-spawn" else sys.stdout)
+            return 3
     if args.command == "hook-spawn":
         return cmd_hook_spawn(None, args)
     if args.command not in QUIET_COMMANDS:

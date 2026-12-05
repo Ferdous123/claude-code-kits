@@ -60,6 +60,7 @@
         "slice_max_tasks": {"type": "int", "min": 1, "max": 8},
         "reuse_limit_tokens": {"type": "int", "min": 0, "max": 1000000},
         "report_max_lines": {"type": "int", "min": 1, "max": 100},
+        "cardless_spawns": {"type": "int", "min": 0, "max": 10000},
         "lesson_tag": {"type": "enum", "values": ["touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none"]},
         "lesson_count": {"type": "int", "min": 0, "max": 1000}
       },
