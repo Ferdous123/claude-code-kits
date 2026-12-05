@@ -14,6 +14,14 @@ Done when: `python3 -m unittest discover -s tests` passes (old 187 + new), and `
 - Worktree copies of a project carried copied metrics rows (same rows counted three times).
 - The two hooks left almost no trace (reads.tsv 3 rows in total): nobody can tell whether they are installed.
 
+## Item 0, before everything else: the checker let real faults through (independent audit, 14 real handoffs, 13 faults)
+Read `~/Developer/kits-audit/c2-audit.md` (private file, outside the repo: never copy its project names, commit ids or wording into this public repository; describe cases generically). Then:
+- Fix every hole in its section B (B1–B13), most severe first. B1 and B2 are why the metrics showed zero failures: `hk record` must count only check runs since the previous metrics row, write `unrun` when there are none and `ERROR` when a check run died; a `check:fail`/`not-run` main line can no longer end in a plain `HANDOFF OK`.
+- No check may pass on zero items or on a swallowed error: every check prints how many items it examined; zero is `NOT RUN` and fails the verdict unless hk.json opts that check out by name.
+- New checks from sections B and E: unlisted remote branches ahead of the tip and Parked tips already merged; unpushed commits on any branch and on detached worktree HEADs; missing worktree folders; Parked "pass / N tests" and Exists "live / deployed" need a matching ledger row; Questions.Blocks must name an existing Next row; "Merged …" commits must be ancestors; a remote that is a local path is a WARN in the verdict line; a Next row 1 unchanged across 3 handoffs is a WARN ("stale step 1"); the archive must hold the previously checked handoff (an overwritten, never-archived handoff fails).
+- Plant section E's eight mutation cases as tests (each must fail on the v4 code and pass on yours; say in the report which were red first).
+- Sessions without a handoff: `hk boot` records a boot row; `hk doctor` and `hk record` report work commits since the last handoff and handoffs with no metrics row.
+
 ## Task (test first for each item; never weaken an existing test)
 1. **Misses (the effectiveness measure).** `hk miss <tag>` appends a row to the ledger when the working session finds the previous handoff lacking. Tags (closed enum): `missing_state`, `wrong_next`, `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`. `hk record` counts the misses since the previous record into the metrics row (`misses`, plus per-tag counts). SKILL.md tells the assistant when to call it (one line).
 2. **A quiz that can fail.** `hk quiz` draws 8 questions mechanically from the facts of THIS handoff (examples: the Done-when of Next row N, the brief of row N, the commit in State, a named parked branch, the Milestone line, a Read-when ref for a trigger, the first open Question, the Decides line), using a seed printed with the quiz. `hk key` prints the answers. New `hk grade <answers-file> --seed N` grades by normalised exact match (case, spacing, backticks) and prints `right/asked`; `hk record --coldstart` accepts only a value produced by `hk grade` (it reads the grade file in `.hk/`), plus `--coldstart-model smallest|middle|strongest`. If the handoff has fewer than 8 askable facts, ask all of them.
@@ -35,3 +43,6 @@ Done when: `python3 -m unittest discover -s tests` passes (old 187 + new), and `
 
 ## Report (max 15 lines)
 status · branch@sha · test counts (old/new) · items 1-10 each done/partial with one reason · open questions
+
+## Order and checkpoints
+Part 1 = Item 0 (checker). Part 2 = items 1–5. Part 3 = items 6–10. Commit after each part and keep `.c2-progress.md` in the worktree root (done / next / open). If your context is running low after a part, stop there and report which part is complete; a fresh builder continues from the progress file.
