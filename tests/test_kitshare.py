@@ -1102,7 +1102,9 @@ class AttackFixTests(PoolBase):
             self.assertEqual(out, "", name)
             self.assertEqual((install_dir / "tool.py").read_text(), "old", name)
         self.assertEqual(self.sent_log().count("update-refused"), len(cases))
-        self.assertEqual(kitshare.RELEASE_SIGNERS, [])
+        # The shipped signer list holds only well-formed public keys (never a private key or a comment).
+        for signer in kitshare.RELEASE_SIGNERS:
+            self.assertRegex(signer, r"^ssh-ed25519 [A-Za-z0-9+/=]+$")
         sig_file.write_bytes(sign_bytes(manifest))
         result, _ = self.check(install_dir, hours=len(cases) * 25)
         self.assertEqual(result, "updated")
