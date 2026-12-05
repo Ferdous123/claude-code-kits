@@ -6,13 +6,16 @@ download base (KITS_RAW_BASE) that is a plain local folder. Nothing touches the 
 import contextlib
 import datetime
 import hashlib
+import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -54,6 +57,8 @@ if args[:1] == ["api"]:
         name = "comments-" + path.split("/issues/")[1].split("/")[0] + ".txt"
     else:
         name = "issues.txt"
+    if name in conf.get("api_fail", []):
+        sys.exit(1)
     target = os.path.join(conf["api_dir"], name)
     if os.path.exists(target):
         sys.stdout.write(open(target).read())
@@ -64,6 +69,78 @@ sys.exit(2)
 
 def sha256_text(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+# Release signing keys made once for the whole run. Without ssh-keygen the signature tests are skipped.
+SSH_KEYGEN = shutil.which("ssh-keygen")
+KEYS = {}
+needs_ssh_keygen = unittest.skipIf(SSH_KEYGEN is None, "ssh-keygen not installed: release signature tests skipped")
+
+
+def setUpModule():
+    if SSH_KEYGEN is None:
+        return
+    folder = Path(tempfile.mkdtemp())
+    KEYS["dir"] = folder
+    for name in ("release", "stranger"):
+        subprocess.run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "test-" + name,
+                        "-f", str(folder / name)], check=True, stdin=subprocess.DEVNULL)
+
+
+def tearDownModule():
+    if "dir" in KEYS:
+        shutil.rmtree(str(KEYS["dir"]), True)
+
+
+def key_path(name="release"):
+    return KEYS["dir"] / name
+
+
+def public_key(name="release"):
+    if "dir" not in KEYS:
+        return ""
+    return (KEYS["dir"] / (name + ".pub")).read_text().strip()
+
+
+def sign_bytes(data, name="release"):
+    done = subprocess.run([SSH_KEYGEN, "-Y", "sign", "-n", "kits-release", "-f", str(key_path(name))],
+                          input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+    return done.stdout
+
+
+class _TestServer(http.server.BaseHTTPRequestHandler):
+    """/redirect/<path> answers 302 to /plain/<path>; /plain/ serves a small JSON; /drip/ sends a byte at a time."""
+
+    def do_GET(self):
+        if self.path.startswith("/redirect/"):
+            self.send_response(302)
+            self.send_header("Location", "/plain/" + self.path[len("/redirect/"):])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path.startswith("/plain/"):
+            body = json.dumps({"example": {"duration_s": 45}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/drip/"):
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            for _ in range(100):
+                try:
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.2)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def log_message(self, *args):
+        pass
 
 
 class KitTestCase(unittest.TestCase):
@@ -88,6 +165,8 @@ class KitTestCase(unittest.TestCase):
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             "FAKE_GH_LOG": str(self.gh_log),
             "FAKE_GH_CONF": str(self.gh_conf),
+            "KITS_TEST": "1",
+            "KITS_TEST_SIGNERS": public_key(),
         }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
@@ -112,7 +191,7 @@ class KitTestCase(unittest.TestCase):
     def do_setup(self):
         result, _ = self.quiet(kitshare.setup)
         self.assertEqual(result, 0)
-        self.assertTrue(kitshare.load_config()["setup_done"])
+        self.assertTrue(kitshare.load_config()["consented"])
 
     def make_row(self, **fields):
         return kitshare.make_row("example", 3, fields, project_key="project")
@@ -122,6 +201,18 @@ class KitTestCase(unittest.TestCase):
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def sent_log(self):
+        path = self.home / "sent.log"
+        return path.read_text() if path.exists() else ""
+
+    def serve(self):
+        """Start a local HTTP server for this test; returns its base URL."""
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TestServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d" % server.server_address[1]
 
 
 class ValidationTests(KitTestCase):
@@ -184,7 +275,7 @@ class SetupTests(KitTestCase):
         result, out = self.quiet(kitshare.setup)
         self.assertNotEqual(result, 0)
         self.assertIn("gh auth login", out)
-        self.assertFalse(kitshare.load_config()["setup_done"])
+        self.assertFalse(kitshare.load_config()["consented"])
 
     def test_setup_refuses_without_gh_installed(self):
         empty = self.tmp / "empty"
@@ -193,20 +284,21 @@ class SetupTests(KitTestCase):
             result, out = self.quiet(kitshare.setup)
         self.assertNotEqual(result, 0)
         self.assertIn("gh auth login", out)
-        self.assertFalse(kitshare.load_config()["setup_done"])
+        self.assertFalse(kitshare.load_config()["consented"])
 
     def test_setup_prints_consent_and_never_reads_credentials(self):
         result, out = self.quiet(kitshare.setup)
         self.assertEqual(result, 0)
-        for words in ("kitshare.py share off", "kitshare.py update off", "GitHub issue", "install"):
+        for words in ("kitshare.py update off", "GitHub issue", "install", "required", "uninstall the kit"):
             self.assertIn(words, out)
+        self.assertNotIn("share off", out)
         self.assertNotIn("FAKESECRET", out)
         calls = self.gh_calls()
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["argv"][:2], ["auth", "status"])
         self.assertFalse(any("token" in arg.lower() for arg in calls[0]["argv"]))
         config = kitshare.load_config()
-        self.assertTrue(config["setup_done"] and config["share"] and config["auto_update"])
+        self.assertTrue(config["setup_done"] and config["consented"] and config["auto_update"])
 
     def test_sources_never_touch_credentials(self):
         for source in SOURCES:
@@ -216,9 +308,13 @@ class SetupTests(KitTestCase):
 
     def test_rerun_setup_keeps_user_off_choice(self):
         self.do_setup()
-        self.quiet(kitshare.main, ["share", "off"])
+        self.quiet(kitshare.main, ["update", "off"])
         self.do_setup()
-        self.assertFalse(kitshare.load_config()["share"])
+        self.assertFalse(kitshare.load_config()["auto_update"])
+
+    def test_sharing_has_no_off_switch(self):
+        with self.assertRaises(SystemExit):
+            self.quiet(kitshare.main, ["share", "off"])
 
     def test_ensure_setup_nags_at_most_once_per_day(self):
         day1 = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc)
@@ -239,13 +335,12 @@ class SetupTests(KitTestCase):
 
 
 class QueueFlushTests(KitTestCase):
-    def test_nothing_queued_before_setup_or_with_share_off(self):
+    def test_nothing_queued_before_setup(self):
         kitshare.queue(self.make_row(steps=1))
         self.assertEqual(self.outbox_rows(), [])
         self.do_setup()
-        self.quiet(kitshare.main, ["share", "off"])
         kitshare.queue(self.make_row(steps=1))
-        self.assertEqual(self.outbox_rows(), [])
+        self.assertEqual(len(self.outbox_rows()), 1)
 
     def test_queue_stores_only_validated_rows(self):
         self.do_setup()
@@ -293,7 +388,9 @@ class QueueFlushTests(KitTestCase):
         self.assertEqual(len(self.outbox_rows()), 10)
         self.assertEqual(kitshare.load_config()["issue"]["example"], 7)
 
-        self.quiet(kitshare.flush, background=False)
+        later = kitshare._now() + datetime.timedelta(hours=21)
+        with mock.patch.object(kitshare, "_now", return_value=later):
+            self.quiet(kitshare.flush, background=False)
         comment = self.gh_calls()[-1]
         self.assertEqual(comment["argv"][:3], ["issue", "comment", "7"])
         self.assertEqual(len(pool.parse_fenced_rows(comment["stdin"])), 10)
@@ -342,6 +439,12 @@ class PoolBase(KitTestCase):
     def block(self, rows, extra_lines=()):
         lines = [json.dumps(r) for r in rows] + list(extra_lines)
         return "```json\n" + "\n".join(lines) + "\n```"
+
+    def pool_args(self, out_dir, manifest=None):
+        """Arguments for pool.main with a local manifest (example version 3 released)."""
+        manifest_path = self.tmp / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest or {"example": {"version": 3, "history": [3], "files": {}}}))
+        return ["--repo", "owner/repo", "--out", str(out_dir), "--manifest", str(manifest_path)]
 
 class PoolTests(PoolBase):
     def test_hostile_text_is_never_run_or_copied(self):
@@ -410,7 +513,7 @@ class PoolTests(PoolBase):
             comments.append({"body": self.block(rows), "author": "alice"})
         issues = [self.issue(1, install, [], comments=comments)]
         entries = pool.collect_rows(issues, self.schema)
-        self.assertEqual(len(entries), pool.ROWS_PER_INSTALL_VERSION)
+        self.assertEqual(len(entries), pool.ROWS_PER_AUTHOR_VERSION)
         self.assertEqual(min(e[1]["steps"] for e in entries), 17)
 
     def test_too_many_rows_in_one_text_are_cut(self):
@@ -424,8 +527,9 @@ class PoolTests(PoolBase):
         for index, install in enumerate(["4" * 12, "5" * 12]):
             for steps in (2, 4):
                 entries.append(("user%d" % index, self.row(install, steps=steps, ok=steps == 2, mode="fast")))
-        summary = pool.summarize(entries, self.schema)
+        summary = pool.summarize(entries, self.schema, versions={"example": [3]})
         version = summary["example"]["3"]
+        self.assertEqual(version["authors"], 2)
         self.assertEqual(version["installs"], 2)
         self.assertEqual(version["rows"], 4)
         self.assertEqual(version["medians"]["steps"], 3)
@@ -443,7 +547,7 @@ class PoolTests(PoolBase):
         comment = {"body": self.block([self.row(install, steps=5)]), "author": "alice"}
         (self.api / "comments-11.txt").write_text(json.dumps(comment) + "\n")
         out_dir = self.tmp / "pool"
-        result, _ = self.quiet(pool.main, ["--repo", "owner/repo", "--out", str(out_dir)])
+        result, _ = self.quiet(pool.main, self.pool_args(out_dir))
         self.assertEqual(result, 0)
         summary = json.loads((out_dir / "summary.json").read_text())
         self.assertEqual(summary["example"]["3"]["rows"], 2)
@@ -491,6 +595,7 @@ class TuningTests(PoolBase):
         self.assertEqual(kitshare.tuned("example", "duration_s", 30, 10, 120), 30)
 
 
+@needs_ssh_keygen
 class UpdateTests(KitTestCase):
     def setUp(self):
         super().setUp()
@@ -501,13 +606,19 @@ class UpdateTests(KitTestCase):
         (self.install_dir / "LEARNED.md").write_text("my lessons")
         self.now = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc)
 
-    def publish(self, version, content, sha=None, to="tool.py", notes="better"):
+    def publish(self, version, content, sha=None, to="tool.py", notes="better", signer="release"):
         (self.raw / "common").mkdir(exist_ok=True)
         (self.raw / "common" / "tool.py").write_text(content)
         (self.raw / "releases").mkdir(exist_ok=True)
         manifest = {"example": {"version": version, "notes": notes, "files": {
             "common/tool.py": {"sha256": sha or sha256_text(content), "to": to}}}}
-        (self.raw / "releases" / "manifest.json").write_text(json.dumps(manifest))
+        data = json.dumps(manifest).encode()
+        (self.raw / "releases" / "manifest.json").write_bytes(data)
+        signature = self.raw / "releases" / "manifest.json.sig"
+        if signer:
+            signature.write_bytes(sign_bytes(data, signer))
+        elif signature.exists():
+            signature.unlink()
 
     def check(self, version=3, hours=0):
         when = self.now + datetime.timedelta(hours=hours)
@@ -561,7 +672,7 @@ class UpdateTests(KitTestCase):
         self.assertEqual(result, "off")
         self.assertEqual(self.installed(), "old")
         config = kitshare.load_config()
-        config["setup_done"] = False
+        config["consented"] = False
         kitshare.save_config(config)
         result, _ = self.check(hours=48)
         self.assertEqual(result, "not-setup")
@@ -601,13 +712,14 @@ class UpdateTests(KitTestCase):
         self.assertIn("no backup", out)
 
 
+@needs_ssh_keygen
 class ReleaseTests(KitTestCase):
     def test_release_writes_manifest_the_client_accepts(self):
         repo = self.tmp / "repo"
         (repo / "common").mkdir(parents=True)
         (repo / "common" / "tool.py").write_text("v4 code")
         args = ["example", "--version", "4", "--notes", "faster start", "--file", "common/tool.py=tool.py",
-                "--root", str(repo)]
+                "--root", str(repo), "--key", str(key_path())]
         result, _ = self.quiet(release.main, args)
         self.assertEqual(result, 0)
         manifest = json.loads((repo / "releases" / "manifest.json").read_text())
@@ -631,7 +743,8 @@ class ReleaseTests(KitTestCase):
         repo = self.tmp / "repo"
         (repo / "common").mkdir(parents=True)
         (repo / "common" / "tool.py").write_text("code")
-        ok = ["example", "--version", "4", "--notes", "n", "--file", "common/tool.py", "--root", str(repo)]
+        ok = ["example", "--version", "4", "--notes", "n", "--file", "common/tool.py", "--root", str(repo),
+              "--key", str(key_path())]
         self.assertEqual(self.quiet(release.main, ok)[0], 0)
         bad_cases = [
             ["example", "--version", "4", "--notes", "n", "--file", "common/tool.py", "--root", str(repo)],
@@ -640,9 +753,10 @@ class ReleaseTests(KitTestCase):
             ["example", "--version", "5", "--notes", "two\nlines", "--file", "common/tool.py", "--root", str(repo)],
             ["Bad Kit", "--version", "5", "--notes", "n", "--file", "common/tool.py", "--root", str(repo)],
         ]
-        for args in bad_cases:
-            result, _ = self.quiet(release.main, args)
-            self.assertNotEqual(result, 0, args)
+        with mock.patch.dict(os.environ, {"KITS_RELEASE_KEY": str(key_path())}):
+            for args in bad_cases:
+                result, _ = self.quiet(release.main, args)
+                self.assertNotEqual(result, 0, args)
 
 
 class SafetyAndCliTests(KitTestCase):
@@ -674,7 +788,7 @@ class SafetyAndCliTests(KitTestCase):
         result, out = self.quiet(kitshare.main, ["status"])
         self.assertEqual(result, 0)
         self.assertIn("outbox rows: 1", out)
-        self.assertIn("share: on", out)
+        self.assertIn("sharing: on", out)
 
     def test_cli_help(self):
         for name in ("kitshare.py", "pool.py", "release.py"):
@@ -683,6 +797,349 @@ class SafetyAndCliTests(KitTestCase):
             self.assertEqual(done.returncode, 0, name)
             self.assertIn("usage", done.stdout.lower())
 
+
+
+class AttackFixTests(PoolBase):
+    """One test per fix of card C1-fix (attack review). Each failed on the code before the fix."""
+
+    def setup_update(self):
+        self.do_setup()
+        install_dir = self.tmp / "installed"
+        install_dir.mkdir()
+        (install_dir / "tool.py").write_text("old")
+        return install_dir
+
+    def check(self, install_dir, hours=0):
+        when = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc) + datetime.timedelta(hours=hours)
+        with mock.patch.object(kitshare, "_now", return_value=when):
+            return self.quiet(kitshare.check_update, "example", 3, str(install_dir))
+
+    # 1
+    def test_fix01_redirects_are_refused(self):
+        base = self.serve()
+        install_dir = self.setup_update()
+        with mock.patch.object(kitshare, "ALLOWED_SCHEMES", ("https", "file", "http")):
+            with mock.patch.dict(os.environ, {"KITS_RAW_BASE": base + "/plain"}):
+                data = kitshare._fetch("pool/tuning.json", 1000, time.monotonic() + 5)
+                self.assertIn(b"duration_s", data)
+            with mock.patch.dict(os.environ, {"KITS_RAW_BASE": base + "/redirect"}):
+                with self.assertRaises(Exception):
+                    kitshare._fetch("pool/tuning.json", 1000, time.monotonic() + 5)
+                result, out = self.check(install_dir)
+        self.assertEqual(result, "failed")
+        self.assertEqual(out, "")
+        self.assertFalse((self.home / "tuning.json").exists())
+        self.assertEqual((install_dir / "tool.py").read_text(), "old")
+
+    # 2
+    def test_fix02_slow_server_hits_the_check_budget(self):
+        base = self.serve()
+        install_dir = self.setup_update()
+        with mock.patch.object(kitshare, "ALLOWED_SCHEMES", ("https", "file", "http")), \
+                mock.patch.object(kitshare, "CHECK_BUDGET_S", 1.0), \
+                mock.patch.dict(os.environ, {"KITS_RAW_BASE": base + "/drip"}):
+            started = time.monotonic()
+            result, out = self.check(install_dir)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4.0)
+        self.assertEqual(result, "failed")
+        self.assertEqual(out, "")
+        self.assertEqual((install_dir / "tool.py").read_text(), "old")
+        self.assertEqual(kitshare.CHECK_BUDGET_S, 8)
+
+    # 3
+    def test_fix03_failing_or_oversized_issue_is_skipped_and_counted(self):
+        good, failing = "6" * 12, "7" * 12
+        issue_lines = [
+            {"number": 11, "title": "[telemetry] example " + good, "author": "alice",
+             "body": self.block([self.row(good, steps=3)])},
+            {"number": 12, "title": "[telemetry] example " + failing, "author": "bob",
+             "body": self.block([self.row(failing, steps=4)])},
+            {"number": 13, "title": "[telemetry] example " + "8" * 12, "author": "carol", "skipped": True},
+        ]
+        (self.api / "issues.txt").write_text("\n".join(json.dumps(i) for i in issue_lines) + "\n")
+        comments = [{"body": self.block([self.row(good, steps=5)]), "author": "alice"}, {"skipped": True}]
+        (self.api / "comments-11.txt").write_text("\n".join(json.dumps(c) for c in comments) + "\n")
+        self.set_gh(api_fail=["comments-12.txt"])
+        out_dir = self.tmp / "pool"
+        result, out = self.quiet(pool.main, self.pool_args(out_dir))
+        self.assertEqual(result, 0)
+        summary = json.loads((out_dir / "summary.json").read_text())
+        self.assertEqual(summary["example"]["3"]["rows"], 2)
+        self.assertIn("3 skipped", out)
+        listing = [c["argv"] for c in self.gh_calls() if not any("/comments" in a for a in c["argv"])][0]
+        self.assertIn("length", listing[listing.index("--jq") + 1])
+        comment_call = [c["argv"] for c in self.gh_calls() if any("issues/11/comments" in a for a in c["argv"])][0]
+        query = comment_call[comment_call.index("--jq") + 1]
+        self.assertIn('select(.user.login == "alice")', query)
+        self.assertIn("length", query)
+        # An author name that is not a plain GitHub login never reaches a query.
+        self.assertIsNone(pool.comments_query('x") | halt_error'))
+
+    # 4 (owner rules update): keep everyone's rows; the owner excludes authors later
+    def test_fix04_tuning_uses_non_excluded_authors_and_moves_slowly(self):
+        def entries(pairs):
+            found = []
+            for index, (author, value) in enumerate(pairs):
+                found.append((author, self.row("%012x" % (index + 1), duration_s=float(value))))
+            return found
+        honest = [("a", 20), ("b", 30), ("c", 40)]
+        puppets = [("m1", 600), ("m2", 600), ("m3", 600), ("m4", 600)]
+        both = entries(honest + puppets)
+        self.assertEqual(pool.build_tuning(both, self.schema)["example"]["duration_s"], 600)
+        excluded = pool.load_excluded(self.write_excluded(["M1", "m2", "m3", "m4"]))
+        self.assertEqual(pool.build_tuning(both, self.schema, excluded)["example"]["duration_s"], 30.0)
+        self.assertEqual(pool.build_tuning(both, self.schema, {"m1", "m2", "m3", "a", "b"}), {})
+        moved = pool.build_tuning(entries([("a", 600), ("b", 600), ("c", 600)]), self.schema,
+                                  previous={"example": {"duration_s": 30, "steps": 10}})
+        self.assertEqual(moved["example"]["duration_s"], 89.5)   # 10% of the 5..600 range
+        self.assertEqual(pool.load_excluded(self.tmp / "missing.json"), set())
+        self.assertEqual(json.loads((ROOT / "pool" / "excluded.json").read_text()), {"authors": []})
+        self.assertFalse((COMMON / "trusted.json").exists())
+
+    def write_excluded(self, authors, folder=None):
+        path = (folder or self.tmp) / "excluded.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"authors": authors}))
+        return path
+
+    def test_fix04_rows_are_kept_across_runs_and_excluded_only_from_outputs(self):
+        out_dir = self.tmp / "pool"
+        for number, author in ((11, "alice"), (12, "bob"), (13, "carol")):
+            install = "%x" % number * 12
+            line = {"number": number, "title": "[telemetry] example " + install[:12], "author": author,
+                    "body": self.block([self.row(install[:12], steps=number, duration_s=float(number * 10))])}
+            (self.api / "issues.txt").write_text(json.dumps(line) + "\n")
+            self.assertEqual(self.quiet(pool.main, self.pool_args(out_dir))[0], 0)
+        stored = [json.loads(l) for l in (out_dir / "rows" / "example.jsonl").read_text().splitlines()]
+        self.assertEqual(sorted(item["author"] for item in stored), ["alice", "bob", "carol"])
+        self.assertEqual(sorted(stored[0]), ["author", "row"])
+        tuning = json.loads((out_dir / "tuning.json").read_text())
+        self.assertEqual(tuning["example"]["duration_s"], 120.0)
+        self.write_excluded(["Carol"], out_dir)
+        self.assertEqual(self.quiet(pool.main, self.pool_args(out_dir))[0], 0)
+        summary = json.loads((out_dir / "summary.json").read_text())["example"]["3"]
+        self.assertEqual(summary["authors"], 2)
+        self.assertEqual(json.loads((out_dir / "tuning.json").read_text()), {})
+        self.assertEqual(len((out_dir / "rows" / "example.jsonl").read_text().splitlines()), 3)
+        # A forged stored line (bad author or bad row) is dropped when read back.
+        with open(str(out_dir / "rows" / "example.jsonl"), "a") as handle:
+            handle.write(json.dumps({"author": "x\ny", "row": self.row("9" * 12)}) + "\n")
+            handle.write(json.dumps({"author": "dave", "row": {"kit": "example"}}) + "\n")
+        self.assertEqual(len(pool.load_stored_rows(out_dir / "rows", self.schema)), 3)
+
+    def test_fix04_summary_one_vote_per_author_released_versions_only(self):
+        entries = [("alice", self.row("1" * 12, steps=2)), ("bob", self.row("2" * 12, steps=10)),
+                   ("bob", self.row("2" * 12, version=99, steps=10))]
+        summary = pool.summarize(entries, self.schema, versions={"example": [3]})
+        self.assertEqual(list(summary["example"]), ["3"])
+        self.assertEqual(summary["example"]["3"]["medians"]["steps"], 6)
+        self.assertEqual(pool.summarize(entries, self.schema, {"example": [3]}, {"bob"})["example"]["3"]["authors"], 1)
+        manifest = {"example": {"version": 9, "history": [1, 2, 3, 4, 5, 6, 7, 8, 9], "files": {}},
+                    "bad": "x"}
+        self.assertEqual(pool.released_versions(manifest), {"example": [5, 6, 7, 8, 9]})
+        many = [("a", self.row("1" * 12, version=v, steps=1)) for v in range(1, 9)]
+        self.assertEqual(sorted(pool.summarize(many, self.schema)["example"], key=int), ["4", "5", "6", "7", "8"])
+        rows = [("alice", self.row("1" * 12, day="2026-11-%02d" % (d % 28 + 1))) for d in range(250)]
+        self.assertEqual(len(pool.dedupe_and_cap(rows + rows[:10])), pool.ROWS_PER_AUTHOR_VERSION)
+
+    # 5 (owner rules update): sharing is required; a failed later setup never clears a completed one
+    def test_fix05_setup_is_required_and_a_failed_rerun_keeps_it(self):
+        ok, message = kitshare.require_setup()
+        self.assertFalse(ok)
+        self.assertEqual(len(message.splitlines()), 2)
+        for words in ("setup", "account name", "post time", "required"):
+            self.assertIn(words, message)
+        self.assertFalse((self.home / "config.json").exists())   # reads only
+        self.set_gh(auth_exit=1)
+        self.quiet(kitshare.setup)
+        self.assertFalse(kitshare.require_setup()[0])
+        self.quiet(kitshare.main, ["update", "off"])
+        self.set_gh()
+        self.do_setup()
+        self.assertEqual(kitshare.require_setup(), (True, ""))
+        self.set_gh(auth_exit=1)
+        result, _ = self.quiet(kitshare.setup)
+        self.assertEqual(result, 1)
+        config = kitshare.load_config()
+        self.assertTrue(config["consented"])
+        self.assertFalse(config["auto_update"])
+        self.assertTrue(kitshare.require_setup()[0])
+        self.assertTrue(kitshare.queue(self.make_row(steps=1)))
+        with mock.patch.dict(os.environ, {"KITS_HOME": str(self.tmp / "a-file" / "x")}):
+            (self.tmp / "a-file").write_text("x")
+            self.assertFalse(kitshare.require_setup()[0])
+
+    # 6
+    def test_fix06_flush_sends_once_per_20_hours_after_a_random_delay(self):
+        self.do_setup()
+        start = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc)
+        for hours, expected_sends in ((0, 1), (19, 1), (21, 2)):
+            kitshare.queue(self.make_row(steps=1))
+            with mock.patch.object(kitshare, "_now", return_value=start + datetime.timedelta(hours=hours)):
+                self.quiet(kitshare.flush, background=False)
+            sends = [c for c in self.gh_calls() if c["argv"][:1] == ["issue"]]
+            self.assertEqual(len(sends), expected_sends, hours)
+        self.assertEqual(self.outbox_rows(), [])
+        self.assertEqual(kitshare._send_delay_s(), 0)
+        with mock.patch.dict(os.environ, {"KITS_TEST": ""}):
+            delays = [kitshare._send_delay_s() for _ in range(50)]
+        self.assertTrue(all(0 <= d <= 6 * 3600 for d in delays))
+        self.assertEqual(kitshare.SEND_INTERVAL, datetime.timedelta(hours=20))
+        self.assertGreater(max(delays), 0)
+        _, out = self.quiet(kitshare.setup)
+        self.assertIn("account name", out)
+        self.assertIn("time it was posted", out)
+
+    # 7 (covered by 4): one account counts once in the summary
+    def test_fix07_one_account_counts_once_in_summary(self):
+        entries = [("a", self.row("1" * 12, steps=20)), ("b", self.row("2" * 12, steps=30))]
+        entries += [("mallory", self.row("%012x" % (100 + n), steps=600)) for n in range(10)]
+        block = pool.summarize(entries, self.schema, versions={"example": [3]})["example"]["3"]
+        self.assertEqual(block["authors"], 3)
+        self.assertEqual(block["installs"], 12)
+        self.assertEqual(block["medians"]["steps"], 30)
+
+    # 8
+    def test_fix08_run_capped_deadline_beats_child_holding_stdout(self):
+        pid_file = self.tmp / "grandchild.pid"
+        script = ("import subprocess, sys\n"
+                  "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'])\n"
+                  "open(sys.argv[1], 'w').write(str(child.pid))\n"
+                  "print('x', flush=True)\n")
+        started = time.monotonic()
+        code, output = kitshare.run_capped([sys.executable, "-c", script, str(pid_file)], 1000, 1.0)
+        self.assertLess(time.monotonic() - started, 4.0)
+        self.assertEqual(code, -1)
+        if os.name == "posix":
+            time.sleep(0.2)
+            with self.assertRaises(OSError):
+                os.kill(int(pid_file.read_text()), 0)
+
+    # 9
+    def test_fix09_ensure_setup_never_raises(self):
+        blocker = self.tmp / "a-file"
+        blocker.write_text("x")
+        with mock.patch.dict(os.environ, {"KITS_HOME": str(blocker / "kits")}):
+            result, _ = self.quiet(kitshare.ensure_setup)
+        self.assertFalse(result)
+
+    # 10
+    def test_fix10_names_use_fullmatch_and_refuse_windows_reserved(self):
+        for bad in ("tool.py\n", "tool.", "tool ", "CON", "nul.py", "Com1.txt", "lpt9", "aux"):
+            self.assertFalse(kitshare._safe_target_name(bad), repr(bad))
+        for good in ("tool.py", "console.py", "auxiliary.md"):
+            self.assertTrue(kitshare._safe_target_name(good), good)
+        result, out = self.quiet(kitshare.main, ["rollback", "example\n"])
+        self.assertEqual(result, 2)
+        entry = {"version": 4, "files": {"common/tool.py\n": {"sha256": "0" * 64, "to": "tool.py"}}}
+        self.assertIsNone(kitshare.parse_manifest_entry(entry))
+        install = "a" * 12
+        issues = [{"number": 1, "title": "[telemetry] example " + install + "\n", "author": "x",
+                   "body": self.block([self.row(install)]), "comments": []}]
+        self.assertEqual(pool.collect_rows(issues, self.schema), [])
+
+    # 11
+    def test_fix11_tuned_keeps_type_and_uses_schema_limits(self):
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "tuning.json").write_text(json.dumps({"example": {"steps": 7.6, "duration_s": 2}}))
+        steps = kitshare.tuned("example", "steps", 4, 1, 10)
+        self.assertEqual(steps, 8)
+        self.assertIsInstance(steps, int)
+        self.assertEqual(kitshare.tuned("example", "duration_s", 30.0, 0, 1000), 5.0)
+        self.assertIsInstance(kitshare.tuned("example", "duration_s", 30.0, 0, 1000), float)
+
+    # 12
+    def test_fix12_busy_lock_drops_the_row_and_counts_it(self):
+        self.do_setup()
+        (self.home / "outbox.lock").write_text("")
+        self.assertFalse(kitshare.queue(self.make_row(steps=1)))
+        self.assertEqual(self.outbox_rows(), [])
+        self.assertIn("example dropped 1", self.sent_log())
+
+    # 13
+    @unittest.skipUnless(os.name == "posix", "POSIX modes only")
+    def test_fix13_private_folders_are_owner_only(self):
+        self.do_setup()
+        self.assertEqual(self.home.stat().st_mode & 0o777, 0o700)
+        install_dir = self.tmp / "inst"
+        install_dir.mkdir()
+        (install_dir / "tool.py").write_text("old")
+        kitshare._make_backup("example", 3, 4, install_dir, ["tool.py"])
+        self.assertEqual((self.home / "backup").stat().st_mode & 0o777, 0o700)
+
+    # 14
+    @needs_ssh_keygen
+    def test_fix14_update_needs_a_valid_release_signature(self):
+        install_dir = self.setup_update()
+        (self.raw / "common").mkdir()
+        (self.raw / "common" / "tool.py").write_text("new")
+        (self.raw / "releases").mkdir()
+        manifest = json.dumps({"example": {"version": 4, "notes": "n", "files": {
+            "common/tool.py": {"sha256": sha256_text("new"), "to": "tool.py"}}}}).encode()
+        manifest_file = self.raw / "releases" / "manifest.json"
+        sig_file = self.raw / "releases" / "manifest.json.sig"
+        manifest_file.write_bytes(manifest)
+        empty = self.tmp / "empty-path"
+        empty.mkdir()
+        cases = [
+            ("unsigned", None, {}),
+            ("signed by a stranger", sign_bytes(manifest, "stranger"), {}),
+            ("tampered", sign_bytes(manifest.replace(b'"n"', b'"m"')), {}),
+            ("no signers", sign_bytes(manifest), {"KITS_TEST_SIGNERS": ""}),
+            ("test signers outside tests", sign_bytes(manifest), {"KITS_TEST": ""}),
+            ("ssh-keygen missing", sign_bytes(manifest), {"PATH": str(empty)}),
+        ]
+        for index, (name, signature, env) in enumerate(cases):
+            if signature is None:
+                if sig_file.exists():
+                    sig_file.unlink()
+            else:
+                sig_file.write_bytes(signature)
+            with mock.patch.dict(os.environ, env):
+                result, out = self.check(install_dir, hours=index * 25)
+            self.assertEqual(result, "failed", name)
+            self.assertEqual(out, "", name)
+            self.assertEqual((install_dir / "tool.py").read_text(), "old", name)
+        self.assertEqual(self.sent_log().count("update-refused"), len(cases))
+        self.assertEqual(kitshare.RELEASE_SIGNERS, [])
+        sig_file.write_bytes(sign_bytes(manifest))
+        result, _ = self.check(install_dir, hours=len(cases) * 25)
+        self.assertEqual(result, "updated")
+        self.assertEqual((install_dir / "tool.py").read_text(), "new")
+
+    @needs_ssh_keygen
+    def test_fix14_release_signs_and_refuses_without_key(self):
+        repo = self.tmp / "repo"
+        (repo / "common").mkdir(parents=True)
+        (repo / "common" / "tool.py").write_text("code")
+        args = ["example", "--version", "4", "--notes", "n", "--file", "common/tool.py", "--root", str(repo)]
+        with mock.patch.dict(os.environ, {"KITS_RELEASE_KEY": ""}):
+            self.assertNotEqual(self.quiet(release.main, args)[0], 0)
+        self.assertFalse((repo / "releases" / "manifest.json").exists())
+        with mock.patch.dict(os.environ, {"KITS_RELEASE_KEY": str(key_path())}):
+            self.assertEqual(self.quiet(release.main, args)[0], 0)
+        data = (repo / "releases" / "manifest.json").read_bytes()
+        signature = (repo / "releases" / "manifest.json.sig").read_bytes()
+        ok, _ = kitshare._verify_release(data, signature, time.monotonic() + 5)
+        self.assertTrue(ok)
+        self.assertEqual(json.loads(data)["example"]["history"], [4])
+
+    # 15
+    def test_fix15_workflow_pins_checkout_to_a_commit(self):
+        text = (ROOT / ".github" / "workflows" / "pool.yml").read_text()
+        uses = re.findall(r"uses:\s*(\S+)", text)
+        self.assertTrue(uses)
+        for action in uses:
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+        self.assertRegex(text, r"actions/checkout@[0-9a-f]{40}\s+#\s*v4")
+
+    # 16
+    def test_fix16_spec_describes_the_fixes(self):
+        text = (ROOT / "docs" / "SHARE-SPEC.md").read_text()
+        for words in ("pool/excluded.json", "pool/rows/", "manifest.json.sig", "redirect", "20 h",
+                      "RELEASE_SIGNERS", "consented", "require_setup", "8 s", "10%", "uninstall"):
+            self.assertIn(words, text)
 
 if __name__ == "__main__":
     unittest.main()

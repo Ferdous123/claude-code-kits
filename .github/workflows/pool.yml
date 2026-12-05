@@ -1,6 +1,7 @@
 name: pool
 
-# Pools [telemetry] issues into pool/summary.json and pool/tuning.json (docs/SHARE-SPEC.md section 5).
+# Pools [telemetry] issues into pool/rows/*.jsonl, pool/summary.json and pool/tuning.json
+# (docs/SHARE-SPEC.md section 5).
 # Issue text is untrusted: it is only read by common/pool.py through `gh api`, never placed in this file's
 # expressions or in any shell command.
 
@@ -22,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Pool telemetry
         env:
@@ -31,12 +32,12 @@ jobs:
 
       - name: Commit pool files if changed
         run: |
-          git add pool/summary.json pool/tuning.json
+          git add pool/summary.json pool/tuning.json pool/rows
           if git diff --cached --quiet; then
             echo "pool unchanged"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "pool: update summary and tuning"
+          git commit -m "pool: update rows, summary and tuning"
           git push
