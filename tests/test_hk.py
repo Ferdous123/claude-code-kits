@@ -912,11 +912,14 @@ class TestCommands(ProjectCase):
         self.assertEqual(lines[7], "Findings: 0")
 
     def test_quiz(self):
-        """quiz prints the six fixed questions."""
-        code, out, _ = self.p.hk("quiz")
+        """quiz prints its seed and the questions drawn from this handoff (v5: the six fixed questions
+        could not fail, audit C; test_hk_v5 TestQuiz covers the new quiz)."""
+        code, out, _ = self.p.hk("quiz", "--seed", "1")
         self.assertEqual(code, 0)
-        self.assertEqual(len(out.strip().split("\n")), 6)
-        self.assertIn("6. How many parked branches", out)
+        lines = out.strip().split("\n")
+        self.assertTrue(lines[0].startswith("QUIZ seed 1:"), out)
+        self.assertEqual(len(lines), 9)
+        self.assertIn("What is the tip of parked branch feature-x?", out)
 
     def test_facts(self):
         """facts prints the integration tips, unmerged branches, ledgers, reads and worktrees."""
@@ -1955,7 +1958,13 @@ class TestRound4(HookCase):
         boot_n = re.search(r"BOOT (\d+) chars", boot_out).group(1)
         self.p.hk("check")
         self.p.write(".hk/check_runs.tsv", "t\tc1\tC4,C7\nt\tc2\tC7\nt\tc3\t\nt\tc4\tC9\n")
-        code, out, err = self.p.hk("record", "--coldstart", "5/6")
+        # v5: --coldstart takes only a score stored by hk grade (audit C); one answer is wrong here.
+        code, key, _ = self.p.hk("key", "--seed", "1")
+        answers = os.path.join(self.tmp, "answers.txt")
+        with open(answers, "w", encoding="utf-8") as fh:
+            fh.write(key.replace("1. M1 walking skeleton", "1. M2"))
+        self.p.hk("grade", answers, "--seed", "1")
+        code, out, err = self.p.hk("record", "--coldstart", "7/8")
         self.assertEqual(code, 0, err)
         rows = [l.split("\t") for l in self.p.read("docs/HK_METRICS.tsv").strip().split("\n")]
         self.assertEqual(rows[0], hk.METRICS_COLUMNS)
@@ -1969,7 +1978,7 @@ class TestRound4(HookCase):
         self.assertEqual(row["fetched"], "docs/guide.md#Setup")
         self.assertEqual(row["unused_when"], "1")
         self.assertEqual(row["budget_level"], "2")
-        self.assertEqual(row["coldstart"], "5/6")
+        self.assertEqual(row["coldstart"], "7/8")
         self.assertEqual(row["learned_ids"], "-")
         self.assertEqual(os.path.getsize(self.p.path(".hk/reads.tsv")), 0)
         self.assertEqual(os.path.getsize(self.p.path(".hk/check_runs.tsv")), 0)

@@ -58,6 +58,33 @@ class V5Case(HookCase):
         self.p.push()
         self.point_state_at_head()
 
+    def hk_env(self, extra, *args):
+        """Run hk with extra environment variables. Return (exit code, stdout, stderr)."""
+        env = dict(TEST_ENV)
+        env.update(extra)
+        proc = subprocess.run([sys.executable, HK] + list(args), cwd=self.p.work, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return (proc.returncode, proc.stdout.decode("utf-8", "replace"),
+                proc.stderr.decode("utf-8", "replace"))
+
+    def write_metrics(self, rows):
+        """Write docs/HK_METRICS.tsv from dicts; missing columns are '-' (numbers 0 where tune needs them)."""
+        base = {"time": "2026-01-01T00:00:00Z", "machine": "m", "commit": "c", "boot_chars": "1000",
+                "handoff_chars": "500", "unused_when": "0", "budget_level": "0"}
+        lines = ["\t".join(hk.METRICS_COLUMNS)]
+        for row in rows:
+            merged = dict(base)
+            merged.update(row)
+            lines.append("\t".join(merged.get(c, "-") for c in hk.METRICS_COLUMNS))
+        self.p.write("docs/HK_METRICS.tsv", "\n".join(lines) + "\n")
+
+    def answers_file(self, text):
+        """Write an answers file outside the repository and return its path."""
+        path = os.path.join(self.tmp, "answers.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
 
 # ------------------------------------------------------------------ part 1, section E
 
@@ -355,6 +382,239 @@ class TestSessionsWithoutHandoff(V5Case):
         out = self.hk_ok("record")
         self.assertIn("work commits since handoff: 1", out)
         self.assertIn("handoffs without metrics row: 2", out)
+
+
+# ------------------------------------------------------------------ part 2, items 1-5
+
+class TestMisses(V5Case):
+    """Item 1: hk miss and the miss counts in the metrics row."""
+
+    def test_unknown_tag_is_refused(self):
+        code, _, _ = self.p.hk("miss", "felt_wrong")
+        self.assertEqual(code, 2)
+
+    def test_record_counts_misses_since_the_previous_record(self):
+        self.hk_ok("miss", "wrong_next")
+        self.hk_ok("miss", "wrong_next")
+        self.hk_ok("miss", "stale_ref")
+        self.hk_ok("record")
+        row = self.metrics_rows()[-1]
+        self.assertEqual((row["misses"], row["miss_wrong_next"], row["miss_stale_ref"],
+                          row["miss_had_to_ask_owner"]), ("3", "2", "1", "0"))
+        self.hk_ok("record")
+        self.assertEqual(self.metrics_rows()[-1]["misses"], "0")
+
+
+class TestQuiz(V5Case):
+    """Item 2 and audit E8: a quiz drawn from this handoff's facts, graded mechanically."""
+
+    def add_read_when_rows(self, count):
+        """Add Read-when rows so the handoff has more askable facts than one quiz asks."""
+        rows = "\n".join("| trigger %d | `docs/guide.md#Usage` |" % n for n in range(count))
+        self.cite("| editing src | `docs/lessons/core.md` |", rows)
+
+    def questions(self, seed):
+        out = self.hk_ok("quiz", "--seed", str(seed))
+        lines = out.strip().split("\n")
+        self.assertTrue(lines[0].startswith("QUIZ seed %d" % seed), out)
+        return lines[1:]
+
+    def test_quiz_asks_every_fact_when_there_are_8_or_fewer(self):
+        self.assertEqual(len(self.questions(3)), 8)
+        self.assertEqual(self.questions(3), self.questions(4))
+
+    def test_quiz_draws_8_by_seed_when_there_are_more(self):
+        self.add_read_when_rows(10)
+        first = self.questions(1)
+        self.assertEqual(len(first), 8)
+        self.assertEqual(first, self.questions(1))
+        drawn = set(tuple(self.questions(seed)) for seed in range(1, 8))
+        self.assertGreater(len(drawn), 1)
+
+    def test_quiz_without_seed_prints_the_seed_it_used(self):
+        out = self.hk_ok("quiz")
+        self.assertRegex(out.split("\n")[0], r"^QUIZ seed \d+:")
+
+    def test_key_answers_grade_full_marks_and_record_takes_the_grade(self):
+        key = self.hk_ok("key", "--seed", "7")
+        out = self.hk_ok("grade", self.answers_file(key), "--seed", "7")
+        self.assertEqual(out.strip().split("\n")[-1], "GRADE 8/8")
+        self.hk_ok("record", "--coldstart", "8/8", "--coldstart-model", "smallest")
+        row = self.metrics_rows()[-1]
+        self.assertEqual((row["coldstart"], row["coldstart_right"], row["coldstart_asked"],
+                          row["coldstart_model"]), ("8/8", "8", "8", "smallest"))
+
+    def test_grading_ignores_case_spacing_and_backticks(self):
+        key = self.hk_ok("key", "--seed", "7")
+        messy = "\n".join("%s  `%s` " % (l.split(". ", 1)[0] + ".", l.split(". ", 1)[1].upper())
+                          for l in key.strip().split("\n"))
+        out = self.hk_ok("grade", self.answers_file(messy), "--seed", "7")
+        self.assertIn("GRADE 8/8", out)
+
+    def test_record_refuses_a_coldstart_not_produced_by_grade(self):
+        code, _, err = self.p.hk("record", "--coldstart", "6/6")
+        self.assertEqual(code, 2, err)
+        self.assertIn("hk grade", err)
+        self.hk_ok("grade", self.answers_file("1. wrong\n"), "--seed", "7")
+        code, _, err = self.p.hk("record", "--coldstart", "8/8")
+        self.assertEqual(code, 2, err)
+        self.p.replace("docs/HANDOFF.md", "Mac only.", "Mac and PC.")
+        code, _, err = self.p.hk("record", "--coldstart", "0/8")
+        self.assertEqual(code, 2, err)
+        self.assertIn("older handoff", err)
+
+    def test_e8_false_state_fact_and_stale_step_1_score_below_full_marks(self):
+        """E8: a careful reader answering from a handoff with a false State commit and a merged step-1
+        branch must score below full marks, because the key comes from git and the ledger."""
+        clean = self.hk_ok("key", "--seed", "1", "--as-written")
+        out = self.hk_ok("grade", self.answers_file(clean), "--seed", "1")
+        self.assertIn("GRADE 8/8", out)
+        self.p.git("checkout", "-q", "-b", "task-1")
+        self.p.write("docs/task.txt", "x\n")
+        self.p.commit("task work")
+        self.p.git("push", "-q", "origin", "task-1")
+        self.p.git("checkout", "-q", "main")
+        self.p.git("merge", "-q", "--no-edit", "--no-ff", "task-1")
+        self.p.push()
+        self.p.replace("docs/HANDOFF.md", "Main: main @ %s" % self.p.s1, "Main: main @ %s" % self.p.s2)
+        written = self.hk_ok("key", "--seed", "1", "--as-written")
+        out = self.hk_ok("grade", self.answers_file(written), "--seed", "1")
+        self.assertIn("GRADE 6/8", out)
+        self.assertIn("expected: merged", out)
+        self.assertIn("expected: %s" % self.p.s1, out)
+
+
+class TestBootGuard(V5Case):
+    """Item 3: boot growth guard and tuned budgets."""
+
+    def test_whole_large_file_in_read_first_fails_c8(self):
+        self.p.write("docs/big.md", "# Big\n\n## Part\n" + "x" * 9000 + "\n")
+        self.cite("| docs/arch.md |", "| docs/big.md |")
+        self.p.commit_push("big whole file")
+        out = self.assertFails("C8")
+        self.assertIn("whole of docs/big.md", out)
+        self.p.replace("docs/HANDOFF.md", "| docs/big.md |", "| docs/big.md#Part |")
+        self.p.commit_push("cite a section")
+        self.assertOk()
+
+    def test_over_budget_names_the_largest_read_first_part(self):
+        self.p.write("hk.json", json.dumps({"budget_boot": 900, "doc_paths": ["docs/", "hk.json"]}))
+        self.p.commit_push("small budget")
+        out = self.assertFails("C8")
+        self.assertIn("largest Read-first part: docs/arch.md", out)
+
+    def test_budget_comes_from_pooled_tuning_clamped_and_hk_json_wins(self):
+        kits = os.path.join(self.tmp, "kits")
+        os.makedirs(kits)
+        with open(os.path.join(kits, "tuning.json"), "w") as fh:
+            json.dump({"handoff": {"boot_budget_chars": 5, "handoff_budget_chars": 99999}}, fh)
+        env = {"KITS_HOME": kits}
+        _, out, _ = self.hk_env(env, "boot", "--measure")
+        self.assertIn("budget %d" % hk.BUDGET_LIMITS["budget_boot"][1], out)
+        self.p.write("hk.json", json.dumps({"budget_boot": 30000}))
+        _, out, _ = self.hk_env(env, "boot", "--measure")
+        self.assertIn("budget 30000", out)
+
+
+class TestTuneApply(V5Case):
+    """Item 4: tune --apply changes only the read map and logs a learned row for each change."""
+
+    def learned(self):
+        return self.p.read("docs/HK_LEARNED.md")
+
+    def test_apply_adds_a_file_read_off_map_in_two_sessions(self):
+        self.write_metrics([{"offmap": "docs/DECISIONS.md"}, {"offmap": "docs/DECISIONS.md"},
+                            {"first_fails": "C7"}, {"first_fails": "C7"}])
+        out = self.hk_ok("tune", "--apply")
+        self.assertIn("APPLIED add Read-when row for docs/DECISIONS.md", out)
+        self.assertIn("PROPOSE add learned note: C7", out)
+        self.assertIn("`docs/DECISIONS.md` |", self.p.read("docs/HANDOFF.md"))
+        self.assertRegex(self.learned(), r"\| M1 \| \d{4}-\d\d-\d\d \| add-read-when docs/DECISIONS.md \| "
+                                         r"offmap in 2 of last 4 rows \| r4 \|")
+        self.hk_ok("record")
+        self.assertEqual(self.metrics_rows()[-1]["tune_applied"], "1")
+
+    def test_apply_drops_a_read_when_row_never_fetched(self):
+        self.write_metrics([{}] * 6)
+        out = self.hk_ok("tune", "--apply")
+        self.assertIn("APPLIED drop Read-when row docs/lessons/core.md", out)
+        self.assertNotIn("docs/lessons/core.md", self.p.read("docs/HANDOFF.md"))
+        self.assertIn("drop-read-when docs/lessons/core.md", self.learned())
+
+    def test_apply_trims_the_largest_read_first_file_to_a_section(self):
+        self.write_metrics([{"boot_chars": "1000"}, {"boot_chars": "2000"}, {"boot_chars": "3000"}])
+        out = self.hk_ok("tune", "--apply")
+        self.assertIn("APPLIED trim Read first", out)
+        text = self.p.read("docs/HANDOFF.md")
+        self.assertIn("| `docs/arch.md#Overview` |", text)
+        self.assertIn("| more of docs/arch.md is needed | `docs/arch.md` |", text)
+
+    def test_without_apply_nothing_changes(self):
+        self.write_metrics([{}] * 6)
+        before = self.p.read("docs/HANDOFF.md")
+        out = self.hk_ok("tune")
+        self.assertIn("PROPOSE drop Read-when row", out)
+        self.assertEqual(before, self.p.read("docs/HANDOFF.md"))
+        self.assertFalse(os.path.exists(self.p.path("docs/HK_LEARNED.md")))
+
+    def test_unconfirmed_row_retires_after_10_records_confirmed_row_stays(self):
+        self.write_metrics([{}] * 10)
+        self.p.write("docs/HK_LEARNED.md", hk.LEARNED_FILE_TOP
+                     + "| M1 | 2026-01-01 | add-read-when docs/x.md | offmap twice | r1 |\n"
+                     + "| M2 | 2026-01-01 | trim-read-first docs/arch.md | boot rising | r1 |\n")
+        self.hk_ok("record")
+        text = self.learned()
+        self.assertNotIn("| M1 |", text)
+        self.assertIn("| M2 | 2026-01-01 | trim-read-first docs/arch.md | boot rising | r11 |", text)
+        row = self.metrics_rows()[-1]
+        self.assertEqual((row["learned_active"], row["learned_retired"]), ("1", "1"))
+        out = self.hk_ok("learned")
+        self.assertIn("M2 | ", out)
+
+
+class TestInit(V5Case):
+    """Item 5: hk init creates what a first handoff needs without overwriting anything."""
+
+    def fresh_project(self):
+        """A repository with one pushed commit and no handoff files."""
+        tmp = os.path.join(self.tmp, "fresh")
+        os.makedirs(tmp)
+        fresh = type(self.p)(tmp)
+        os.makedirs(fresh.remote)
+        fresh.git_in(fresh.remote, "init", "-q", "--bare")
+        fresh.git_in(fresh.remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        fresh.git_in(tmp, "clone", "-q", fresh.remote, fresh.work)
+        fresh.git("symbolic-ref", "HEAD", "refs/heads/main")
+        fresh.git("config", "user.name", "Test User")
+        fresh.git("config", "user.email", "test@example.com")
+        fresh.write("src/app.py", "print('app')\n")
+        fresh.write("START_PROMPT.md", "# Mine\n")
+        fresh.commit_push("initial")
+        return fresh
+
+    def test_init_makes_the_files_and_never_overwrites(self):
+        fresh = self.fresh_project()
+        code, out, err = fresh.hk("init")
+        self.assertEqual(code, 0, err)
+        for rel in ("hk.json", "docs/HANDOFF.md", "docs/briefs/first-step.md", "docs/CONTEXT_MAP.md",
+                    "docs/CHECKS.tsv", "docs/DECISIONS.md", ".gitignore (.hk/)"):
+            self.assertIn("made %s" % rel, out)
+        self.assertNotIn("START_PROMPT.md", out)
+        self.assertEqual(fresh.read("START_PROMPT.md"), "# Mine\n")
+        code, out, _ = fresh.hk("init")
+        self.assertEqual(out.strip(), "nothing to make: every file exists")
+
+    def test_init_leaves_no_set_up_failures(self):
+        fresh = self.fresh_project()
+        fresh.hk("init")
+        fresh.commit_push("hk init")
+        code, out = fresh.check()
+        ids = set(re.findall(r"^FAIL (C\d+) ", out, re.M))
+        for set_up in ("C1", "C2", "C3", "C4", "C6", "C7", "C11", "C12", "C14", "C15"):
+            self.assertNotIn(set_up, ids, out)
+        for line in out.split("\n"):
+            if line.startswith("FAIL "):
+                self.assertIn(" | fix: ", line)
 
 
 if __name__ == "__main__":

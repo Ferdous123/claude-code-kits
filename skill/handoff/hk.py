@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shlex
 import socket
@@ -64,8 +65,25 @@ LEARNED_MAX_CHARS = 2000
 # Columns are only ever appended, so rows written by an older version still parse (missing cells are "-").
 METRICS_COLUMNS = ["time", "machine", "commit", "boot_chars", "handoff_chars", "first_fails",
                    "offmap", "fetched", "unused_when", "budget_level", "coldstart", "learned_ids",
-                   "last_verdict"]
+                   "last_verdict",
+                   # v5 part 2: misses, graded cold start, learn loop
+                   "misses", "miss_missing_state", "miss_wrong_next", "miss_stale_ref",
+                   "miss_missing_rule", "miss_wrong_fact", "miss_had_to_ask_owner",
+                   "coldstart_right", "coldstart_asked", "coldstart_model",
+                   "learned_active", "learned_retired", "tune_proposed", "tune_applied"]
 METRICS_V4_WIDTH = 12
+# Why the working session found the previous handoff lacking (hk miss). A closed list, so it can be pooled.
+MISS_TAGS = ("missing_state", "wrong_next", "stale_ref", "missing_rule", "wrong_fact", "had_to_ask_owner")
+MISSES_LOG = ".hk/misses.tsv"
+GRADE_FILE = ".hk/grade.json"
+TUNE_FILE = ".hk/tune.json"
+QUIZ_SIZE = 8
+# A whole file this large in Read first is what tripled one project's boot; cite a section instead.
+LARGE_REF_CHARS = 8000
+# Pooled tuning may move a budget only inside these hard limits; an hk.json value always wins.
+BUDGET_LIMITS = {"budget_boot": ("boot_budget_chars", 10000, 60000),
+                 "budget_handoff": ("handoff_budget_chars", 6000, 20000)}
+LEARN_RETIRE_AFTER = 10  # records without confirmation before a learned row is retired
 CHECK_RUNS = ".hk/check_runs.tsv"
 CHECK_RUNS_COLUMNS = ["time", "tip", "failed", "verdict", "secs"]
 BOOTS_LOG = ".hk/boots.tsv"
@@ -77,7 +95,7 @@ CHECK_MEANINGS = {
     "C5": "State Main line wrong, stale or without proof",
     "C6": "Next table or its briefs wrong",
     "C7": "a Read first or Read when ref does not resolve",
-    "C8": "boot output over budget",
+    "C8": "boot output over budget, or Read first cites a large whole file",
     "C9": "an Exists row is not backed by evidence",
     "C10": "a Parked branch is missing or stale",
     "C11": "a CONTEXT_MAP ref does not resolve",
@@ -165,13 +183,6 @@ DEPLOY_STATUS_RE = re.compile(r"(?i)\b(live|deployed)\b")
 DEPLOY_LABEL_RE = re.compile(r"(?i)deploy|live|release")
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 EVIDENCE_RE = re.compile(r"^(check:)?([0-9a-fA-F]{7,40})$")
-
-QUIZ = """1. What is the project's goal and current milestone?
-2. What is step 1, which brief holds it, and which model does it?
-3. Which files or sections do you read before starting, in order?
-4. What must you never read?
-5. What is the state of the main branch check?
-6. How many parked branches and open findings are there, and how did you find out?"""
 
 REPORT_SHAPE = """REPORT (20 lines at most)
 status: <word>
@@ -276,6 +287,8 @@ def valid_name(value):
 def parse_config(text):
     """Parse hk.json text. Return (cfg, errors); a bad key keeps its default and adds an error."""
     cfg = dict(DEFAULTS)
+    for key in BUDGET_LIMITS:
+        cfg[key] = tuned_default(key)
     errors = []
     if text is None:
         return cfg, errors
@@ -338,6 +351,44 @@ def parse_config(text):
         else:
             cfg[key] = value
     return cfg, errors
+
+
+_KITSHARE = []  # cache: [module or None], filled on first use
+
+
+def kitshare_module():
+    """Return the kitshare module, or None when it is not installed.
+
+    Sharing is optional: hk must work exactly the same without it. The installer puts kitshare.py beside
+    hk.py; in the source repository it lives in common/."""
+    if _KITSHARE:
+        return _KITSHARE[0]
+    module = None
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in (here, os.path.join(os.path.dirname(os.path.dirname(here)), "common")):
+        if not os.path.isfile(os.path.join(folder, "kitshare.py")):
+            continue
+        if folder not in sys.path:
+            sys.path.insert(0, folder)
+        try:
+            import kitshare as module  # noqa: F811
+        except Exception:  # a broken copy must never break hk
+            module = None
+        break
+    _KITSHARE.append(module)
+    return module
+
+
+def tuned_default(key):
+    """Return the default for a budget key: the pooled tuning value if kitshare has one, clamped to hk's limits."""
+    name, low, high = BUDGET_LIMITS[key]
+    module = kitshare_module()
+    if module is None:
+        return DEFAULTS[key]
+    try:
+        return int(module.tuned("handoff", name, DEFAULTS[key], low, high))
+    except Exception:
+        return DEFAULTS[key]
 
 
 def load_config(root, has_git=True):
@@ -1937,16 +1988,50 @@ def check_c7(ctx):
     return msgs
 
 
+def largest_read_part(sizes):
+    """Return (name, chars) of the biggest Read-first part of a boot build, or None if there is none."""
+    reads = [p for p in sizes if p[0] not in ("boot sections", "index") and not p[0].startswith("inline ")]
+    return max(reads, key=lambda p: p[1]) if reads else None
+
+
+def whole_file_ref(ref):
+    """True if a ref cites a whole file (no #Section and no @tail:N)."""
+    return "#" not in ref and "@tail:" not in ref
+
+
+def large_whole_refs(root, cfg, sections, gitref):
+    """Return (ref, chars) for each Read-first ref that cites a whole file above LARGE_REF_CHARS."""
+    found = []
+    for cells in section_rows(sections, "Read first"):
+        ref = cells[0]
+        if not whole_file_ref(ref):
+            continue
+        try:
+            _, content = resolve_ref(root, ref, gitref, cfg)
+        except HkError:
+            continue  # C7 reports refs that do not resolve
+        if len(content) > LARGE_REF_CHARS:
+            found.append((ref, len(content)))
+    return found
+
+
 def check_c8(ctx):
-    """C8: the boot output built from the remote ref is over budget_boot."""
+    """C8 (boot growth guard): the boot output is over budget_boot, naming its largest Read-first part,
+    or a Read-first ref cites a whole file above LARGE_REF_CHARS."""
     if ctx["text"] is None:
         return []
-    chunks, _, total = build_boot(ctx["root"], ctx["cfg"], ctx["tip"], False)
+    _, sizes, total = build_boot(ctx["root"], ctx["cfg"], ctx["tip"], False)
     examined(ctx, "C8", 1)
     ctx["boot"] = total
+    msgs = []
     if total > ctx["cfg"]["budget_boot"]:
-        return ["boot %d chars > budget %d" % (total, ctx["cfg"]["budget_boot"])]
-    return []
+        biggest = largest_read_part(sizes)
+        where = "; largest Read-first part: %s (%d chars)" % biggest if biggest else ""
+        msgs.append("boot %d chars > budget %d%s" % (total, ctx["cfg"]["budget_boot"], where))
+    for ref, chars in large_whole_refs(ctx["root"], ctx["cfg"], ctx["sections"], ctx["tip"]):
+        msgs.append("Read first cites the whole of %s (%d chars > %d); cite %s#Section or %s@tail:N"
+                    % (ref, chars, LARGE_REF_CHARS, ref, ref))
+    return msgs
 
 
 def commit_files(root, commit):
@@ -2431,16 +2516,23 @@ def version_warning():
     return "WARN version: project copy differs from %s" % other.replace("\\", "/")
 
 
+def user_learned_path():
+    """Return the user-wide learned file (SHARE-SPEC section 7); KITS_HOME moves it for tests."""
+    home = os.environ.get("KITS_HOME") or os.path.join(os.path.expanduser("~"), ".claude", "kits")
+    return os.path.join(home, "handoff", "LEARNED.md")
+
+
 def learned_texts(root, cfg, gitref):
-    """Return [(name, text)] for the learned files that exist: project file first, then the skill's."""
+    """Return [(name, text)] for the learned files that exist: project file, user file, then the skill's."""
     found = []
     text = read_at(root, cfg["learned"], gitref)
     if text is not None:
         found.append((cfg["learned"], text))
-    skill_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "LEARNED.md")
-    if os.path.isfile(skill_path):
-        with open(skill_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
-            found.append(("LEARNED.md", fh.read().replace("\r\n", "\n")))
+    for name, path in (("~/.claude/kits/handoff/LEARNED.md", user_learned_path()),
+                       ("LEARNED.md", os.path.join(os.path.dirname(os.path.abspath(__file__)), "LEARNED.md"))):
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                found.append((name, fh.read().replace("\r\n", "\n")))
     return found
 
 
@@ -2455,8 +2547,8 @@ def learned_rows(text):
 def check_c15(ctx):
     """C15: a learned file is over 20 rows or 2000 chars, malformed, or a row has no Evidence."""
     msgs = []
-    # The check looks in two places (the project file and the skill's own file); either may be absent.
-    examined(ctx, "C15", 2)
+    # The check looks in three places (project, user and skill files); any of them may be absent.
+    examined(ctx, "C15", 3)
     for name, text in learned_texts(ctx["root"], ctx["cfg"], ctx["tip"]):
         rows, errors = learned_rows(text)
         for err in errors:
@@ -2647,8 +2739,9 @@ def cmd_record(args):
     """hk record: append one metrics row for this session, then truncate the session logs."""
     root, cfg = setup()
     coldstart = args.coldstart or "-"
-    if coldstart != "-" and not re.match(r"^\d+/\d+$", coldstart):
-        raise HkError("--coldstart must look like N/M")
+    right, asked = "-", "-"
+    if coldstart != "-":
+        right, asked = [str(n) for n in graded_coldstart(root, cfg, coldstart)]
     _, _, boot_total = build_boot(root, cfg, None, False)
     handoff_text = read_at(root, cfg["handoff"], None)
     if handoff_text is None:
@@ -2684,18 +2777,31 @@ def cmd_record(args):
         ids.extend(cells[0] for cells in learned_rows(text)[0])
     commit = (rev_parse(root, "HEAD") or "-") if cfg["_git"] else "-"
     machine = os.environ.get("HK_MACHINE") or socket.gethostname()
+    misses = miss_counts(root, previous_rows[-1] if previous_rows else None)
+    session = {"read_paths": set(f[3] for f in reads), "offmap": offmap,
+               "boot": boot_total, "budget": cfg["budget_boot"]}
+    learned_active, learned_retired = update_learned(root, cfg, session, len(previous_rows) + 1)
+    tune = read_local_json(root, TUNE_FILE)
     row = [now_utc(), machine, commit, str(boot_total), str(len(handoff_text)),
            first_fails, join_cell(offmap[:10], ";"), join_cell(fetched[:10], ";"),
-           str(unused), str(level), coldstart, join_cell(ids, ","), last_verdict(runs)]
+           str(unused), str(level), coldstart, join_cell(ids, ","), last_verdict(runs),
+           str(sum(misses.values()))] + [str(misses[tag]) for tag in MISS_TAGS] + [
+           right, asked, args.coldstart_model or "-",
+           str(learned_active), str(learned_retired),
+           str(tune.get("proposed", 0)), str(tune.get("applied", 0))]
     report = session_report(root, cfg, previous_rows)
     append_metrics_row(root, cfg, row)
-    for rel in (READS_LOG, CHECK_RUNS):
+    for rel in (READS_LOG, CHECK_RUNS, MISSES_LOG):
         full = os.path.join(root, *rel.split("/"))
         if os.path.isfile(full):
             with open(full, "w", encoding="utf-8", newline="\n"):
                 pass
-    emit("\n".join(["recorded boot=%d handoff=%d first_fails=%s" % (
-        boot_total, len(handoff_text), first_fails)] + report))
+    for rel in (TUNE_FILE, GRADE_FILE):
+        full = os.path.join(root, *rel.split("/"))
+        if os.path.isfile(full):
+            os.remove(full)  # a grade or tune result counts for one record only
+    emit("\n".join(["recorded boot=%d handoff=%d first_fails=%s misses=%d" % (
+        boot_total, len(handoff_text), first_fails, sum(misses.values()))] + report))
     return 0
 
 
@@ -2789,21 +2895,6 @@ def tune_proposals(root, cfg, rows):
     return out
 
 
-def cmd_tune(args):
-    """hk tune: print at most 12 PROPOSE lines from the last 10 metrics rows; apply nothing."""
-    root, cfg = setup()
-    rows = metrics_rows(root, cfg)
-    if not rows:
-        return 0
-    lines = []
-    for item in tune_proposals(root, cfg, rows[-10:]):
-        action, evidence = item.split("|", 1)
-        lines.append("PROPOSE %s \u2014 evidence: %s" % (action, evidence))
-    if lines:
-        emit("\n".join(lines[:12]))
-    return 0
-
-
 def cmd_learned(args):
     """hk learned: print the active learned rows (project file first) and a count line."""
     root, cfg = setup()
@@ -2867,14 +2958,561 @@ def cmd_export(args):
     return 0
 
 
+# ------------------------------------------------- quiz, key and grade
+
+def remote_tip_of(root, cfg, branch):
+    """Return the remote-tracking tip of a branch, or None (also when git is not available)."""
+    if not cfg["_git"] or not valid_name(branch):
+        return None
+    return rev_parse(root, "refs/remotes/%s/%s" % (cfg["remote"], branch))
+
+
+def last_main_check_commit(root, cfg):
+    """Return the commit of the newest ledger row for the main check label, or None."""
+    rows = parse_ledger(read_at(root, cfg["ledger"], None) or "")
+    commits = [fields[2] for fields in rows if len(fields) > 4 and fields[4] == cfg["main_check"]]
+    return commits[-1] if commits else None
+
+
+def step1_branch_truth(root, cfg, branch):
+    """Return the step-1 branch as git sees it: the name, or 'merged' when it is already in the integration tip."""
+    branch_tip = remote_tip_of(root, cfg, branch)
+    tip = remote_tip_of(root, cfg, cfg["branch"])
+    if branch_tip and tip and branch_tip != tip and is_ancestor(root, branch_tip, tip):
+        return "merged"
+    return branch
+
+
+def quiz_facts(root, cfg):
+    """Return the askable facts of the working-tree handoff as (question, written, truth) triples.
+
+    'written' is what the handoff (or its brief) says; 'truth' is what git and the ledger say where they
+    can, so a false or stale fact in the handoff makes a careful reader's answer wrong."""
+    _, sections, _ = load_handoff(root, cfg, None)
+    facts = []
+    anchor = anchor_values(sections)
+    for key in ("Milestone", "Decides"):
+        if anchor.get(key):
+            facts.append(("What is the %s line of the Anchor?" % key, anchor[key], anchor[key]))
+    info = state_info(sections)
+    if info["match"]:
+        written = info["match"].group(2)
+        truth = last_main_check_commit(root, cfg) or written
+        facts.append(("Which commit did the main check run on (State)?", written, truth))
+    for number, cells in enumerate(section_rows(sections, "Next"), start=1):
+        if cells[4]:
+            facts.append(("What is the Done-when of Next row %d?" % number, cells[4], cells[4]))
+        if cells[2] in ("", "-"):
+            continue
+        facts.append(("Which brief holds Next row %d?" % number, cells[2], cells[2]))
+        if number == 1:
+            try:
+                brief = load_brief(root, cfg, cells[2], None)[2]
+            except HkError:
+                continue
+            facts.append(("Which branch does Next row 1 work on ('merged' if it is already merged)?",
+                          brief["branch"], step1_branch_truth(root, cfg, brief["branch"])))
+    for cells in section_rows(sections, "Parked"):
+        truth = remote_tip_of(root, cfg, cells[0])
+        facts.append(("What is the tip of parked branch %s?" % cells[0], cells[1],
+                      truth[:7] if truth else ("missing" if cfg["_git"] else cells[1])))
+    for cells in section_rows(sections, "Read when"):
+        facts.append(("Which ref do you read when: %s?" % cells[0], cells[1], cells[1]))
+    questions = section_rows(sections, "Questions")
+    if questions:
+        facts.append(("What is the first open Question?", questions[0][1], questions[0][1]))
+    return facts
+
+
+def quiz_pick(facts, seed):
+    """Return the facts asked for this seed: all of them when there are QUIZ_SIZE or fewer, in handoff order."""
+    if len(facts) <= QUIZ_SIZE:
+        return list(facts)
+    chosen = sorted(random.Random(seed).sample(range(len(facts)), QUIZ_SIZE))
+    return [facts[i] for i in chosen]
+
+
+def normalise_answer(text):
+    """Normalise an answer for exact matching: case, spacing, backticks and a final full stop do not count."""
+    text = re.sub(r"\s+", " ", text.replace("`", "").strip().lower())
+    return text.rstrip(".").strip()
+
+
+def answers_match(given, expected):
+    """True if two answers match after normalising; commit ids match on a common prefix of 7 or more."""
+    given, expected = normalise_answer(given), normalise_answer(expected)
+    if re.match(r"^[0-9a-f]{7,40}$", given) and re.match(r"^[0-9a-f]{7,40}$", expected):
+        return given.startswith(expected) or expected.startswith(given)
+    return given == expected
+
+
 def cmd_quiz(args):
-    """hk quiz: print the fixed cold-start questions."""
-    emit(QUIZ)
+    """hk quiz: print up to 8 questions drawn from this handoff's facts, with the seed that drew them."""
+    root, cfg = setup()
+    seed = args.seed if args.seed is not None else random.SystemRandom().randint(1, 99999)
+    picked = quiz_pick(quiz_facts(root, cfg), seed)
+    if not picked:
+        raise HkError("the handoff has no askable facts")
+    out = ["QUIZ seed %d: answer each as 'N. <answer>', copying names, refs and commits exactly." % seed]
+    out.extend("%d. %s" % (n, fact[0]) for n, fact in enumerate(picked, start=1))
+    emit("\n".join(out))
     return 0
 
 
 def cmd_key(args):
-    """hk key: print the answers to the quiz, taken mechanically from the handoff."""
+    """hk key --seed N: the answers to that quiz (git's view; --as-written: the handoff's).
+    Without --seed: the summary of what hk boot shows."""
+    if args.seed is not None:
+        root, cfg = setup()
+        picked = quiz_pick(quiz_facts(root, cfg), args.seed)
+        column = 1 if args.as_written else 2
+        emit("\n".join("%d. %s" % (n, fact[column]) for n, fact in enumerate(picked, start=1)))
+        return 0
+    return key_summary(args)
+
+
+def parse_answers(text):
+    """Return {question number: answer} from lines such as '3. docs/x.md' or '3: docs/x.md'."""
+    answers = {}
+    for line in text.split("\n"):
+        match = re.match(r"^\s*(\d+)\s*[.):]\s*(.*?)\s*$", line)
+        if match and int(match.group(1)) not in answers:
+            answers[int(match.group(1))] = match.group(2)
+    return answers
+
+
+def cmd_grade(args):
+    """hk grade <answers> --seed N: grade a reader's answers by normalised exact match; store the grade."""
+    root, cfg = setup()
+    picked = quiz_pick(quiz_facts(root, cfg), args.seed)
+    try:
+        with open(args.answers, "r", encoding="utf-8", errors="replace") as fh:
+            answers = parse_answers(fh.read())
+    except OSError as err:
+        raise HkError("cannot read %s: %s" % (args.answers, err))
+    results = []
+    out = []
+    for number, fact in enumerate(picked, start=1):
+        given = answers.get(number, "")
+        right = answers_match(given, fact[2])
+        results.append(right)
+        if not right:
+            out.append("WRONG %d. %s | expected: %s | got: %s" % (number, fact[0], fact[2], given or "-"))
+    right_count = len([r for r in results if r])
+    handoff_text = read_at(root, cfg["handoff"], None) or ""
+    grade = {"time": now_utc(), "seed": args.seed, "right": right_count, "asked": len(picked),
+             "handoff_sha": sha12(handoff_text), "answers": [answers.get(n, "") for n in range(1, len(picked) + 1)],
+             "results": results}
+    write_local_json(root, GRADE_FILE, grade)
+    out.append("GRADE %d/%d" % (right_count, len(picked)))
+    emit("\n".join(out))
+    return 0
+
+
+def write_local_json(root, rel_path, data):
+    """Write a small JSON file under .hk/ (local, never committed)."""
+    full = os.path.join(root, *rel_path.split("/"))
+    if not os.path.isdir(os.path.dirname(full)):
+        os.makedirs(os.path.dirname(full))
+    with open(full, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(data, fh)
+
+
+def read_local_json(root, rel_path):
+    """Return the dict in a local JSON file, or {} when it is missing or unreadable."""
+    try:
+        with open(os.path.join(root, *rel_path.split("/")), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def graded_coldstart(root, cfg, value):
+    """Return (right, asked) for --coldstart, which must be the score hk grade stored for this handoff."""
+    match = re.match(r"^(\d+)/(\d+)$", value)
+    if not match:
+        raise HkError("--coldstart must look like N/M")
+    grade = read_local_json(root, GRADE_FILE)
+    if not grade:
+        raise HkError("--coldstart takes only a score from hk grade; run hk quiz, hk grade first")
+    if (grade.get("right"), grade.get("asked")) != (int(match.group(1)), int(match.group(2))):
+        raise HkError("--coldstart %s is not the score hk grade stored (%s/%s)"
+                      % (value, grade.get("right"), grade.get("asked")))
+    if grade.get("handoff_sha") != sha12(read_at(root, cfg["handoff"], None) or ""):
+        raise HkError("the stored grade is for an older handoff text; run the quiz and hk grade again")
+    return grade["right"], grade["asked"]
+
+
+# ------------------------------------------------------------- misses
+
+def cmd_miss(args):
+    """hk miss <tag>: note that this session found the previous handoff lacking (counted by hk record)."""
+    root, cfg = setup()
+    commit = (rev_parse(root, "HEAD") or "-") if cfg["_git"] else "-"
+    append_tsv(root, MISSES_LOG, ["time", "tag", "commit"], [now_utc(), args.tag, commit])
+    emit("miss recorded: %s" % args.tag)
+    return 0
+
+
+def miss_counts(root, previous):
+    """Return {tag: count} for the misses noted since the previous metrics row."""
+    counts = dict((tag, 0) for tag in MISS_TAGS)
+    for fields in read_tsv_rows(root, MISSES_LOG, 2):
+        if previous is not None and fields[0] <= previous["time"]:
+            continue
+        if fields[1] in counts:
+            counts[fields[1]] += 1
+    return counts
+
+
+# --------------------------------------------------- tune --apply, learned
+
+LEARNED_FILE_TOP = ("# Learned (hk)\n\nWritten by `hk tune --apply`; a row unconfirmed for %d records is retired.\n\n"
+                    "| Id | Added | Note | Evidence | Last seen |\n|---|---|---|---|---|\n" % LEARN_RETIRE_AFTER)
+
+
+def section_span(lines, name):
+    """Return (start, end) line indexes of a level-2 section body, or None if the heading is absent."""
+    start = None
+    for index, line in enumerate(lines):
+        if start is None and re.match(r"^## %s\s*$" % re.escape(name), line):
+            start = index + 1
+        elif start is not None and line.startswith("## "):
+            return start, index
+    return (start, len(lines)) if start is not None else None
+
+
+def table_row_index(lines, span, column, value):
+    """Return the index of the first table row in span whose cell `column` equals value, or None."""
+    for index in range(span[0], span[1]):
+        if lines[index].strip().startswith("|"):
+            cells = split_row(lines[index])
+            if len(cells) > abs(column) and cells[column] == value:
+                return index
+    return None
+
+
+def last_table_line(lines, span):
+    """Return the index of the last table line in span, or None."""
+    found = None
+    for index in range(span[0], span[1]):
+        if lines[index].strip().startswith("|"):
+            found = index
+    return found
+
+
+def first_heading_of(text):
+    """Return the first heading below the file's top level (a real section, not the whole file), or None."""
+    heads = parse_headings(text.split("\n"))
+    if not heads:
+        return None
+    top = min(level for _, level, _ in heads)
+    for _, level, title in heads:
+        if level > top:
+            return title
+    return None
+
+
+def apply_map_change(root, cfg, lines, kind, ref):
+    """Apply one read-map change to the handoff lines in place. Return the learned Note, or None if not applicable."""
+    if kind == "add":
+        span = section_span(lines, "Read when")
+        if span is None or read_at(root, ref, None) is None:
+            return None
+        if table_row_index(lines, span, -1, ref) is not None:
+            return None
+        lines.insert(last_table_line(lines, span) + 1, "| read off-map in 2+ sessions | `%s` |" % ref)
+        return "add-read-when %s" % ref
+    if kind == "drop":
+        span = section_span(lines, "Read when")
+        index = table_row_index(lines, span, -1, ref) if span else None
+        if index is None:
+            return None
+        del lines[index]
+        return "drop-read-when %s" % ref
+    # kind == "trim": a whole-file Read-first ref becomes its first section; the rest moves to Read when.
+    span = section_span(lines, "Read first")
+    index = table_row_index(lines, span, 0, ref) if span else None
+    if index is None or not whole_file_ref(ref) or ":" in ref:
+        return None
+    text = read_at(root, ref, None)
+    heading = first_heading_of(text) if text else None
+    if heading is None:
+        return None
+    lines[index] = "| `%s#%s` |" % (ref, heading)
+    when = section_span(lines, "Read when")
+    if when is not None and table_row_index(lines, when, -1, ref) is None:
+        lines.insert(last_table_line(lines, when) + 1, "| more of %s is needed | `%s` |" % (ref, ref))
+    return "trim-read-first %s" % ref
+
+
+APPLY_PATTERNS = [("add", re.compile(r"^add Read-when row for (\S+)$")),
+                  ("drop", re.compile(r"^drop Read-when row (\S+)$")),
+                  ("trim", re.compile(r"^trim Read first: largest part is (\S+) \(\d+ chars\)$"))]
+
+
+def appliable(action):
+    """Return (kind, ref) when a tune proposal only touches the read map, else None."""
+    for kind, pattern in APPLY_PATTERNS:
+        match = pattern.match(action)
+        if match:
+            return kind, match.group(1)
+    return None
+
+
+def learned_table(path):
+    """Return (top text, rows) of a learned file on disk; a missing file gives the standard top and no rows."""
+    if not os.path.isfile(path):
+        return LEARNED_FILE_TOP, []
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read().replace("\r\n", "\n")
+    lines = text.split("\n")
+    first = [i for i, l in enumerate(lines) if l.strip().startswith("|")]
+    if not first:
+        return text.rstrip("\n") + "\n\n" + LEARNED_FILE_TOP.split("\n\n", 2)[2], []
+    top = "\n".join(lines[:first[0] + 2]) + "\n"
+    rows = [split_row(l) for l in lines[first[0] + 2:] if l.strip().startswith("|")]
+    return top, rows
+
+
+def write_learned_table(path, top, rows):
+    """Write a learned file from its top text and rows."""
+    if not os.path.isdir(os.path.dirname(path)):
+        os.makedirs(os.path.dirname(path))
+    body = "".join("| %s |\n" % " | ".join(c.replace("|", "/") for c in cells) for cells in rows)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(top + body)
+
+
+def next_learned_id(rows):
+    """Return the next free id for a read-map row (M1, M2 ...); M ids name no check, so T6/T7 skip them."""
+    taken = [int(c[0][1:]) for c in rows if re.match(r"^M\d+$", c[0])]
+    return "M%d" % (max(taken) + 1 if taken else 1)
+
+
+def cmd_tune(args):
+    """hk tune: print at most 12 PROPOSE lines from the last 10 metrics rows.
+    With --apply, apply the proposals that only touch the read map and write a learned row for each."""
+    root, cfg = setup()
+    rows = metrics_rows(root, cfg)
+    proposals = []
+    for item in tune_proposals(root, cfg, rows[-10:]) if rows else []:
+        proposals.append(item.split("|", 1))
+    proposals = proposals[:12]
+    applied = []
+    if args.apply and proposals:
+        applied = apply_proposals(root, cfg, proposals, len(rows))
+    lines = []
+    for action, evidence in proposals:
+        tag = "APPLIED" if action in applied else "PROPOSE"
+        lines.append("%s %s — evidence: %s" % (tag, action, evidence))
+    try:
+        write_local_json(root, TUNE_FILE, {"proposed": len(proposals), "applied": len(applied)})
+    except OSError:
+        pass
+    if lines:
+        emit("\n".join(lines))
+    return 0
+
+
+def apply_proposals(root, cfg, proposals, records):
+    """Apply the read-map proposals to the working-tree handoff and log each in the project learned file.
+    Return the actions applied. A change that would break the learned file's caps is left as a proposal."""
+    handoff_full = os.path.join(root, *cfg["handoff"].split("/"))
+    with open(handoff_full, "r", encoding="utf-8", newline="") as fh:
+        lines = fh.read().replace("\r\n", "\n").split("\n")
+    learned_full = os.path.join(root, *cfg["learned"].split("/"))
+    top, rows = learned_table(learned_full)
+    applied = []
+    for action, evidence in proposals:
+        target = appliable(action)
+        if target is None or len(rows) >= LEARNED_MAX_ROWS:
+            continue
+        trial = list(lines)
+        note = apply_map_change(root, cfg, trial, target[0], target[1])
+        if note is None:
+            continue
+        row = [next_learned_id(rows), now_utc()[:10], note, evidence, "r%d" % records]
+        if len(top) + sum(len(" | ".join(c)) + 4 for c in rows + [row]) > LEARNED_MAX_CHARS:
+            continue
+        lines = trial
+        rows.append(row)
+        applied.append(action)
+    if applied:
+        with open(handoff_full, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines))
+        write_learned_table(learned_full, top, rows)
+    return applied
+
+
+def learned_confirmed(note, session):
+    """True if this session's evidence confirms a read-map learned row (see FORMAT.md, Self-tuning files)."""
+    kind, _, ref = note.partition(" ")
+    path = ref.split("#")[0]
+    if kind == "add-read-when":
+        return path in session["read_paths"]
+    if kind == "drop-read-when":
+        return path not in session["offmap"]
+    if kind == "trim-read-first":
+        return session["boot"] <= session["budget"]
+    return False
+
+
+def update_learned(root, cfg, session, records):
+    """Confirm or retire the project's read-map learned rows. Return (active rows in all files, retired now)."""
+    full = os.path.join(root, *cfg["learned"].split("/"))
+    retired = 0
+    if os.path.isfile(full):
+        top, rows = learned_table(full)
+        kept = []
+        for cells in rows:
+            if len(cells) < 5 or not re.match(r"^M\d+$", cells[0]):
+                kept.append(cells)
+                continue
+            if learned_confirmed(cells[2], session):
+                cells[4] = "r%d" % records
+            seen = re.match(r"^r(\d+)$", cells[4])
+            if seen and records - int(seen.group(1)) >= LEARN_RETIRE_AFTER:
+                retired += 1
+                continue
+            kept.append(cells)
+        if kept != rows or retired:
+            write_learned_table(full, top, kept)
+    active = sum(len(learned_rows(text)[0]) for _, text in learned_texts(root, cfg, None))
+    return active, retired
+
+
+# ---------------------------------------------------------------- init
+
+INIT_HANDOFF = """# Handoff
+
+## Anchor
+Goal: TODO one sentence: what the project is for
+Milestone: TODO the current milestone
+Ends when: TODO the evidence that ends the milestone
+Workflow: TODO one line: how work is done
+Out of scope: TODO one line
+Decides: TODO who decides
+
+## State
+Main: {branch} @ {sha} check:not-run
+
+## Next
+| # | Step | Brief | Model | Done when |
+|---|---|---|---|---|
+| 1 | TODO first step | `{briefs}/first-step.md` | middle | TODO evidence |
+
+## Questions
+| # | Question | Blocks |
+|---|---|---|
+
+## How to work
+- Start with `hk boot`; fetch more with `hk get <ref>` only when a step needs it.
+
+## Read first
+| Ref |
+|---|
+| `{decisions}` |
+
+## Read when
+| Trigger | Ref |
+|---|---|
+| starting a session | `START_PROMPT.md` |
+
+## Never read
+| Path |
+|---|
+| `.hk/**` |
+
+## Exists
+| Piece | Status | Evidence | Paths |
+|---|---|---|---|
+
+## Parked
+| Branch | Tip | Verified | Not verified | Next |
+|---|---|---|---|---|
+
+## Findings
+| Sev | Finding | File |
+|---|---|---|
+
+## Decisions
+None yet.
+
+## Machines
+TODO this machine.
+"""
+
+INIT_BRIEF = """# Brief: first-step
+Model: middle
+Branch: first-step
+Touch: TODO/**
+Done when: `TODO command`
+
+## Task
+TODO describe the first step.
+"""
+
+INIT_START_PROMPT = """# Start prompt
+
+1. Run `python3 <skill folder>/hk.py boot` and read nothing else.
+2. When a Read-when trigger fires or a step names a file, `hk get <ref>` for that section, not the whole file.
+3. If the handoff turns out to be lacking, run `hk miss <tag>` (tags: {tags}).
+4. Every task is a brief; long commands go through `hk run`.
+5. Hand off with the handoff skill at the next clean point.
+"""
+
+
+def cmd_init(args):
+    """hk init: create what a first handoff needs, never overwriting a file that exists. Print what was made."""
+    root, cfg = setup()
+    sha = (rev_parse(root, "HEAD") or "0000000") if cfg["_git"] else "0000000"
+    files = [
+        ("hk.json", json.dumps({"doc_paths": ["docs/", "START_PROMPT.md", "hk.json", ".gitignore"]}, indent=2) + "\n"),
+        (cfg["handoff"], INIT_HANDOFF.format(branch=cfg["branch"], sha=short(sha), briefs=cfg["briefs_dir"],
+                                             decisions=cfg["decisions"])),
+        ("%s/first-step.md" % cfg["briefs_dir"], INIT_BRIEF),
+        (cfg["context_map"], "# Context map\n\n| Paths | Read | Lessons |\n|---|---|---|\n"
+                             "| `docs/**` | `%s` | |\n" % cfg["decisions"]),
+        (cfg["ledger"], "\t".join(LEDGER_COLUMNS) + "\n"),
+        (cfg["decisions"], "# Decisions\n\nNone yet.\n"),
+        ("START_PROMPT.md", INIT_START_PROMPT.format(tags=", ".join(MISS_TAGS))),
+    ]
+    made = []
+    for rel, content in files:
+        full = os.path.join(root, *rel.split("/"))
+        if os.path.exists(full):
+            continue
+        if not os.path.isdir(os.path.dirname(full)):
+            os.makedirs(os.path.dirname(full))
+        with open(full, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        made.append(rel)
+    if ensure_hk_ignored(root):
+        made.append(".gitignore (.hk/)")
+    emit("\n".join(["made %s" % m for m in made] or ["nothing to make: every file exists"]))
+    return 0
+
+
+def ensure_hk_ignored(root):
+    """Add .hk/ to .gitignore unless a line there already ignores it. Return True if the file changed."""
+    full = os.path.join(root, ".gitignore")
+    text = ""
+    if os.path.isfile(full):
+        with open(full, "r", encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    if any(line.strip() in (".hk", ".hk/", "/.hk", "/.hk/") for line in text.split("\n")):
+        return False
+    with open(full, "a", encoding="utf-8", newline="\n") as fh:
+        if text and not text.endswith("\n"):
+            fh.write("\n")
+        fh.write(".hk/\n")
+    return True
+
+
+def key_summary(args):
+    """hk key without --seed: the facts hk boot shows, as one summary (kept from v4)."""
     root, cfg = setup()
     if args.ref:
         need_git(cfg["_git"])
@@ -3101,18 +3739,35 @@ def build_parser():
     p.add_argument("dir")
     p.set_defaults(func=cmd_export)
 
-    p = sub.add_parser("quiz", help="print the cold-start questions")
+    p = sub.add_parser("quiz", help="print up to 8 cold-start questions drawn from this handoff")
+    p.add_argument("--seed", type=int)
     p.set_defaults(func=cmd_quiz)
 
-    p = sub.add_parser("key", help="print the quiz answers from the handoff")
+    p = sub.add_parser("key", help="print the quiz answers (--seed N), or the boot summary")
     p.add_argument("--ref")
+    p.add_argument("--seed", type=int)
+    p.add_argument("--as-written", action="store_true", help="the handoff's answers instead of git's")
     p.set_defaults(func=cmd_key)
+
+    p = sub.add_parser("grade", help="grade a reader's quiz answers by exact match")
+    p.add_argument("answers")
+    p.add_argument("--seed", type=int, required=True)
+    p.set_defaults(func=cmd_grade)
+
+    p = sub.add_parser("miss", help="note that the previous handoff was lacking")
+    p.add_argument("tag", choices=MISS_TAGS)
+    p.set_defaults(func=cmd_miss)
+
+    p = sub.add_parser("init", help="create the files a first handoff needs (never overwrites)")
+    p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("record", help="append one metrics row after HANDOFF OK")
     p.add_argument("--coldstart")
+    p.add_argument("--coldstart-model", choices=MODEL_TIERS)
     p.set_defaults(func=cmd_record)
 
-    p = sub.add_parser("tune", help="propose changes from the metrics file")
+    p = sub.add_parser("tune", help="propose changes from the metrics file (--apply: read-map ones)")
+    p.add_argument("--apply", action="store_true")
     p.set_defaults(func=cmd_tune)
 
     p = sub.add_parser("learned", help="print the active learned rows")
