@@ -31,6 +31,8 @@ TEST_ENV.update({
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_TERMINAL_PROMPT": "0",
+    # The test remotes are folders on purpose; the local-remote WARN has its own test.
+    "HK_LOCAL_REMOTE_OK": "1",
 })
 
 OK_CMD = [sys.executable, "-c", "print('ok')"]
@@ -394,7 +396,10 @@ class TestFaultInjection(ProjectCase):
     def test_c5_check_pass_without_ledger_row(self):
         """check:pass with the ledger row removed fails C5."""
         self.drop_check_evidence()
-        self.p.write("docs/CHECKS.tsv", LEDGER_HEADER)
+        # v5: an empty ledger is NOT RUN for C13, so keep one valid row that is not a full pass.
+        fields = [hk.now_utc(), "otherbox", self.p.s1, "0", "unit", "0", "1.0", "abcdefabcdef", "x"]
+        fields.append(hk.row_sha_of(fields))
+        self.p.write("docs/CHECKS.tsv", LEDGER_HEADER + "\t".join(fields) + "\n")
         self.p.commit_push("remove row")
         self.assertFails("C5")
 
@@ -451,6 +456,8 @@ class TestFaultInjection(ProjectCase):
     def test_c10_parked_branch_deleted_on_remote(self):
         """A Parked branch deleted on the remote fails C10."""
         self.p.git("push", "-q", "origin", "--delete", "feature-x")
+        # v5: a local branch with commits on no remote is a C2 fault of its own; drop it here.
+        self.p.git("branch", "-q", "-D", "feature-x")
         self.assertFails("C10")
 
     def test_c10_parked_tip_stale(self):
@@ -1130,8 +1137,11 @@ class TestAmendments(HookCase):
         self.p.write("docs/rev.md", "# Rev\n\n## Findings\nF1 found.\n")
         self.p.commit("review")
         self.p.git("push", "-q", "origin", "m0")
+        tip = self.p.head()[:7]
         self.p.git("checkout", "-q", "main")
         self.assertFalse(os.path.exists(self.p.path("docs/rev.md")))
+        # v5: every unmerged remote branch needs a Parked row (audit E3).
+        self.p.replace("docs/HANDOFF.md", "| rebase |\n", "| rebase |\n| m0 | %s | review | - | read |\n" % tip)
 
     def test_a1_get_resolves_branch_qualified_ref(self):
         """A1: get reads a branch-qualified ref from the remote branch, whatever --ref says."""
@@ -1314,13 +1324,13 @@ class TestAmendments(HookCase):
         self.p.commit_push("legacy row 1")
         self.assertFails("C6")
 
-    def test_a5_later_row_legacy_brief_warns_and_passes(self):
-        """A5: a later-row brief that exists but does not parse gives WARN C6 and still passes."""
+    def test_a5_later_row_legacy_brief_fails_since_v5(self):
+        """A5, changed in v5 (audit B9): a later-row brief that exists but does not parse fails C6."""
         self.p.write("docs/briefs/old.md", "# Old plan\nno fields here\n")
         self.cite(ROW1, "| 2 | Old step | `docs/briefs/old.md` | middle | later |")
         self.p.commit_push("legacy later row")
-        out = self.assertOk()
-        self.assertIn("WARN C6 docs/briefs/old.md: not in brief format", out)
+        out = self.assertFails("C6")
+        self.assertIn("docs/briefs/old.md", out)
 
     def test_a5_later_row_missing_brief_fails_c6(self):
         """A5: a later-row brief that does not exist fails C6."""
@@ -1328,9 +1338,9 @@ class TestAmendments(HookCase):
         self.p.commit_push("missing later brief")
         self.assertFails("C6")
 
-    def test_a5_later_rows_with_empty_brief_pass(self):
-        """Real-world case: later Next rows with an empty Brief cell pass."""
-        self.cite(ROW1, "| 2 | Think about it | | | someday |\n| 3 | Plan more | - | - | maybe |")
+    def test_a5_later_rows_with_dash_brief_pass(self):
+        """Later Next rows with '-' in Brief and Model pass (v5, audit B9: an empty cell must be '-')."""
+        self.cite(ROW1, "| 2 | Think about it | - | - | someday |\n| 3 | Plan more | - | - | maybe |")
         self.p.commit_push("rows without briefs")
         out = self.assertOk()
         self.assertNotIn("WARN", out)
@@ -1552,6 +1562,8 @@ class TestRound3(HookCase):
         self.p.commit("side")
         side = self.p.head()
         self.p.git("checkout", "-q", "main")
+        # v5: the local branch itself would be unpushed work (C2); the commit object stays.
+        self.p.git("branch", "-q", "-D", "side")
         self.p.replace("docs/HANDOFF.md", "`check:%s`" % self.p.s1, "`%s`" % side)
         self.p.commit_push("local-only evidence")
         self.assertFails("C9")
@@ -1824,7 +1836,8 @@ class TestRound4(HookCase):
         for row in rows:
             merged = dict(METRIC_DEFAULTS)
             merged.update(row)
-            lines.append("\t".join(merged[c] for c in hk.METRICS_COLUMNS))
+            # Columns added after v4 default to '-', as hk reads old rows.
+            lines.append("\t".join(merged.get(c, "-") for c in hk.METRICS_COLUMNS))
         self.p.write("docs/HK_METRICS.tsv", "\n".join(lines) + "\n")
 
     def learned_file(self, ids):
@@ -1969,7 +1982,7 @@ class TestRound4(HookCase):
         row = dict(zip(hk.METRICS_COLUMNS, self.p.read("docs/HK_METRICS.tsv").strip().split("\n")[1].split("\t")))
         self.assertEqual(row["learned_ids"], "C4,C7-note")
         self.assertEqual(row["coldstart"], "-")
-        self.assertEqual(row["first_fails"], "-")
+        self.assertEqual(row["first_fails"], "unrun")  # v5, audit B2: no check run is not a clean pass
 
     def test_record_rejects_bad_coldstart(self):
         """record --coldstart must look like N/M."""

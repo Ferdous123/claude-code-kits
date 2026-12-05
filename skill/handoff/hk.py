@@ -52,15 +52,23 @@ DEFAULTS = {
     "budget_ref": 0,
     "budget_pack": 0,
     "inline_ref_max": 0,
+    "archive_dir": "docs/handoffs",
+    "zero_ok": [],
+    "local_remote_ok": False,
 }
 
-VERSION = "4"
+VERSION = "5"
 LEARNED_HEADER = ["Id", "Added", "Note", "Evidence", "Last seen"]
 LEARNED_MAX_ROWS = 20
 LEARNED_MAX_CHARS = 2000
+# Columns are only ever appended, so rows written by an older version still parse (missing cells are "-").
 METRICS_COLUMNS = ["time", "machine", "commit", "boot_chars", "handoff_chars", "first_fails",
-                   "offmap", "fetched", "unused_when", "budget_level", "coldstart", "learned_ids"]
+                   "offmap", "fetched", "unused_when", "budget_level", "coldstart", "learned_ids",
+                   "last_verdict"]
+METRICS_V4_WIDTH = 12
 CHECK_RUNS = ".hk/check_runs.tsv"
+CHECK_RUNS_COLUMNS = ["time", "tip", "failed", "verdict", "secs"]
+BOOTS_LOG = ".hk/boots.tsv"
 CHECK_MEANINGS = {
     "C1": "worktree has uncommitted or untracked changes",
     "C2": "local branch differs from the remote branch",
@@ -77,12 +85,48 @@ CHECK_MEANINGS = {
     "C13": "a ledger row was edited by hand",
     "C14": "a secret-like value in the handoff",
     "C15": "a learned file is over its caps or lacks evidence",
+    "C16": "a Questions or Findings cross-reference is wrong",
+    "C17": "a State 'Merged' line names a commit that is not merged",
+    "C18": "the previous handoff was replaced without being archived",
 }
+# One-line fix hint printed at the end of every FAIL line of that check.
+FIX_HINTS = {
+    "C1": "commit, stash or remove the changes; prune or restore missing worktree folders",
+    "C2": "push the branch (or delete it if the work is abandoned), then re-run",
+    "C3": "fix the handoff to the format in FORMAT.md and keep it under budget_handoff",
+    "C4": "restore the fixed Anchor line, or record the owner decision and cite it on an Anchor change: line",
+    "C5": "run `hk run full --record` on the integration branch and put that sha and result on the Main line",
+    "C6": "number Next rows 1..n, name a brief (or '-') and a model tier on each, brief row 1 on an open branch",
+    "C7": "cite an existing file or section (path#Heading) that exists on the pushed branch",
+    "C8": "trim Read first: cite a #Section or @tail:N instead of a whole large file",
+    "C9": "tie each Exists row to evidence that touches its Paths; live/deployed need a deploy ledger row",
+    "C10": "list every unmerged remote branch in Parked with its tip; drop merged ones; back pass claims with hk run",
+    "C11": "fix the CONTEXT_MAP refs, or create the map (hk init), or list the check in hk.json zero_ok",
+    "C12": "add .hk/ to .gitignore and push",
+    "C13": "never edit the ledger; restore the row from git or re-run the check with hk run --record",
+    "C14": "remove the secret or address from the handoff",
+    "C15": "trim the learned file to its caps and give every row its evidence",
+    "C16": "make Blocks name an existing Next row and Findings.File an existing path",
+    "C17": "list only commits that are ancestors of the pushed tip on a Merged line",
+    "C18": "copy the previously recorded handoff into the archive folder (git show <commit>:<handoff>)",
+}
+# What each check counts; a check that examined zero of these is NOT RUN, which fails the verdict.
+EXAMINED_ITEMS = {
+    "C1": "worktrees", "C2": "branches and detached heads", "C3": "handoff files",
+    "C4": "Anchor keys", "C5": "Main lines", "C6": "Next rows", "C7": "Read first/Read when refs",
+    "C8": "boot builds", "C9": "Exists rows", "C10": "Parked rows and remote branches",
+    "C11": "CONTEXT_MAP rows", "C12": ".gitignore files", "C13": "ledger rows",
+    "C14": "handoff files", "C15": "learned file locations", "C16": "Questions/Findings tables",
+    "C17": "State lines", "C18": "handoff versions",
+}
+# Checks that need the handoff text; when it is missing C3 fails and these are not reported as NOT RUN.
+NEEDS_HANDOFF = {"C4", "C5", "C6", "C7", "C8", "C9", "C10", "C14", "C16", "C17", "C18"}
 NAME_RE = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/-]*$")
 INT_KEYS = ["budget_handoff", "budget_boot", "read_budget", "inline_under", "budget_ref",
             "budget_pack", "inline_ref_max"]
 PATH_KEYS = ["handoff", "context_map", "ledger", "briefs_dir", "decisions", "lessons_dir",
              "metrics", "learned"]
+PATH_KEYS.append("archive_dir")
 LOCAL_LEDGER = ".hk/ledger.tsv"
 READS_LOG = ".hk/reads.tsv"
 JOBS_LOG = ".hk/jobs.tsv"
@@ -113,6 +157,12 @@ MAIN_RE = re.compile(
     r"^Main:\s*(\S+)\s*@\s*([0-9a-fA-F]{7,40})\s+check:(pass|fail|not-run)\s*$")
 SECRET_RE = re.compile(
     r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*\S{8,}")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+MODEL_TIERS = ("smallest", "middle", "strongest")
+MODEL_FAMILY_RE = re.compile(r"(?i)(haiku|sonnet|opus|fable|claude|gpt|gemini|llama|qwen|mistral|deepseek|\bo\d)")
+PASS_CLAIM_RE = re.compile(r"(?i)\bpass(?:es|ed)?\b|\b\d+\s+tests?\b")
+DEPLOY_STATUS_RE = re.compile(r"(?i)\b(live|deployed)\b")
+DEPLOY_LABEL_RE = re.compile(r"(?i)deploy|live|release")
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 EVIDENCE_RE = re.compile(r"^(check:)?([0-9a-fA-F]{7,40})$")
 
@@ -249,6 +299,13 @@ def parse_config(text):
         elif key in INT_KEYS:
             if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
                 problem = "must be a non-negative integer"
+        elif key == "zero_ok":
+            if not (isinstance(value, list)
+                    and all(isinstance(v, str) and re.match(r"^C\d+$", v) for v in value)):
+                problem = "must be a list of check ids such as C11"
+        elif key == "local_remote_ok":
+            if not isinstance(value, bool):
+                problem = "must be true or false"
         elif key == "external_refs":
             if not (isinstance(value, list)
                     and all(isinstance(v, str) and os.path.isabs(v) for v in value)):
@@ -342,20 +399,45 @@ def read_at(root, path, gitref):
     return text.replace("\r\n", "\n")
 
 
-def worktree_paths(root):
-    """Return the paths of all non-bare worktrees of the repository."""
-    paths = []
+def git_lines_strict(cwd, args):
+    """Like git_lines, but raise HkError when git fails, so a failure is never read as 'nothing'."""
+    return [line.rstrip("\r") for line in git_out(cwd, args).split("\n") if line.strip()]
+
+
+def worktrees(root):
+    """Return the non-bare worktrees as dicts: path, head, branch ('' when detached), missing.
+
+    Raises HkError when git cannot list them (a failure must not look like zero worktrees)."""
+    found = []
     current = None
-    bare = False
-    for line in git_lines(root, ["worktree", "list", "--porcelain"]) + ["worktree "]:
+    for line in git_lines_strict(root, ["worktree", "list", "--porcelain"]) + ["worktree "]:
         if line.startswith("worktree "):
-            if current is not None and not bare:
-                paths.append(current)
-            current = line[len("worktree "):]
-            bare = False
+            if current is not None and not current["bare"] and current["path"]:
+                found.append(current)
+            current = {"path": line[len("worktree "):], "head": "", "branch": "",
+                       "bare": False, "missing": False}
+        elif current is None:
+            continue
         elif line == "bare":
-            bare = True
-    return [p for p in paths if p]
+            current["bare"] = True
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):]
+        elif line.startswith("branch refs/heads/"):
+            current["branch"] = line[len("branch refs/heads/"):]
+        elif line.startswith("prunable"):
+            current["missing"] = True
+    for tree in found:
+        if not os.path.isdir(tree["path"]):
+            tree["missing"] = True
+    return found
+
+
+def worktree_paths(root):
+    """Return the paths of all non-bare worktrees of the repository (empty if git cannot list them)."""
+    try:
+        return [tree["path"] for tree in worktrees(root)]
+    except HkError:
+        return []
 
 
 def worktree_of_branch(root, branch):
@@ -370,9 +452,13 @@ def worktree_of_branch(root, branch):
 
 
 def status_count(path):
-    """Count dirty paths in a worktree: porcelain lines (all untracked files) plus hidden-change flags."""
-    count = len(git_lines(path, ["status", "--porcelain", "--untracked-files=all"]))
-    for line in git_lines(path, ["ls-files", "-v"]):
+    """Count dirty paths in a worktree: porcelain lines (all untracked files) plus hidden-change flags.
+
+    Raises HkError when the folder is missing or git fails there, never returns 0 for an error."""
+    if not os.path.isdir(path):
+        raise HkError("worktree folder %s is missing" % path)
+    count = len(git_lines_strict(path, ["status", "--porcelain", "--untracked-files=all"]))
+    for line in git_lines_strict(path, ["ls-files", "-v"]):
         flag = line[:1]
         if flag.islower():
             count += 1
@@ -1110,6 +1196,7 @@ def cmd_boot(args):
     if args.ref:
         need_git(cfg["_git"])
     chunks, sizes, total = build_boot(root, cfg, args.ref, True)
+    record_boot(root, cfg)
     budget = cfg["budget_boot"]
     if args.measure:
         for name, size in sizes:
@@ -1118,6 +1205,16 @@ def cmd_boot(args):
         emit("\n".join(chunks))
     emit("BOOT %d chars, budget %d" % (total, budget))
     return 1 if total > budget else 0
+
+
+def record_boot(root, cfg):
+    """Append a row to .hk/boots.tsv, so sessions that never hand off still leave a trace."""
+    commit = (rev_parse(root, "HEAD") or "-") if cfg["_git"] else "-"
+    session = os.environ.get("HK_SESSION") or "-"
+    try:
+        append_tsv(root, BOOTS_LOG, ["time", "commit", "session"], [now_utc(), commit, session])
+    except OSError:
+        pass  # boot must work in a read-only folder
 
 
 def log_read(root, path, chars, source="hk", session=None, ref=""):
@@ -1498,32 +1595,83 @@ def cmd_facts(args):
             out.append("  " + line.replace("\t", " | "))
     out.append("worktrees:")
     for path in worktree_paths(root):
-        out.append("  %s %d changed" % (path, status_count(path)))
+        try:
+            out.append("  %s %d changed" % (path, status_count(path)))
+        except HkError as err:
+            out.append("  %s ERROR %s" % (path, err))
     emit("\n".join(out))
     return 0
 
 
 # --------------------------------------------------------------------- check
 
+def examined(ctx, check_id, count):
+    """Record how many items a check looked at (zero means NOT RUN)."""
+    ctx["examined"][check_id] = count
+
+
 def check_c1(ctx):
-    """C1: any worktree has uncommitted or untracked changes."""
+    """C1: any worktree has uncommitted or untracked changes, or its folder is missing."""
     msgs = []
-    for path in worktree_paths(ctx["root"]):
-        count = status_count(path)
+    try:
+        trees = worktrees(ctx["root"])
+    except HkError as err:
+        examined(ctx, "C1", 0)
+        return ["cannot list worktrees: %s" % err]
+    examined(ctx, "C1", len(trees))
+    for tree in trees:
+        if tree["missing"]:
+            msgs.append("worktree folder %s is missing" % tree["path"])
+            continue
+        try:
+            count = status_count(tree["path"])
+        except HkError as err:
+            msgs.append("cannot read the status of %s: %s" % (tree["path"], err))
+            continue
         if count:
-            msgs.append("%s has %d uncommitted or untracked paths" % (path, count))
+            msgs.append("%s has %d uncommitted or untracked paths" % (tree["path"], count))
     return msgs
 
 
+def unpushed_count(root, rev):
+    """Return how many commits reachable from rev are on no remote-tracking branch."""
+    return int(git_out(root, ["rev-list", "--count", rev, "--not", "--remotes", "--"]) or "0")
+
+
 def check_c2(ctx):
-    """C2: the local branch tip differs from the remote branch tip."""
-    local = rev_parse(ctx["root"], "refs/heads/" + ctx["branch"])
+    """C2: the local integration branch differs from the remote, or any commit is on no remote branch.
+
+    Every local branch and every detached worktree HEAD is looked at, not only the integration branch."""
+    root = ctx["root"]
+    msgs = []
+    local = rev_parse(root, "refs/heads/" + ctx["branch"])
     if local is None:
-        return ["local branch %s missing" % ctx["branch"]]
-    if local != ctx["tip"]:
-        return ["local %s %s != %s %s" % (ctx["branch"], short(local),
-                                          ctx["rref"], short(ctx["tip"]))]
-    return []
+        msgs.append("local branch %s missing" % ctx["branch"])
+    elif local != ctx["tip"]:
+        msgs.append("local %s %s != %s %s" % (ctx["branch"], short(local),
+                                              ctx["rref"], short(ctx["tip"])))
+    branches = git_lines_strict(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    count = len(branches)
+    for name in branches:
+        if name == ctx["branch"]:
+            continue
+        ahead = unpushed_count(root, "refs/heads/" + name)
+        if ahead:
+            msgs.append("branch %s has %d commits on no remote branch" % (name, ahead))
+    try:
+        trees = worktrees(root)
+    except HkError:
+        trees = []  # C1 reports the listing failure
+    for tree in trees:
+        if tree["branch"] or not tree["head"] or tree["missing"]:
+            continue
+        count += 1
+        ahead = unpushed_count(root, tree["head"])
+        if ahead:
+            msgs.append("detached HEAD %s in %s has %d commits on no remote branch"
+                        % (short(tree["head"]), tree["path"], ahead))
+    examined(ctx, "C2", count)
+    return msgs
 
 
 def check_c3(ctx):
@@ -1531,8 +1679,10 @@ def check_c3(ctx):
     cfg = ctx["cfg"]
     msgs = list(ctx["config_errors"])
     if ctx["text"] is None:
+        examined(ctx, "C3", 0)
         msgs.append("handoff %s missing at %s" % (cfg["handoff"], ctx["rref"]))
         return msgs
+    examined(ctx, "C3", 1)
     msgs.extend(ctx["errors"])
     if len(ctx["text"]) > cfg["budget_handoff"]:
         msgs.append("handoff %d chars > budget %d" % (len(ctx["text"]), cfg["budget_handoff"]))
@@ -1547,6 +1697,9 @@ def valid_anchor_change(change_id, decisions):
     return re.search(pattern, decisions) is not None
 
 
+ANCHOR_HISTORY = 200  # handoff versions C4 looks back through for the last recorded Anchor change
+
+
 def check_c4(ctx):
     """C4: an Anchor key is missing/empty, or a fixed key differs from an older version without a valid decision."""
     if ctx["text"] is None:
@@ -1554,10 +1707,12 @@ def check_c4(ctx):
     root, cfg, tip = ctx["root"], ctx["cfg"], ctx["tip"]
     msgs = []
     current = anchor_values(ctx["sections"])
+    examined(ctx, "C4", len([k for k in ANCHOR_KEYS if k in current]))
     for key in ANCHOR_KEYS:
         if not current.get(key):
             msgs.append("Anchor '%s' missing or empty" % key)
-    commits = git_lines(root, ["log", "-n", "30", "--format=%H", tip, "--", cfg["handoff"]])
+    commits = git_lines_strict(root, ["log", "-n", str(ANCHOR_HISTORY), "--format=%H", tip, "--",
+                                      cfg["handoff"]])
     previous_id = ""
     if len(commits) > 1:
         previous_text = read_at(root, cfg["handoff"], commits[1])
@@ -1624,12 +1779,52 @@ def ref_exists(root, fullref):
     return rc == 0
 
 
+def is_ancestor(root, commit, of):
+    """True if commit is an ancestor of (or equal to) of."""
+    rc, _, _ = git_run(root, ["merge-base", "--is-ancestor", commit, of])
+    return rc == 0
+
+
+def this_machine():
+    """Return the machine name ledger rows carry (HK_MACHINE, else the host name)."""
+    return clean_field(os.environ.get("HK_MACHINE") or socket.gethostname())
+
+
+def local_log_hashes(ctx):
+    """Return the set of sha12 hashes of the files in .hk/logs here, or None if there is no log folder."""
+    if "log_hashes" not in ctx:
+        folder = os.path.join(ctx["root"], ".hk", "logs")
+        if not os.path.isdir(folder):
+            ctx["log_hashes"] = None
+        else:
+            ctx["log_hashes"] = set(file_sha12(os.path.join(folder, name))
+                                    for name in os.listdir(folder)
+                                    if os.path.isfile(os.path.join(folder, name)))
+    return ctx["log_hashes"]
+
+
+def pass_row_problem(ctx, row, label):
+    """Return why a valid pass row is not proof of the configured check, or '' if it is.
+
+    A row must have run the command hk.json configures for its label, and a row made on this
+    machine must still have its log file (a hand-written row has none)."""
+    configured = ctx["cfg"]["checks"].get(label)
+    if configured and row[8] != clean_field(configured):
+        return "ran '%s', not the configured command '%s'" % (row[8], configured)
+    if row[1] == this_machine():
+        hashes = local_log_hashes(ctx)
+        if hashes is not None and row[7] not in hashes:
+            return "has no log file with its hash %s in .hk/logs on this machine" % row[7]
+    return ""
+
+
 def check_c5(ctx):
     """C5: State Main line bad, wrong branch, sha not an ancestor, code changed since, or no ledger proof."""
     if ctx["text"] is None:
         return []
     root, cfg, tip = ctx["root"], ctx["cfg"], ctx["tip"]
     info = state_info(ctx["sections"])
+    examined(ctx, "C5", len(info["main_lines"]))
     if info["match"] is None:
         if info["main_line"]:
             return ["State Main line malformed: %s" % info["main_line"]]
@@ -1642,41 +1837,67 @@ def check_c5(ctx):
     if full is None:
         msgs.append("Main sha %s is not a commit id" % sha_text)
         return msgs
-    rc, _, _ = git_run(root, ["merge-base", "--is-ancestor", full, tip])
-    if rc != 0:
+    if not is_ancestor(root, full, tip):
         msgs.append("Main sha %s is not an ancestor of %s" % (sha_text, ctx["rref"]))
         return msgs
-    changed = git_lines(root, ["diff", "--name-only", "--no-renames", full, tip, "--"])
+    changed = git_lines_strict(root, ["diff", "--name-only", "--no-renames", full, tip, "--"])
     outside = [f for f in changed if not in_doc_paths(f, cfg["doc_paths"])]
     if outside:
         extra = " (+%d more)" % (len(outside) - 1) if len(outside) > 1 else ""
         msgs.append("code changed since Main %s: %s%s" % (sha_text, outside[0], extra))
     if state == "pass":
         label = cfg["main_check"]
-        if not any(is_pass_row(r, full, label) for r in ctx["ledger_rows"]):
+        rows = [r for r in ctx["ledger_rows"] if is_pass_row(r, full, label)]
+        problems = [pass_row_problem(ctx, r, label) for r in rows]
+        if not rows:
             msgs.append("check:pass but no clean pass row for %s label %s in %s"
                         % (sha_text, label, cfg["ledger"]))
+        elif all(problems):
+            msgs.append("check:pass but the pass row for %s %s" % (sha_text, problems[-1]))
     return msgs
 
 
+def valid_model(cell):
+    """True if a Model cell names a tier (smallest, middle, strongest) or a model family."""
+    value = cell.strip().lower()
+    return value in MODEL_TIERS or MODEL_FAMILY_RE.search(value) is not None
+
+
+def remote_branch_merged(ctx, branch):
+    """True if the remote branch exists, differs from the tip and is already an ancestor of it."""
+    remote_tip = rev_parse(ctx["root"], "refs/remotes/%s/%s" % (ctx["cfg"]["remote"], branch))
+    return (remote_tip is not None and remote_tip != ctx["tip"]
+            and is_ancestor(ctx["root"], remote_tip, ctx["tip"]))
+
+
 def check_c6(ctx):
-    """C6: Next empty, row 1 lacks Brief or Model, or a named brief is missing, unparsable or has bad refs."""
+    """C6: Next empty or misnumbered, a row lacks Brief or Model, or a named brief is missing, unparsable,
+    has bad refs, or (row 1) works on a branch that is already merged."""
     if ctx["text"] is None:
         return []
     root, cfg, tip = ctx["root"], ctx["cfg"], ctx["tip"]
     rows = section_rows(ctx["sections"], "Next")
+    examined(ctx, "C6", len(rows))
     if not rows:
         return ["Next has no rows"]
     msgs = []
-    first = rows[0]
-    if first[2] in ("", "-"):
-        msgs.append("Next row 1 has no Brief")
-    if first[3] in ("", "-"):
-        msgs.append("Next row 1 has no Model")
     for number, cells in enumerate(rows, start=1):
-        if cells[2] in ("", "-"):
+        if cells[0] != str(number):
+            msgs.append("Next row %d is numbered '%s'; number the rows 1, 2, 3 ..." % (number, cells[0]))
+        brief_cell, model = cells[2], cells[3]
+        if number == 1 and brief_cell in ("", "-"):
+            msgs.append("Next row 1 has no Brief")
+        elif brief_cell == "":
+            msgs.append("Next row %d has an empty Brief (name a brief or write '-')" % number)
+        if model in ("", "-"):
+            if number == 1:
+                msgs.append("Next row 1 has no Model")
+        elif not valid_model(model):
+            msgs.append("Next row %d Model '%s' is not smallest, middle, strongest or a model name"
+                        % (number, model))
+        if brief_cell in ("", "-"):
             continue
-        path = brief_path(cfg, cells[2])
+        path = brief_path(cfg, brief_cell)
         text = read_at(root, path, tip)
         if text is None:
             msgs.append("brief %s missing at %s" % (path, ctx["rref"]))
@@ -1684,11 +1905,11 @@ def check_c6(ctx):
         try:
             brief = parse_brief(text)
         except HkError as err:
-            if number == 1:
-                msgs.append("%s (%s)" % (err, path))
-            else:
-                ctx["warns"].append("WARN C6 %s: not in brief format" % path)
+            msgs.append("%s (%s, Next row %d)" % (err, path, number))
             continue
+        if number == 1 and remote_branch_merged(ctx, brief["branch"]):
+            msgs.append("Next row 1 brief %s works on branch %s, which is already merged into %s"
+                        % (path, brief["branch"], ctx["rref"]))
         for ref in brief["read"]:
             try:
                 resolve_ref(root, ref, tip, cfg)
@@ -1702,14 +1923,17 @@ def check_c7(ctx):
     if ctx["text"] is None:
         return []
     msgs = []
+    count = 0
     for name in ("Read first", "Read when"):
         for cells in section_rows(ctx["sections"], name):
+            count += 1
             try:
                 resolve_ref(ctx["root"], cells[-1], ctx["tip"], ctx["cfg"])
             except ExternalMissing as err:
                 ctx["warns"].append("WARN C7 %s" % err)
             except HkError as err:
                 msgs.append("%s: %s" % (name, err))
+    examined(ctx, "C7", count)
     return msgs
 
 
@@ -1718,19 +1942,34 @@ def check_c8(ctx):
     if ctx["text"] is None:
         return []
     chunks, _, total = build_boot(ctx["root"], ctx["cfg"], ctx["tip"], False)
+    examined(ctx, "C8", 1)
     ctx["boot"] = total
     if total > ctx["cfg"]["budget_boot"]:
         return ["boot %d chars > budget %d" % (total, ctx["cfg"]["budget_boot"])]
     return []
 
 
+def commit_files(root, commit):
+    """Return the files a commit changed (for a merge, against each parent)."""
+    return git_lines_strict(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m",
+                                   "--root", commit])
+
+
+def tree_files(root, commit):
+    """Return every file path in a commit's tree."""
+    return git_lines_strict(root, ["ls-tree", "-r", "--name-only", commit])
+
+
 def check_c9(ctx):
-    """C9: an Exists row is 'done', has bad evidence, or its paths changed since verified."""
+    """C9: an Exists row is 'done', has bad evidence, evidence unrelated to its Paths, no Paths,
+    a live/deployed claim without a deploy row, or Paths changed since verified."""
     if ctx["text"] is None:
         return []
     root, cfg, tip = ctx["root"], ctx["cfg"], ctx["tip"]
     msgs = []
-    for cells in section_rows(ctx["sections"], "Exists"):
+    rows = section_rows(ctx["sections"], "Exists")
+    examined(ctx, "C9", len(rows))
+    for cells in rows:
         piece, status, evidence, paths = cells
         if status.lower() == "done":
             msgs.append("%s: status 'done' is not allowed" % piece)
@@ -1743,25 +1982,47 @@ def check_c9(ctx):
             msgs.append("%s: evidence %s is not a commit on a %s branch"
                         % (piece, match.group(2), cfg["remote"]))
             continue
-        if match.group(1) and not any(row_valid(r) and r[2] == full and r[5] == "0"
-                                      and r[3] == "0" for r in ctx["ledger_rows"]):
+        passes = [r for r in ctx["ledger_rows"]
+                  if row_valid(r) and r[2] == full and r[5] == "0" and r[3] == "0"]
+        if match.group(1) and not passes:
             msgs.append("%s: check:%s has no pass row" % (piece, match.group(2)))
+        if DEPLOY_STATUS_RE.search(status) and not [r for r in passes if DEPLOY_LABEL_RE.search(r[4])]:
+            msgs.append("%s: status '%s' needs a deploy/live/release ledger row for %s"
+                        % (piece, status, match.group(2)))
         globs = split_list(paths, ",")
-        if globs:
-            changed = git_lines(root, ["diff", "--name-only", "--no-renames", full, tip, "--"])
-            hit = [f for f in changed if any(glob_match(g, f) for g in globs)]
-            if hit:
-                msgs.append("%s: changed since verified: %s" % (piece, hit[0]))
+        if not globs:
+            msgs.append("%s: Paths empty, so nothing ties the evidence to the piece" % piece)
+            continue
+        # A plain sha is the commit that built the piece, so it must change the piece's files;
+        # check:<sha> is a test run, so the piece's files must at least exist at that commit.
+        files = tree_files(root, full) if match.group(1) else commit_files(root, full)
+        if not [f for f in files if any(glob_match(g, f) for g in globs)]:
+            msgs.append("%s: evidence %s does not touch its Paths %s"
+                        % (piece, match.group(2), ", ".join(globs)))
+            continue
+        changed = git_lines_strict(root, ["diff", "--name-only", "--no-renames", full, tip, "--"])
+        hit = [f for f in changed if any(glob_match(g, f) for g in globs)]
+        if hit:
+            msgs.append("%s: changed since verified: %s" % (piece, hit[0]))
     return msgs
 
 
+def ledger_rows_at(root, cfg, gitref):
+    """Return the tracked ledger rows at a git ref (empty if the file is absent there)."""
+    text = read_at(root, cfg["ledger"], gitref)
+    return parse_ledger(text) if text else []
+
+
 def check_c10(ctx):
-    """C10: a Parked branch name is unsafe or not on the remote, or its Tip is not a prefix of the remote tip."""
+    """C10: a Parked row is unsafe, off the remote, stale, already merged, or claims a pass without a
+    ledger row; or a remote branch has commits not in the tip and no Parked row."""
     if ctx["text"] is None:
         return []
     root, cfg = ctx["root"], ctx["cfg"]
     msgs = []
-    for cells in section_rows(ctx["sections"], "Parked"):
+    parked = section_rows(ctx["sections"], "Parked")
+    local_rows = parse_ledger(read_at(root, LOCAL_LEDGER, None) or "")
+    for cells in parked:
         name, tip_cell = cells[0], cells[1].lower()
         if not valid_name(name):
             msgs.append("parked branch name '%s' is not a safe name" % name)
@@ -1774,16 +2035,41 @@ def check_c10(ctx):
         if (remote_tip is None or not re.match(r"^[0-9a-f]{7,40}$", tip_cell)
                 or not remote_tip.startswith(tip_cell)):
             msgs.append("parked %s tip %s is not a prefix of %s" % (name, cells[1], short(remote_tip)))
+            continue
+        if is_ancestor(root, remote_tip, ctx["tip"]):
+            msgs.append("parked %s %s is already merged into %s; drop the row"
+                        % (name, short(remote_tip), ctx["rref"]))
+            continue
+        if PASS_CLAIM_RE.search(cells[2]):
+            rows = ctx["ledger_rows"] + ledger_rows_at(root, cfg, remote_tip) + local_rows
+            if not [r for r in rows if is_pass_row(r, remote_tip)]:
+                msgs.append("parked %s Verified says '%s' but there is no pass row for %s"
+                            % (name, cells[2], short(remote_tip)))
+    listed = set(cells[0] for cells in parked)
+    prefix = "refs/remotes/%s/" % cfg["remote"]
+    remote_refs = git_lines_strict(root, ["for-each-ref", "--format=%(refname) %(objectname)",
+                                          "refs/remotes/" + cfg["remote"]])
+    for line in remote_refs:
+        refname, sha = line.split(" ", 1)
+        name = refname[len(prefix):]
+        if name in ("HEAD", ctx["branch"]) or name in listed:
+            continue
+        if not is_ancestor(root, sha, ctx["tip"]):
+            msgs.append("remote branch %s (%s) has commits not in %s and no Parked row"
+                        % (name, short(sha), ctx["rref"]))
+    examined(ctx, "C10", len(parked) + len(remote_refs))
     return msgs
 
 
 def check_c11(ctx):
-    """C11: a CONTEXT_MAP ref does not resolve at the remote ref."""
+    """C11: a CONTEXT_MAP ref does not resolve at the remote ref (no map at all is NOT RUN)."""
     root, cfg, tip = ctx["root"], ctx["cfg"], ctx["tip"]
     try:
         rows = load_context_map(root, cfg, tip)
     except HkError as err:
+        examined(ctx, "C11", 0)
         return [str(err)]
+    examined(ctx, "C11", len(rows))
     msgs = []
     for row in rows:
         for ref in row["read"]:
@@ -1797,9 +2083,10 @@ def check_c11(ctx):
 def check_c12(ctx):
     """C12: .hk/ is not in .gitignore at the remote ref, or git does not ignore .hk/probe here."""
     root = ctx["root"]
-    text = read_at(root, ".gitignore", ctx["tip"]) or ""
+    text = read_at(root, ".gitignore", ctx["tip"])
+    examined(ctx, "C12", 0 if text is None else 1)
     accepted = (".hk", ".hk/", "/.hk", "/.hk/", ".hk/*", "/.hk/*", ".hk/**", "/.hk/**")
-    if not any(line.strip() in accepted for line in text.split("\n")):
+    if not any(line.strip() in accepted for line in (text or "").split("\n")):
         return [".hk/ is not in .gitignore at %s" % ctx["rref"]]
     rc, _, _ = git_run(root, ["check-ignore", "-q", ".hk/probe"])
     if rc != 0:
@@ -1811,32 +2098,190 @@ def check_c13(ctx):
     """C13: a ledger row's row_sha does not recompute."""
     cfg, root = ctx["cfg"], ctx["root"]
     msgs = []
+    count = 0
     sources = [(cfg["ledger"], ctx["ledger_text"]),
                (LOCAL_LEDGER, read_at(root, LOCAL_LEDGER, None))]
     for rel, text in sources:
         if not text:
             continue
         for number, fields in enumerate(parse_ledger(text), start=1):
+            count += 1
             if not row_valid(fields):
                 msgs.append("%s row %d: row_sha does not recompute" % (rel, number))
+    examined(ctx, "C13", count)
     return msgs
 
 
 def check_c14(ctx):
-    """C14: the handoff text matches the secret pattern (searched over the whole text)."""
+    """C14: the handoff text holds a secret-like value or an email address (searched over the whole text)."""
     if ctx["text"] is None:
         return []
+    examined(ctx, "C14", 1)
     msgs = []
     for match in SECRET_RE.finditer(ctx["text"]):
         number = ctx["text"].count("\n", 0, match.start()) + 1
         msgs.append("secret-like value after '%s' at handoff line %d" % (match.group(1), number))
+    for match in EMAIL_RE.finditer(ctx["text"]):
+        number = ctx["text"].count("\n", 0, match.start()) + 1
+        msgs.append("email address at handoff line %d" % number)
     return msgs
 
 
-def cmd_check(args):
-    """hk check: run all handoff checks against the remote branch and print the verdict."""
-    root, has_git = locate_root()
-    need_git(has_git)
+def blocked_rows(cell):
+    """Return the Next row numbers a Questions.Blocks cell names ('Next row 4', 'row 2', 'Next 3')."""
+    return [int(n) for n in re.findall(r"(?i)\b(?:next(?:\s+row)?|row)\s*#?\s*(\d+)", cell)]
+
+
+def finding_path(cell):
+    """Return the repository path a Findings.File cell names, without #section or :line, or ''."""
+    value = cell.strip()
+    if value in ("", "-"):
+        return ""
+    value = value.split("#", 1)[0]
+    value = re.sub(r":\d+(?:-\d+)?$", "", value)
+    return norm_path(value)
+
+
+def check_c16(ctx):
+    """C16: a Questions.Blocks cell names no existing Next row, or a Findings.File path does not exist."""
+    if ctx["text"] is None:
+        return []
+    root, tip = ctx["root"], ctx["tip"]
+    msgs = []
+    next_numbers = set(cells[0] for cells in section_rows(ctx["sections"], "Next"))
+    questions = section_rows(ctx["sections"], "Questions")
+    findings = section_rows(ctx["sections"], "Findings")
+    for cells in questions:
+        blocks = cells[2].strip()
+        numbers = blocked_rows(blocks)
+        if blocks.lower() in ("", "-", "none", "nothing") and not numbers:
+            continue
+        if not numbers:
+            msgs.append("question %s: Blocks '%s' names no Next row (write 'Next row N' or '-')"
+                        % (cells[0], blocks))
+        for number in numbers:
+            if str(number) not in next_numbers:
+                msgs.append("question %s blocks Next row %d, which does not exist" % (cells[0], number))
+    for cells in findings:
+        path = finding_path(cells[2])
+        if not path or path.startswith("/"):
+            continue
+        rc, _, _ = git_run(root, ["cat-file", "-e", "%s:%s" % (tip, path)])
+        if rc != 0:
+            msgs.append("finding '%s': file %s not at %s" % (cells[1][:40], path, ctx["rref"]))
+    examined(ctx, "C16", 2 + len(questions) + len(findings))
+    return msgs
+
+
+def merged_line_commits(sections):
+    """Return (line, [hex ids]) for each State line that starts with 'Merged'."""
+    found = []
+    if "State" not in sections:
+        return found
+    for line in sections["State"]["body"]:
+        stripped = line.strip()
+        if re.match(r"(?i)^merged\b", stripped) and ":" in stripped:
+            ids = re.findall(r"\b[0-9a-fA-F]{7,40}\b", stripped.split(":", 1)[1])
+            found.append((stripped, ids))
+    return found
+
+
+def check_c17(ctx):
+    """C17: a commit on a State 'Merged …:' line is unknown or not an ancestor of the tip."""
+    if ctx["text"] is None:
+        return []
+    info = state_info(ctx["sections"])
+    examined(ctx, "C17", len(info["main_lines"]) + info["extra"] + len(info["running"]))
+    msgs = []
+    for line, ids in merged_line_commits(ctx["sections"]):
+        for sha in ids:
+            full = resolve_commit(ctx["root"], sha)
+            if full is None:
+                msgs.append("'%s': %s is not a commit" % (line[:40], sha))
+            elif not is_ancestor(ctx["root"], full, ctx["tip"]):
+                msgs.append("'%s': %s is not merged into %s" % (line[:40], sha, ctx["rref"]))
+    return msgs
+
+
+def archive_texts(root, cfg, gitref):
+    """Return [(path, text)] of the archived handoffs at a ref, sorted by path (oldest name first)."""
+    folder = cfg["archive_dir"].rstrip("/")
+    rc, out, _ = git_run(root, ["ls-tree", "--name-only", "%s:%s" % (gitref, folder)])
+    if rc != 0:
+        return []
+    names = sorted(n for n in out.decode("utf-8", "replace").split("\n") if n.endswith(".md"))
+    found = []
+    for name in names:
+        text = read_at(root, "%s/%s" % (folder, name), gitref)
+        if text is not None:
+            found.append(("%s/%s" % (folder, name), text))
+    return found
+
+
+def first_step(text):
+    """Return the Step cell of Next row 1 of a handoff text, or ''."""
+    rows = section_rows(parse_handoff(text)[0], "Next")
+    return rows[0][1] if rows else ""
+
+
+def check_c18(ctx):
+    """C18: the handoff recorded by the last metrics row was replaced without being archived.
+
+    Also WARNs when Next row 1 is unchanged across the last three handoffs (a stale step 1)."""
+    if ctx["text"] is None:
+        return []
+    root, cfg, tip = ctx["root"], ctx["cfg"], ctx["tip"]
+    count = 1
+    msgs = []
+    archives = archive_texts(root, cfg, tip)
+    step = first_step(ctx["text"])
+    older = [first_step(text) for _, text in archives[-2:]]
+    if step and len(older) == 2 and all(s == step for s in older):
+        ctx["warns"].append("WARN stale step 1: Next row 1 '%s' is unchanged across 3 handoffs" % step[:60])
+    metrics_text = read_at(root, cfg["metrics"], tip) or ""
+    recorded = [f[2] for f in (line.split("\t") for line in metrics_text.split("\n"))
+                if len(f) > 2 and f[0] != "time" and re.match(r"^[0-9a-f]{40}$", f[2])]
+    if recorded:
+        commit = recorded[-1]
+        previous = read_at(root, cfg["handoff"], commit) if rev_parse(root, commit) else None
+        if previous is None:
+            ctx["warns"].append("WARN C18 the last metrics row's commit %s is not here; archive not checked"
+                                % short(commit))
+        else:
+            count += 1
+            if previous.strip() != ctx["text"].strip() and not [
+                    p for p, text in archives if text.strip() == previous.strip()]:
+                msgs.append("the handoff recorded at %s was replaced but is not in %s/"
+                            % (short(commit), cfg["archive_dir"].rstrip("/")))
+    examined(ctx, "C18", count)
+    return msgs
+
+
+def remote_url_is_local(root, remote):
+    """True if the remote's URL is a folder on this machine (file:// or a plain path)."""
+    rc, out, _ = git_run(root, ["remote", "get-url", "--", remote])
+    if rc != 0:
+        return False
+    url = out.decode("utf-8", "replace").strip()
+    if url.startswith("file://"):
+        return True
+    if "://" in url:
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", url):  # a Windows drive path
+        return True
+    # scp-like user@host:path has a colon before the first slash
+    return not re.match(r"^[^/\\]+:", url)
+
+
+CHECKS = [("C1", check_c1), ("C2", check_c2), ("C3", check_c3), ("C4", check_c4),
+          ("C5", check_c5), ("C6", check_c6), ("C7", check_c7), ("C8", check_c8),
+          ("C9", check_c9), ("C10", check_c10), ("C11", check_c11),
+          ("C12", check_c12), ("C13", check_c13), ("C14", check_c14),
+          ("C15", None), ("C16", check_c16), ("C17", check_c17), ("C18", check_c18)]
+
+
+def check_context(root, args):
+    """Fetch, find the tip and read the handoff and ledger there. Return ctx; raise HkError on failure."""
     wt_text = read_at(root, "hk.json", None)
     wt_vals = {}
     if wt_text is not None:
@@ -1854,8 +2299,7 @@ def cmd_check(args):
     if "branch" in wt_vals and not valid_name(explicit_branch):
         early.append("hk.json branch is not a safe name")
     if early:
-        emit("\n".join(["FAIL C3 %s" % m for m in early] + ["HANDOFF FAIL %d" % len(early)]))
-        return 1
+        return {"early": early}
     if not args.no_fetch:
         rc, _, err = git_run(root, ["fetch", "--quiet", "--prune", "--", remote])
         if rc != 0:
@@ -1878,40 +2322,92 @@ def cmd_check(args):
     text = read_at(root, cfg["handoff"], tip)
     sections, errors = parse_handoff(text) if text is not None else ({}, [])
     ledger_text = read_at(root, cfg["ledger"], tip) or ""
-    ctx = {"root": root, "cfg": cfg, "branch": branch, "tip": tip,
-           "rref": "%s/%s" % (remote, branch), "text": text,
-           "sections": sections, "errors": errors, "boot": None, "warns": [],
-           "config_errors": config_errors,
-           "ledger_text": ledger_text, "ledger_rows": parse_ledger(ledger_text)}
-    checks = [("C1", check_c1), ("C2", check_c2), ("C3", check_c3), ("C4", check_c4),
-              ("C5", check_c5), ("C6", check_c6), ("C7", check_c7), ("C8", check_c8),
-              ("C9", check_c9), ("C10", check_c10), ("C11", check_c11),
-              ("C12", check_c12), ("C13", check_c13), ("C14", check_c14),
-              ("C15", check_c15)]
+    return {"root": root, "cfg": cfg, "branch": branch, "tip": tip,
+            "rref": "%s/%s" % (remote, branch), "text": text,
+            "sections": sections, "errors": errors, "boot": None, "warns": [],
+            "config_errors": config_errors, "examined": {},
+            "ledger_text": ledger_text, "ledger_rows": parse_ledger(ledger_text)}
+
+
+def run_checks(ctx):
+    """Run every check. Return (FAIL lines, failed ids); NOT RUN checks count as failures."""
     out = []
-    fails = 0
     failed_ids = []
-    for check_id, func in checks:
-        for msg in func(ctx):
-            out.append("FAIL %s %s" % (check_id, msg))
-            fails += 1
+    for check_id, func in CHECKS:
+        func = func or check_c15
+        msgs = func(ctx)
+        count = ctx["examined"].get(check_id, 0)
+        skip_zero = check_id in ctx["cfg"]["zero_ok"] or (
+            ctx["text"] is None and check_id in NEEDS_HANDOFF)
+        if not msgs and count == 0 and not skip_zero:
+            msgs = ["NOT RUN: examined 0 %s" % EXAMINED_ITEMS[check_id]]
+        for msg in msgs:
+            out.append("FAIL %s %s | fix: %s" % (check_id, msg, FIX_HINTS[check_id]))
             if check_id not in failed_ids:
                 failed_ids.append(check_id)
-    append_tsv(root, CHECK_RUNS, None, [now_utc(), tip, ",".join(failed_ids)])
+    return out, failed_ids
+
+
+def cmd_check(args):
+    """hk check: run all handoff checks against the remote branch and print the verdict.
+
+    Every run, including one that dies on an error, leaves a row in .hk/check_runs.tsv, so
+    `hk record` can tell a clean pass from a check that never finished."""
+    root, has_git = locate_root()
+    need_git(has_git)
+    started = time.time()
+    tip = "-"
+    try:
+        ctx = check_context(root, args)
+        if "early" in ctx:
+            emit("\n".join(["FAIL C3 %s | fix: %s" % (m, FIX_HINTS["C3"]) for m in ctx["early"]]
+                           + ["HANDOFF FAIL %d" % len(ctx["early"])]))
+            append_check_run(root, "-", ["C3"], "FAIL", started)
+            return 1
+        tip = ctx["tip"]
+        out, failed_ids = run_checks(ctx)
+    except Exception:
+        append_check_run(root, tip, ["ERROR"], "ERROR", started)
+        raise
+    cfg, sections = ctx["cfg"], ctx["sections"]
     out.extend(ctx["warns"])
     version_line = version_warning()
     if version_line:
         out.append(version_line)
     info = state_info(sections)
-    if info["match"] is not None and info["match"].group(3) in ("fail", "not-run"):
+    red = info["match"] is not None and info["match"].group(3) in ("fail", "not-run")
+    if red:
         out.append("WARN State says check:%s" % info["match"].group(3))
+    out.append("EXAMINED " + " ".join("%s=%d" % (cid, ctx["examined"].get(cid, 0))
+                                      for cid, _ in CHECKS))
+    fails = len([line for line in out if line.startswith("FAIL ")])
+    marks = []
+    if args.no_fetch:
+        marks.append("NO-FETCH")
+    if (remote_url_is_local(root, cfg["remote"]) and not cfg["local_remote_ok"]
+            and os.environ.get("HK_LOCAL_REMOTE_OK") != "1"):
+        marks.append("WARN local-remote")
+    suffix = "".join(" " + m for m in marks)
     if fails:
-        out.append("HANDOFF FAIL %d" % fails)
+        verdict = "FAIL"
+        out.append("HANDOFF FAIL %d%s" % (fails, suffix))
     else:
-        out.append("HANDOFF OK %s@%s boot=%s" % (
-            branch, short(tip), ctx["boot"] if ctx["boot"] is not None else "?"))
+        verdict = "RED" if red else "OK"
+        out.append("HANDOFF OK%s %s@%s boot=%s%s" % (
+            " RED" if red else "", ctx["branch"], short(ctx["tip"]),
+            ctx["boot"] if ctx["boot"] is not None else "?", suffix))
+    append_check_run(root, tip, failed_ids, verdict, started)
     emit("\n".join(out))
     return 1 if fails else 0
+
+
+def append_check_run(root, tip, failed_ids, verdict, started):
+    """Append one row to .hk/check_runs.tsv: time, tip, failed ids, verdict, seconds."""
+    try:
+        append_tsv(root, CHECK_RUNS, None, [now_utc(), tip, ",".join(failed_ids), verdict,
+                                            "%.1f" % (time.time() - started)])
+    except OSError:
+        pass  # a log that cannot be written must not hide the check's own result
 
 
 # ---------------------------------------------------------- self-tuning
@@ -1959,6 +2455,8 @@ def learned_rows(text):
 def check_c15(ctx):
     """C15: a learned file is over 20 rows or 2000 chars, malformed, or a row has no Evidence."""
     msgs = []
+    # The check looks in two places (the project file and the skill's own file); either may be absent.
+    examined(ctx, "C15", 2)
     for name, text in learned_texts(ctx["root"], ctx["cfg"], ctx["tip"]):
         rows, errors = learned_rows(text)
         for err in errors:
@@ -1996,12 +2494,35 @@ def read_tsv_rows(root, rel_path, min_fields):
     return rows
 
 
-def metrics_rows(root, cfg):
-    """Return the metrics rows as dicts keyed by column name (rows with the wrong width are skipped)."""
+def metrics_rows(root, cfg, gitref=None):
+    """Return the metrics rows as dicts keyed by column name.
+
+    Rows written by an older version have fewer columns; their missing cells read as '-'."""
+    if gitref is None:
+        rows_fields = read_tsv_rows(root, cfg["metrics"], METRICS_V4_WIDTH)
+    else:
+        text = read_at(root, cfg["metrics"], gitref) or ""
+        rows_fields = [l.split("\t") for l in text.split("\n")
+                       if len(l.split("\t")) >= METRICS_V4_WIDTH and not l.startswith("time\t")]
     rows = []
-    for fields in read_tsv_rows(root, cfg["metrics"], len(METRICS_COLUMNS)):
-        rows.append(dict(zip(METRICS_COLUMNS, fields)))
+    for fields in rows_fields:
+        row = dict((name, "-") for name in METRICS_COLUMNS)
+        row.update(zip(METRICS_COLUMNS, fields))
+        rows.append(row)
     return rows
+
+
+def append_metrics_row(root, cfg, row):
+    """Append a metrics row, first widening an older header so the new columns are named."""
+    full = os.path.join(root, *cfg["metrics"].split("/"))
+    if os.path.isfile(full):
+        with open(full, "r", encoding="utf-8", newline="") as fh:
+            lines = fh.read().split("\n")
+        if lines and lines[0].startswith("time\t") and lines[0] != "\t".join(METRICS_COLUMNS):
+            lines[0] = "\t".join(METRICS_COLUMNS)
+            with open(full, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(lines))
+    append_tsv(root, cfg["metrics"], METRICS_COLUMNS, row)
 
 
 def split_cell(value, sep):
@@ -2036,6 +2557,92 @@ def covered_paths(root, cfg):
     return covered
 
 
+def runs_of_this_handoff(root, cfg, previous):
+    """Return the check runs since the previous metrics row that checked a different handoff.
+
+    A run made after the previous record on that same handoff text (the closing `hk check`) is
+    left over from the previous session and must not stand in for this session's first check."""
+    runs = read_tsv_rows(root, CHECK_RUNS, 2)
+    if previous is None:
+        return runs
+    runs = [r for r in runs if r[0] > previous["time"]]
+    old_text = None
+    if cfg["_git"] and rev_parse(root, previous["commit"]):
+        old_text = read_at(root, cfg["handoff"], previous["commit"])
+    if old_text is None:
+        return runs
+    kept = []
+    for fields in runs:
+        tip = fields[1]
+        if re.match(r"^[0-9a-f]{40}$", tip) and read_at(root, cfg["handoff"], tip) == old_text:
+            continue
+        kept.append(fields)
+    return kept
+
+
+def first_failures(runs):
+    """Return the first_fails cell: ids failed before the first clean run, ERROR for a run that died,
+    'unrun' when there was no run at all."""
+    if not runs:
+        return "unrun"
+    first = []
+    for fields in runs:
+        ids = split_cell(fields[2] if len(fields) > 2 else "", ",")
+        if not ids:
+            break
+        for check_id in ids:
+            if check_id not in first:
+                first.append(check_id)
+    return join_cell(first, ",")
+
+
+def last_verdict(runs):
+    """Return the verdict of the last run (OK, RED, FAIL, ERROR), '-' for old rows, 'unrun' for none."""
+    if not runs:
+        return "unrun"
+    fields = runs[-1]
+    if len(fields) > 3 and fields[3]:
+        return fields[3]
+    return "FAIL" if split_cell(fields[2] if len(fields) > 2 else "", ",") else "-"
+
+
+def handoff_commits(root, cfg):
+    """Return the commits on HEAD that changed the handoff, newest first (at most 200)."""
+    return git_lines(root, ["log", "-n", "200", "--format=%H", "HEAD", "--", cfg["handoff"]])
+
+
+def work_since_handoff(root, cfg):
+    """Return how many commits after the last handoff commit changed files outside doc_paths."""
+    commits = handoff_commits(root, cfg)
+    if not commits:
+        return 0
+    count = 0
+    for commit in git_lines(root, ["rev-list", "-n", "500", "%s..HEAD" % commits[0]]):
+        if [f for f in commit_files(root, commit) if not in_doc_paths(f, cfg["doc_paths"])]:
+            count += 1
+    return count
+
+
+def unrecorded_handoffs(root, cfg, rows):
+    """Return how many handoff commits on HEAD are newer than the newest commit a metrics row names."""
+    recorded = [r["commit"] for r in rows
+                if re.match(r"^[0-9a-f]{40}$", r["commit"]) and rev_parse(root, r["commit"])]
+    count = 0
+    for commit in handoff_commits(root, cfg):
+        if recorded and is_ancestor(root, commit, recorded[-1]):
+            break
+        count += 1
+    return count
+
+
+def session_report(root, cfg, rows):
+    """Return the lines about work done outside the handoff routine (used by record and doctor)."""
+    if not cfg["_git"]:
+        return []
+    return ["work commits since handoff: %d" % work_since_handoff(root, cfg),
+            "handoffs without metrics row: %d" % unrecorded_handoffs(root, cfg, rows)]
+
+
 def cmd_record(args):
     """hk record: append one metrics row for this session, then truncate the session logs."""
     root, cfg = setup()
@@ -2046,15 +2653,9 @@ def cmd_record(args):
     handoff_text = read_at(root, cfg["handoff"], None)
     if handoff_text is None:
         raise HkError("handoff %s not found" % cfg["handoff"])
-    runs = read_tsv_rows(root, CHECK_RUNS, 2)
-    first = []
-    for fields in runs:
-        ids = split_cell(fields[2] if len(fields) > 2 else "", ",")
-        if not ids:
-            break
-        for check_id in ids:
-            if check_id not in first:
-                first.append(check_id)
+    previous_rows = metrics_rows(root, cfg)
+    runs = runs_of_this_handoff(root, cfg, previous_rows[-1] if previous_rows else None)
+    first_fails = first_failures(runs)
     reads = read_tsv_rows(root, READS_LOG, 5)
     covered = covered_paths(root, cfg)
     handoff_path = norm_path(cfg["handoff"])
@@ -2084,16 +2685,17 @@ def cmd_record(args):
     commit = (rev_parse(root, "HEAD") or "-") if cfg["_git"] else "-"
     machine = os.environ.get("HK_MACHINE") or socket.gethostname()
     row = [now_utc(), machine, commit, str(boot_total), str(len(handoff_text)),
-           join_cell(first, ","), join_cell(offmap[:10], ";"), join_cell(fetched[:10], ";"),
-           str(unused), str(level), coldstart, join_cell(ids, ",")]
-    append_tsv(root, cfg["metrics"], METRICS_COLUMNS, row)
+           first_fails, join_cell(offmap[:10], ";"), join_cell(fetched[:10], ";"),
+           str(unused), str(level), coldstart, join_cell(ids, ","), last_verdict(runs)]
+    report = session_report(root, cfg, previous_rows)
+    append_metrics_row(root, cfg, row)
     for rel in (READS_LOG, CHECK_RUNS):
         full = os.path.join(root, *rel.split("/"))
         if os.path.isfile(full):
             with open(full, "w", encoding="utf-8", newline="\n"):
                 pass
-    emit("recorded boot=%d handoff=%d first_fails=%s" % (boot_total, len(handoff_text),
-                                                        join_cell(first, ",")))
+    emit("\n".join(["recorded boot=%d handoff=%d first_fails=%s" % (
+        boot_total, len(handoff_text), first_fails)] + report))
     return 0
 
 
