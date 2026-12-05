@@ -456,5 +456,169 @@ class DecideBacklogTests(OrcCase):
         self.assertEqual(status.strip(), "")
 
 
+class ProofTests(OrcCase):
+    def commit_on(self, branch, files):
+        """Commit files on a new branch, then return to main."""
+        run_git(self.root, "checkout", "-q", "-b", branch)
+        for name, text in files.items():
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        run_git(self.root, "add", "-A")
+        run_git(self.root, "commit", "-q", "-m", "change")
+        run_git(self.root, "checkout", "-q", "main")
+
+    def test_verify_passes_inside_touch(self):
+        self.good_card()
+        self.commit_on("orc/S1", {"src/a.py": "x = 1\n"})
+        code, out = self.orc("verify", "t1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("scope: ok, 1 changed files examined", out)
+        self.assertIn("done-when: 1 command(s) examined", out)
+
+    def test_verify_scope_fail_lists_files(self):
+        self.good_card()
+        self.commit_on("orc/S1", {"src/a.py": "x = 1\n", "other/x.txt": "no\n"})
+        code, out = self.orc("verify", "t1")
+        self.assertEqual(code, 1)
+        self.assertIn("scope: FAIL, 1 of 2 changed files outside Touch:", out)
+        self.assertIn("  other/x.txt", out)
+
+    def test_verify_not_run_on_zero_changes(self):
+        self.good_card()
+        run_git(self.root, "branch", "orc/S1")
+        code, out = self.orc("verify", "t1")
+        self.assertEqual(code, 1)
+        self.assertIn("scope: NOT RUN (0 files changed", out)
+
+    def test_verify_not_run_on_zero_commands_and_failing_command(self):
+        path = self.good_card()
+        self.commit_on("orc/S1", {"src/a.py": "x = 1\n"})
+        path.write_text(path.read_text().replace("- `python3 -c pass`",
+                                                 "- `python3 -c \"import sys; sys.exit(4)\"`"))
+        code, out = self.orc("verify", "t1")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL exit 4", out)
+        self.assertTrue(list((self.root / ".orc" / "logs").glob("t1-done-1.log")))
+        path.write_text(path.read_text().split("## Done-when")[0] + "## Done-when\n\n## Stop conditions\nx\n")
+        code, out = self.orc("verify", "t1")
+        self.assertIn("done-when: NOT RUN (0 commands)", out)
+
+    def toy_redgreen(self):
+        (self.root / "src").mkdir()
+        (self.root / "src" / "calc.py").write_text("NAME = 'calc'\n\ndef add(a, b):\n    return a - b\n")
+        run_git(self.root, "add", "-A")
+        run_git(self.root, "commit", "-q", "-m", "calc")
+        header = ("import os, sys, unittest\n"
+                  "sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))\n"
+                  "import calc\n")
+        self.commit_on("orc/S1", {
+            "src/calc.py": "NAME = 'calc'\n\ndef add(a, b):\n    return a + b\n",
+            "tests/test_calc.py": header + "class T(unittest.TestCase):\n    def test_add(self):\n"
+                                           "        self.assertEqual(calc.add(2, 3), 5)\nunittest.main()\n",
+            "tests/test_name.py": header + "class T(unittest.TestCase):\n    def test_name(self):\n"
+                                           "        self.assertEqual(calc.NAME, 'calc')\nunittest.main()\n",
+        })
+        self.config({"test_cmd": '"{}" {{file}}'.format(sys.executable)})
+
+    def test_redgreen_red_and_stayed_green(self):
+        self.toy_redgreen()
+        code, out = self.orc("redgreen", "orc/S1", "main")
+        self.assertEqual(code, 1, out)
+        self.assertIn("RED: tests/test_calc.py", out)
+        self.assertIn("STAYED-GREEN: tests/test_name.py", out)
+        self.assertIn("2 test file(s) examined", out)
+        trees = subprocess.run(["git", "worktree", "list"], cwd=str(self.root), stdout=subprocess.PIPE,
+                               universal_newlines=True).stdout.strip().splitlines()
+        self.assertEqual(len(trees), 1)
+        self.assertEqual(list((self.root / ".orc" / "tmp").iterdir()), [])
+
+    def test_redgreen_not_run_without_tests(self):
+        self.commit_on("orc/S1", {"src/a.py": "x\n"})
+        self.config({"test_cmd": "python3 {file}"})
+        code, out = self.orc("redgreen", "orc/S1", "main")
+        self.assertEqual(code, 1)
+        self.assertIn("NOT RUN (0 changed test files", out)
+
+    def test_merge_check(self):
+        code, out = self.orc("merge-check")
+        self.assertEqual(code, 1)
+        self.assertIn("merge checks: NOT RUN", out)
+        self.config({"checks": {"merge": ["python3 -c pass"]}})
+        code, out = self.orc("merge-check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("conflict markers: ok, 1 files examined", out)
+        marker = "<" * 7 + " HEAD\nmine\n" + "=" * 7 + "\ntheirs\n" + ">" * 7 + " other\n"
+        (self.root / "bad.txt").write_text("fine\n" + marker)
+        run_git(self.root, "add", "bad.txt")
+        code, out = self.orc("merge-check")
+        self.assertEqual(code, 1)
+        self.assertIn("  bad.txt:2", out)
+        self.assertIn("  bad.txt:6", out)
+
+    def test_merge_check_failing_command(self):
+        self.config({"checks": {"merge": ["python3 -c \"import sys; sys.exit(3)\""]}})
+        code, out = self.orc("merge-check")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL exit 3", out)
+
+    def test_report_check(self):
+        report = self.root / "r.md"
+        report.write_text("\n".join("line {}".format(i) for i in range(16)) + "\n")
+        self.assertEqual(self.orc("report-check", str(report))[0], 1)
+        report.write_text("status done\nbranch@abc\n")
+        self.assertEqual(self.orc("report-check", str(report))[0], 0)
+
+
+class WorktreeTests(OrcCase):
+    def test_wt_clean_keeps_dirty_and_unmerged(self):
+        for name in ("S1", "S2", "S3"):
+            code, out = self.orc("wt", "new", name)
+            self.assertEqual(code, 0, out)
+        base = self.root.parent / "proj-wt"
+        (base / "S2" / "new.txt").write_text("work\n")
+        run_git(base / "S2", "add", "-A")
+        run_git(base / "S2", "commit", "-q", "-m", "work")
+        (base / "S3" / "scratch.txt").write_text("untracked\n")
+        code, out = self.orc("wt", "clean", "--dry-run")
+        self.assertIn("would remove 1 worktree(s): S1", out)
+        self.assertTrue((base / "S1").exists())
+        code, out = self.orc("wt", "clean")
+        self.assertIn("removed 1 worktree(s): S1", out)
+        self.assertIn("kept S2: unmerged into main", out)
+        self.assertIn("kept S3: dirty", out)
+        self.assertFalse((base / "S1").exists())
+        self.assertTrue((base / "S2").exists() and (base / "S3").exists())
+        branches = subprocess.run(["git", "branch", "--list", "orc/*"], cwd=str(self.root),
+                                  stdout=subprocess.PIPE, universal_newlines=True).stdout
+        self.assertEqual(len(branches.strip().splitlines()), 3)
+
+    def test_wt_list(self):
+        self.orc("wt", "new", "S1")
+        code, out = self.orc("wt", "list")
+        self.assertIn("S1  orc/S1  merged  clean", out)
+
+    def test_wt_new_refuses_under_disk_floor(self):
+        os.environ["ORC_FAKE_FREE_GB"] = "1"
+        code, out = self.orc("wt", "new", "S1")
+        self.assertEqual(code, 1)
+        self.assertIn("REFUSED", out)
+        self.assertEqual(self.orc("disk")[0], 1)
+        os.environ["ORC_FAKE_FREE_GB"] = "4"
+        code, out = self.orc("disk")
+        self.assertEqual(code, 0)
+        self.assertIn("warn", out)
+
+    def test_doctor_flags_running_agent_and_stale_worktree(self):
+        self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("wt", "new", "S9")
+        code, out = self.orc("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("agent b1 still running", out)
+        self.assertIn("stale worktree S9: merged and clean", out)
+        self.assertIn("usage-gate: not installed", out)
+
+
 if __name__ == "__main__":
     unittest.main()

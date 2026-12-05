@@ -1426,6 +1426,550 @@ def cmd_backlog(project, args):
     return 0
 
 
+# ---------------------------------------------------------------- running project commands
+
+# Exit codes that mean "no result" rather than pass or fail: 5 = no tests collected/ran
+# (pytest, unittest 3.12+), 126/127 = command not executable / not found.
+NO_RESULT_CODES = (5, 126, 127)
+
+
+def run_project_command(command, cwd, timeout):
+    """Run a command the project configured (orc.json or a card). These are the project's own commands,
+    so a shell is used; cwd is the project (or its worktree) and there is always a timeout.
+    Returns (exit code or None on timeout, combined output)."""
+    try:
+        result = subprocess.run(command, shell=True, cwd=str(cwd), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout,
+                                errors="replace")
+        return result.returncode, result.stdout
+    except subprocess.TimeoutExpired as error:
+        output = error.output or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", "replace")
+        return None, output
+
+
+def save_log_tail(project, name, command, code, output):
+    lines = output.splitlines()[-LOG_TAIL_LINES:]
+    status = "timeout" if code is None else "exit {}".format(code)
+    path = project.path("logs") / (re.sub(r"[^A-Za-z0-9._-]", "_", name) + ".log")
+    project.ensure_state()
+    write_text_atomic(path, "$ {}\n{}\n{}\n".format(command, status, "\n".join(lines)))
+    return path
+
+
+def quote_arg(text):
+    if os.name == "nt":
+        return '"{}"'.format(text)
+    import shlex
+    return shlex.quote(text)
+
+
+def branch_exists(ref, cwd):
+    return git_ok(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd)
+
+
+def changed_files(project, base, head):
+    """Files changed on head since it forked from base; renames listed as delete + add."""
+    output = git(["diff", "--name-only", "--no-renames", "{}...{}".format(base, head)], project.root)
+    return [line for line in output.splitlines() if line.strip()]
+
+
+# ---------------------------------------------------------------- verify
+
+def cmd_verify(project, args):
+    path, card = load_card(project, args.card)
+    key = card_key(path)
+    info = card_branch_info(card)
+    branch = info.get("branch", "")
+    base = info.get("base") or project.integration_branch()
+    if not branch or not branch_exists(branch, project.root):
+        raise OrcError("card {} names no existing branch ({})".format(key, branch or "none"))
+    failed = False
+    changed = changed_files(project, base, branch)
+    touch = card_touch(card)
+    outside = [name for name in changed if not path_in_touch(name, touch)]
+    if not changed:
+        failed = True
+        print("scope: NOT RUN (0 files changed on {} since {})".format(branch, base))
+    elif outside:
+        failed = True
+        print("scope: FAIL, {} of {} changed files outside Touch:".format(len(outside), len(changed)))
+        for name in outside:
+            print("  {}".format(name))
+    else:
+        print("scope: ok, {} changed files examined, all inside Touch".format(len(changed)))
+    failed = _run_done_when(project, key, card, info) or failed
+    project.event("verify", card=key, ok=not failed, scope_fail=bool(outside))
+    print("verify {}: {}".format(key, "FAIL" if failed else "PASS"))
+    return 1 if failed else 0
+
+
+def _run_done_when(project, key, card, info):
+    """Run each Done-when command; True when anything failed or nothing ran."""
+    commands = card_commands(card["sections"].get("Done-when", ""))
+    worktree = info.get("worktree", "")
+    cwd = project.root
+    if worktree:
+        candidate = Path(worktree) if Path(worktree).is_absolute() else project.root / worktree
+        if candidate.is_dir():
+            cwd = candidate
+    if not commands:
+        print("done-when: NOT RUN (0 commands)")
+        return True
+    failed = False
+    timeout = project.setting("command_timeout_s")
+    for number, command in enumerate(commands, 1):
+        code, output = run_project_command(command, cwd, timeout)
+        log = save_log_tail(project, "{}-done-{}".format(key, number), command, code, output)
+        if code == 0:
+            print("done-when {}: ok: {}".format(number, command))
+            continue
+        failed = True
+        status = "TIMEOUT" if code is None else "FAIL exit {}".format(code)
+        print("done-when {}: {}: {} (tail: {})".format(number, status, command, _display(log, project.root)))
+    print("done-when: {} command(s) examined".format(len(commands)))
+    return failed
+
+
+# ---------------------------------------------------------------- red/green
+
+def cmd_redgreen(project, args):
+    if len(args.refs) == 1:
+        _path, card = load_card(project, args.refs[0])
+        info = card_branch_info(card)
+        head, base = info.get("branch", ""), info.get("base") or project.integration_branch()
+        name = card_key(_path)
+    elif len(args.refs) == 2:
+        head, base = args.refs
+        name = "{}-vs-{}".format(head, base)
+    else:
+        raise OrcError("redgreen takes <card> or <head> <base>")
+    for ref in (head, base):
+        if not ref or not branch_exists(ref, project.root):
+            raise OrcError("no such commit or branch: {}".format(ref or "(none)"))
+    test_cmd = str(project.config.get("test_cmd", "") or "")
+    if not test_cmd:
+        print("redgreen: NOT RUN (set test_cmd in orc.json, e.g. \"python3 -m pytest -q {file}\")")
+        return 1
+    changed = changed_files(project, base, head)
+    globs = project.tests_globs()
+    tests = [f for f in changed if path_in_touch(f, globs) and git_ok(["cat-file", "-e", head + ":" + f],
+                                                                       project.root)]
+    others = [f for f in changed if not path_in_touch(f, globs)]
+    if not tests:
+        print("redgreen: NOT RUN (0 changed test files among {} changed files)".format(len(changed)))
+        return 1
+    fork = git(["merge-base", base, head], project.root)
+    verdicts = _redgreen_in_worktrees(project, head, fork, tests, others, test_cmd)
+    counts = {}
+    for test, verdict in verdicts:
+        counts[verdict] = counts.get(verdict, 0) + 1
+        print("{}: {}".format(verdict, test))
+    project.event("redgreen", card=name, red=counts.get("RED", 0), green=counts.get("STAYED-GREEN", 0),
+                  unknown=counts.get("UNKNOWN", 0), headfail=counts.get("HEAD-FAIL", 0))
+    print("redgreen: {} test file(s) examined: {}".format(
+        len(verdicts), ", ".join("{} {}".format(v, k) for k, v in sorted(counts.items()))))
+    if counts.get("STAYED-GREEN"):
+        print("STAYED-GREEN needs the builder's reason; UNKNOWN is read, never counted as red")
+    return 0 if counts.get("RED", 0) == len(verdicts) else 1
+
+
+def _redgreen_in_worktrees(project, head, fork, tests, others, test_cmd):
+    """Run each test at head, then with every non-test change undone; always remove the temp worktrees."""
+    scratch = Path(tempfile.mkdtemp(prefix="rg-", dir=str(_tmp_dir(project))))
+    head_tree, old_tree = scratch / "head", scratch / "old"
+    timeout = project.setting("command_timeout_s")
+    try:
+        git(["worktree", "add", "--detach", str(head_tree), head], project.root)
+        git(["worktree", "add", "--detach", str(old_tree), head], project.root)
+        for name in others:
+            if git_ok(["cat-file", "-e", fork + ":" + name], project.root):
+                git(["checkout", fork, "--", name], old_tree)
+            else:
+                target = old_tree / name
+                if target.exists():
+                    target.unlink()
+        verdicts = []
+        for test in tests:
+            command = _test_command(test_cmd, test)
+            head_code, _out = run_project_command(command, head_tree, timeout)
+            if head_code is None or head_code in NO_RESULT_CODES:
+                verdicts.append((test, "UNKNOWN"))
+                continue
+            if head_code != 0:
+                verdicts.append((test, "HEAD-FAIL"))
+                continue
+            old_code, _out = run_project_command(command, old_tree, timeout)
+            if old_code is None or old_code in NO_RESULT_CODES:
+                verdicts.append((test, "UNKNOWN"))
+            elif old_code != 0:
+                verdicts.append((test, "RED"))
+            else:
+                verdicts.append((test, "STAYED-GREEN"))
+        return verdicts
+    finally:
+        for tree in (head_tree, old_tree):
+            git_ok(["worktree", "remove", "--force", str(tree)], project.root)
+        shutil.rmtree(str(scratch), ignore_errors=True)
+        git_ok(["worktree", "prune"], project.root)
+
+
+def _tmp_dir(project):
+    project.ensure_state()
+    folder = project.path("tmp")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _test_command(template, test_file):
+    if "{file}" in template or "{files}" in template:
+        return template.replace("{files}", quote_arg(test_file)).replace("{file}", quote_arg(test_file))
+    return "{} {}".format(template, quote_arg(test_file))
+
+
+# ---------------------------------------------------------------- worktrees and disk
+
+def git_worktrees(project):
+    """Parsed `git worktree list --porcelain`: dicts with path and branch (short name or '')."""
+    output = git(["worktree", "list", "--porcelain"], project.root)
+    trees = []
+    current = None
+    for line in output.splitlines():
+        if line.startswith("worktree "):
+            current = {"path": Path(line[len("worktree "):]).resolve(), "branch": ""}
+            trees.append(current)
+        elif line.startswith("branch ") and current is not None:
+            current["branch"] = line[len("branch "):].replace("refs/heads/", "", 1)
+    return trees
+
+
+def managed_worktrees(project):
+    """Worktrees orc made or that sit under worktree_dir; never the main checkout."""
+    records = project.load("worktrees.json", {})
+    recorded = {Path(r["path"]).resolve(): name for name, r in records.items()}
+    base_dir = project.worktree_dir().resolve()
+    managed = []
+    for tree in git_worktrees(project):
+        if tree["path"] == project.root:
+            continue
+        under = str(tree["path"]).startswith(str(base_dir) + os.sep)
+        if tree["path"] in recorded or under:
+            name = recorded.get(tree["path"], tree["path"].name)
+            created = parse_time(records.get(name, {}).get("created", ""))
+            managed.append({"name": name, "path": tree["path"], "branch": tree["branch"],
+                            "created": created})
+    return managed
+
+
+def folder_size(path):
+    total = 0
+    for folder, _dirs, files in os.walk(str(path)):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                continue
+    return total
+
+
+def worktree_facts(project, tree, integration):
+    merged = bool(tree["branch"]) and git_ok(["merge-base", "--is-ancestor", tree["branch"], integration],
+                                             project.root)
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=str(tree["path"]),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    clean = status.returncode == 0 and not status.stdout.strip()
+    created = tree["created"]
+    if created is None:
+        try:
+            created = datetime.datetime.fromtimestamp(tree["path"].stat().st_mtime)
+        except OSError:
+            created = now()
+    age_days = max(0.0, (now() - created).total_seconds() / 86400.0)
+    return {"merged": merged, "clean": clean, "size": folder_size(tree["path"]), "age_days": age_days}
+
+
+def cmd_wt(project, args):
+    if args.action == "new":
+        return _wt_new(project, args)
+    if args.action == "list":
+        return _wt_list(project)
+    return _wt_clean(project, args.dry_run)
+
+
+def _wt_new(project, args):
+    if not args.slice:
+        raise OrcError("wt new needs a slice name")
+    if not re.match(r"^[A-Za-z0-9._-]+$", args.slice):
+        raise OrcError("slice name may hold letters, digits, . _ - only")
+    free, state = disk_state(project)
+    if state == "stop":
+        print("REFUSED: {:.1f} GB free is under the stop floor {} GB: finish, merge, `orc wt clean`".format(
+            free, project.setting("disk_stop_gb")))
+        return 1
+    branch = "orc/" + args.slice
+    path = project.worktree_dir() / args.slice
+    if path.exists():
+        raise OrcError("{} already exists".format(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if branch_exists(branch, project.root):
+        git(["worktree", "add", str(path), branch], project.root)
+    else:
+        git(["worktree", "add", "-b", branch, str(path), project.integration_branch()], project.root)
+    records = project.load("worktrees.json", {})
+    records[args.slice] = {"path": str(path.resolve()), "branch": branch, "created": iso(now())}
+    project.save("worktrees.json", records)
+    project.event("wt_new", slice=args.slice, free_gb=round(free, 1))
+    print("worktree {} on {} ({:.1f} GB free{})".format(_display(path, project.root), branch, free,
+                                                        ", WARN low disk" if state == "warn" else ""))
+    return 0
+
+
+def _wt_list(project):
+    integration = project.integration_branch()
+    trees = managed_worktrees(project)
+    if not trees:
+        print("no orc worktrees")
+        return 0
+    for tree in trees:
+        facts = worktree_facts(project, tree, integration)
+        print("{}  {}  {}  {}  {:.2f} GB  {:.1f} days".format(
+            tree["name"], tree["branch"] or "(detached)",
+            "merged" if facts["merged"] else "unmerged", "clean" if facts["clean"] else "dirty",
+            facts["size"] / 1024 ** 3, facts["age_days"]))
+    return 0
+
+
+def _remove_globs(folder, patterns):
+    removed = 0
+    for pattern in patterns:
+        for match in list(Path(folder).glob(pattern)):
+            try:
+                size = folder_size(match) if match.is_dir() else match.stat().st_size
+                if match.is_dir():
+                    shutil.rmtree(str(match))
+                else:
+                    match.unlink()
+                removed += size
+            except OSError:
+                continue
+    return removed
+
+
+def _wt_clean(project, dry_run):
+    integration = project.integration_branch()
+    reclaimed = 0
+    removed, kept = [], []
+    for tree in managed_worktrees(project):
+        facts = worktree_facts(project, tree, integration)
+        reasons = []
+        if not facts["merged"]:
+            reasons.append("unmerged into {}".format(integration))
+        if not facts["clean"]:
+            reasons.append("dirty")
+        if reasons:
+            kept.append((tree["name"], " and ".join(reasons)))
+            continue
+        if dry_run:
+            removed.append(tree["name"])
+            reclaimed += facts["size"]
+            continue
+        _remove_globs(tree["path"], project.clean_globs())
+        if git_ok(["worktree", "remove", str(tree["path"])], project.root):
+            removed.append(tree["name"])
+            reclaimed += facts["size"]
+        else:
+            kept.append((tree["name"], "git refused to remove it"))
+    tmp = project.path("tmp")
+    if tmp.is_dir() and not dry_run:
+        reclaimed += _remove_globs(tmp, project.clean_globs())
+    if not dry_run and removed:
+        records = project.load("worktrees.json", {})
+        for name in removed:
+            records.pop(name, None)
+        project.save("worktrees.json", records)
+        project.event("wt_clean", removed=len(removed))
+    verb = "would remove" if dry_run else "removed"
+    print("{} {} worktree(s): {}; {} {:.2f} GB (branches kept)".format(
+        verb, len(removed), ", ".join(removed) or "-", "would reclaim" if dry_run else "reclaimed",
+        reclaimed / 1024 ** 3))
+    for name, reason in kept:
+        print("kept {}: {}".format(name, reason))
+    return 0
+
+
+def cmd_disk(project, args):
+    free, state = disk_state(project)
+    project.event("disk", free_gb=round(free, 1))
+    print("free {:.1f} GB: {} (warn under {}, stop under {})".format(
+        free, state, project.setting("disk_warn_gb"), project.setting("disk_stop_gb")))
+    return 1 if state == "stop" else 0
+
+
+# ---------------------------------------------------------------- merge-check and report-check
+
+# Built from parts so this file never holds a marker at the start of a line itself.
+CONFLICT_MARKER = re.compile(b"^(" + b"<" * 7 + b"|" + b">" * 7 + b")( |$)")
+
+
+def cmd_merge_check(project, args):
+    files = [f for f in git(["ls-files", "-z"], project.root).split("\0") if f]
+    findings = []
+    examined = 0
+    for name in files:
+        try:
+            data = (project.root / name).read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:
+            continue
+        examined += 1
+        for number, line in enumerate(data.splitlines(), 1):
+            if CONFLICT_MARKER.match(line):
+                findings.append("{}:{}".format(name, number))
+    failed = False
+    if examined == 0:
+        failed = True
+        print("conflict markers: NOT RUN (0 text files examined)")
+    elif findings:
+        failed = True
+        print("conflict markers: FAIL, {} found in {} files examined:".format(len(findings), examined))
+        for finding in findings:
+            print("  {}".format(finding))
+    else:
+        print("conflict markers: ok, {} files examined".format(examined))
+    checks = project.merge_checks()
+    if not checks:
+        failed = True
+        print("merge checks: NOT RUN (0 configured; add checks.merge to orc.json)")
+    timeout = project.setting("command_timeout_s")
+    for number, command in enumerate(checks, 1):
+        code, output = run_project_command(command, project.root, timeout)
+        log = save_log_tail(project, "merge-check-{}".format(number), command, code, output)
+        if code == 0:
+            print("merge check {}: ok: {}".format(number, command))
+        else:
+            failed = True
+            print("merge check {}: {}: {} (tail: {})".format(
+                number, "TIMEOUT" if code is None else "FAIL exit {}".format(code), command,
+                _display(log, project.root)))
+    if checks:
+        print("merge checks: {} examined".format(len(checks)))
+    print("merge-check: {}".format("FAIL" if failed else "PASS"))
+    return 1 if failed else 0
+
+
+def cmd_report_check(project, args):
+    text = Path(args.file).read_text(encoding="utf-8")
+    lines = text.rstrip("\n").splitlines() if text.strip() else []
+    max_lines = project.setting("report_max_lines")
+    max_chars = project.setting("report_max_chars")
+    problems = []
+    if not lines:
+        problems.append("empty report")
+    if len(lines) > max_lines:
+        problems.append("{} lines > {}".format(len(lines), max_lines))
+    if len(text) > max_chars:
+        problems.append("{} chars > {}".format(len(text), max_chars))
+    if problems:
+        print("report-check: FAIL: {}".format("; ".join(problems)))
+        return 1
+    print("report-check: ok ({} lines, {} chars)".format(len(lines), len(text)))
+    return 0
+
+
+# ---------------------------------------------------------------- learned rows (shared with learn)
+
+LEARNED_HEADER = ("| id | date | tag | text | evidence | confirmed_at | state |\n"
+                  "|---|---|---|---|---|---|---|\n")
+
+
+def read_learned(path):
+    rows = []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return rows
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) == 7 and re.match(r"^L\d+$", cells[0]):
+            rows.append({"id": cells[0], "date": cells[1], "tag": cells[2], "text": cells[3],
+                         "evidence": int(cells[4]) if cells[4].isdigit() else 0,
+                         "confirmed_at": int(cells[5]) if cells[5].isdigit() else 0, "state": cells[6]})
+    return rows
+
+
+def learned_paths(project):
+    paths = [project.path("LEARNED.md")]
+    module = kitshare_module()
+    if module is not None:
+        try:
+            paths.append(module.kits_home() / KIT / "LEARNED.md")
+        except Exception:
+            pass
+    return paths
+
+
+# ---------------------------------------------------------------- doctor
+
+def cmd_doctor(project, args):
+    flagged = 0
+    free, state = disk_state(project)
+    project.event("disk", free_gb=round(free, 1))
+    print("disk: {:.1f} GB free, {}".format(free, state))
+    flagged += state != "ok"
+    integration = project.integration_branch()
+    for tree in managed_worktrees(project):
+        facts = worktree_facts(project, tree, integration)
+        if (facts["merged"] and facts["clean"]) or facts["age_days"] > STALE_WORKTREE_DAYS:
+            flagged += 1
+            why = "merged and clean" if facts["merged"] and facts["clean"] else \
+                "{:.0f} days old".format(facts["age_days"])
+            print("stale worktree {}: {} (`orc wt clean`)".format(tree["name"], why))
+    for agent in project.load("agents.json", {}).values():
+        if agent.get("state") == "running":
+            flagged += 1
+            print("agent {} still running on {} since {}".format(agent["name"], agent.get("card"),
+                                                                 agent.get("started")))
+    print(_usage_gate_line())
+    print(_kitshare_line())
+    active = sum(1 for path in learned_paths(project) for row in read_learned(path)
+                 if row["state"] == "active")
+    print("learned rows active: {}".format(active))
+    print("doctor: {}".format("ok" if not flagged else "{} item(s) to fix".format(flagged)))
+    return 1 if flagged else 0
+
+
+def _usage_gate_line():
+    folder = Path.home() / ".claude" / "usage-gate"
+    if not folder.is_dir():
+        return "usage-gate: not installed"
+    newest = None
+    try:
+        for entry in folder.iterdir():
+            if entry.is_file() and (newest is None or entry.stat().st_mtime > newest.stat().st_mtime):
+                newest = entry
+    except OSError:
+        return "usage-gate: present (unreadable)"
+    if newest is None:
+        return "usage-gate: present, no state files"
+    minutes = (now() - datetime.datetime.fromtimestamp(newest.stat().st_mtime)).total_seconds() / 60
+    return "usage-gate: present, newest state {} updated {:.0f} min ago".format(newest.name, minutes)
+
+
+def _kitshare_line():
+    module = kitshare_module()
+    if module is None:
+        return "kitshare: not available (sharing and updates off)"
+    try:
+        config = module.load_config()
+        return "kitshare: setup {}, share {}, auto-update {}".format(
+            "done" if config.get("setup_done") else "not done", "on" if config.get("share") else "off",
+            "on" if config.get("auto_update") else "off")
+    except Exception:
+        return "kitshare: unreadable"
+
+
 # ---------------------------------------------------------------- command line
 
 def build_parser():
@@ -1467,6 +2011,19 @@ def build_parser():
     backlog.add_argument("action", choices=["add", "list"])
     backlog.add_argument("text", nargs="?")
     backlog.add_argument("--size", choices=SIZES, default="m")
+    verify = add("verify", "changed files against Touch, then the card's Done-when commands")
+    verify.add_argument("card")
+    redgreen = add("redgreen", "changed tests must pass at head and fail with the code change undone")
+    redgreen.add_argument("refs", nargs="+", metavar="card | head base")
+    worktree = add("wt", "worktrees: new <slice> | list | clean [--dry-run]")
+    worktree.add_argument("action", choices=["new", "list", "clean"])
+    worktree.add_argument("slice", nargs="?")
+    worktree.add_argument("--dry-run", action="store_true")
+    add("disk", "free disk and state ok|warn|stop")
+    add("merge-check", "conflict markers in tracked files, then the merge checks from orc.json")
+    report = add("report-check", "an agent report within the line and character limits")
+    report.add_argument("file")
+    add("doctor", "disk, stale worktrees, running agents, usage-gate, sharing, learned rows")
     return parser, sub
 
 
@@ -1480,6 +2037,13 @@ COMMANDS = {
     "spawn-check": cmd_spawn_check,
     "decide": cmd_decide,
     "backlog": cmd_backlog,
+    "verify": cmd_verify,
+    "redgreen": cmd_redgreen,
+    "wt": cmd_wt,
+    "disk": cmd_disk,
+    "merge-check": cmd_merge_check,
+    "report-check": cmd_report_check,
+    "doctor": cmd_doctor,
 }
 
 
