@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "common": {
+    "v": {"type": "int", "min": 1, "max": 1000},
+    "kit": {"type": "kit"},
+    "kit_version": {"type": "int", "min": 0, "max": 1000000},
+    "install": {"type": "hex", "length": 12},
+    "row": {"type": "hex", "length": 32},
+    "day": {"type": "day"},
+    "os": {"type": "enum", "values": ["mac", "linux", "windows"]},
+    "repo": {"type": "hex", "length": 8}
+  },
+  "kits": {
+    "example": {
+      "fields": {
+        "duration_s": {"type": "float", "min": 0, "max": 86400},
+        "steps": {"type": "int", "min": 0, "max": 10000},
+        "ok": {"type": "bool"},
+        "mode": {"type": "enum", "values": ["fast", "full"]},
+        "lesson_tag": {"type": "enum", "values": ["slow-start", "retry", "other"]},
+        "lesson_count": {"type": "int", "min": 0, "max": 1000}
+      },
+      "tuning": {
+        "duration_s": {"min": 5, "max": 600},
+        "steps": {"min": 1, "max": 50}
+      }
+    }
+  }
+}
