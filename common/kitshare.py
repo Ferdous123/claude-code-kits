@@ -71,7 +71,9 @@ ALLOWED_SCHEMES = ("https", "file")
 
 # Release signing (docs/SHARE-SPEC.md section 6). The owner's public key(s), one OpenSSH public key per
 # entry, are added here at release time. Empty means no update is ever installed (fail closed).
-RELEASE_SIGNERS = []
+RELEASE_SIGNERS = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDU6bJx+l97WxlCRBWm9YaRJUrt2XO6x6V5c+7VNe9AU",
+]
 SIGNATURE_NAMESPACE = "kits-release"
 SIGNER_KEY_TYPES = {"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
                     "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "ssh-rsa"}
