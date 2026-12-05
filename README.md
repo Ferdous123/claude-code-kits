@@ -7,6 +7,7 @@ Skills and tools for working with Claude Code. Each kit stands alone.
 | [handoff](#handoff) | End-of-session handoffs a fresh session on any machine continues from, checked by `hk.py` | Python 3.8+, git |
 | [usage-gate](usage-gate/README.md) | Stops sessions cleanly near the 5-hour or weekly plan limit and resumes after the reset; optional Telegram alerts and phone commands | Python 3, a Claude Code login |
 | [research-workflow](research-workflow/README.md) | Evidence-first research workflow from plain files: papers become located evidence cards, gaps carry a scope line, methods are assembled as cited hypotheses; checks by script, local models only after a measured test | Python 3.8+; optional PyMuPDF (for PDFs) and a local model runner |
+| [orchestrate](orchestrate/README.md) | Lean multi-agent workflow: slices and waves from a task list, linted task cards, model and reuse choices, scope and red/green proof, worktree and disk care, learning from each session; checks by `orc.py` | Python 3.8+, git |
 
 Layout: the handoff kit sits at the repository root (`skill/handoff/`, `docs/SPEC.md`, `tests/`); `usage-gate/` and `research-workflow/` are self-contained folders, each with its own README. `hk.json` at the root configures `hk` for the working notes in `usage-gate/docs/`; no kit needs it to be installed. Every kit is installed by copying or running files from this repository; nothing is published as a package.
 
