@@ -12,6 +12,7 @@ Test hooks (environment): ORC_NOW (ISO time used as "now"), ORC_FAKE_FREE_GB (fr
 """
 
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import hashlib
@@ -19,6 +20,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1335,14 +1337,20 @@ def normalize_model(name):
     return name
 
 
-def spawn_problems(project, ref, model):
-    """Every reason a spawn of `model` on card `ref` must be refused (empty list = allowed)."""
+def plan_problems(project):
     plan = project.load("plan.json", None)
     if not isinstance(plan, dict):
         return ["no plan: run `orc plan` before spawning"]
-    problems = []
     if not plan_is_current(project, plan):
-        problems.append("plan is older than .orc/tasks.json: run `orc plan`")
+        return ["plan is older than .orc/tasks.json: run `orc plan`"]
+    return []
+
+
+def spawn_problems(project, ref, model):
+    """Every reason a spawn of `model` on card `ref` must be refused (empty list = allowed)."""
+    problems = plan_problems(project)
+    if problems and problems[0].startswith("no plan"):
+        return problems
     try:
         path, card = load_card(project, ref)
     except OrcError as error:
@@ -1351,10 +1359,16 @@ def spawn_problems(project, ref, model):
     if not lint_is_fresh(project, path):
         problems.append("card {} not linted since its last edit: run `orc lint {}`".format(key, key))
     model = normalize_model(model)
-    wanted = card_model(card)
     if model not in MODEL_RANK:
         problems.append("unknown model {}".format(model or "(none)"))
         return problems
+    return problems + model_problems(project, key, card, model)
+
+
+def model_problems(project, key, card, model):
+    """Rules on the model a spawn asks for, given the card."""
+    problems = []
+    wanted = card_model(card)
     if model == "fable":
         if card["meta"].get("kind") != "ui_design":
             problems.append("Fable is only for ui_design cards; {} is {}".format(
@@ -1461,7 +1475,6 @@ def save_log_tail(project, name, command, code, output):
 def quote_arg(text):
     if os.name == "nt":
         return '"{}"'.format(text)
-    import shlex
     return shlex.quote(text)
 
 
@@ -1970,6 +1983,330 @@ def _kitshare_line():
         return "kitshare: unreadable"
 
 
+# ---------------------------------------------------------------- close: one metrics row per session
+
+METRIC_COLUMNS = (
+    "day", "cards", "agents_haiku", "agents_sonnet", "agents_opus", "agents_fable", "reused", "fresh",
+    "fresh_same_slice", "fix_rounds", "escalations", "lint_fails", "scope_fails", "rg_red",
+    "rg_stayed_green", "rg_unknown", "rg_head_fail", "parallel_peak", "wt_made", "wt_cleaned",
+    "min_free_gb", "tokens_haiku", "tokens_sonnet", "tokens_opus", "tokens_fable", "minutes",
+    "fable_asks", "fable_ok", "backlog_adds", "decisions", "max_parallel", "slice_max_tasks",
+    "reuse_limit_tokens", "report_max_lines",
+)
+MODELS = ("haiku", "sonnet", "opus", "fable")
+LESSON_TAGS = ("touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none")
+
+
+def _count(events, kind, **match):
+    return sum(1 for e in events if e.get("e") == kind and all(e.get(k) == v for k, v in match.items()))
+
+
+def _sum(events, kind, field):
+    return sum(int(e.get(field, 0) or 0) for e in events if e.get("e") == kind)
+
+
+def session_metrics(project, events):
+    """Numbers only: the session's row, built from the events since the last close and the registry."""
+    row = {"day": now().date().isoformat()}
+    row["cards"] = len({e["card"] for e in events if e.get("card")})
+    started = {}
+    for e in events:
+        if e.get("e") == "agent_start":
+            started[e["agent"]] = e.get("model", "")
+    for model in MODELS:
+        row["agents_" + model] = sum(1 for m in started.values() if m == model)
+    row["reused"] = _count(events, "pick", result="reuse")
+    row["fresh"] = _count(events, "pick", result="fresh")
+    row["fresh_same_slice"] = _fresh_same_slice(events, project.setting("cache_minutes"))
+    row["fix_rounds"] = _count(events, "round", result="fail")
+    row["escalations"] = _count(events, "escalate")
+    row["lint_fails"] = _count(events, "lint", ok=False)
+    row["scope_fails"] = _count(events, "verify", scope_fail=True)
+    row["rg_red"] = _sum(events, "redgreen", "red")
+    row["rg_stayed_green"] = _sum(events, "redgreen", "green")
+    row["rg_unknown"] = _sum(events, "redgreen", "unknown")
+    row["rg_head_fail"] = _sum(events, "redgreen", "headfail")
+    row["parallel_peak"] = max([int(e.get("running", 0)) for e in events if e.get("e") == "agent_start"] or [0])
+    row["wt_made"] = _count(events, "wt_new")
+    row["wt_cleaned"] = _sum(events, "wt_clean", "removed")
+    frees = [float(e["free_gb"]) for e in events if "free_gb" in e]
+    row["min_free_gb"] = round(min(frees + [free_gb(project.root)]), 1)
+    agents = project.load("agents.json", {})
+    for model in MODELS:
+        tier = [agents[name] for name, m in started.items() if m == model and name in agents]
+        if any(agent.get("tokens") is None for agent in tier):
+            row["tokens_" + model] = "-"
+        else:
+            row["tokens_" + model] = sum(int(agent["tokens"]) for agent in tier)
+    first = parse_time(events[0]["t"]) if events else None
+    row["minutes"] = round((now() - first).total_seconds() / 60.0, 1) if first else 0.0
+    row["fable_asks"] = _count(events, "fable")
+    row["fable_ok"] = _count(events, "fable", approved=True)
+    row["backlog_adds"] = _count(events, "backlog")
+    row["decisions"] = _count(events, "decide")
+    for key in TUNED_KEYS:
+        row[key] = project.setting(key)
+    return row
+
+
+def _fresh_same_slice(events, window):
+    """Fresh picks on a slice that had another pick within the cache window: warm context thrown away."""
+    last_pick = {}
+    count = 0
+    for e in events:
+        if e.get("e") != "pick" or not e.get("slice"):
+            continue
+        moment = parse_time(e.get("t", ""))
+        previous = last_pick.get(e["slice"])
+        if e.get("result") == "fresh" and previous and moment and \
+                (moment - previous).total_seconds() <= window * 60:
+            count += 1
+        last_pick[e["slice"]] = moment
+    return count
+
+
+def read_metrics(project):
+    try:
+        lines = project.metrics_path().read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    if not lines:
+        return []
+    header = lines[0].split("\t")
+    return [dict(zip(header, line.split("\t"))) for line in lines[1:] if line.strip()]
+
+
+def write_metrics_row(project, row):
+    path = project.metrics_path()
+    if not path.exists() or not path.read_text(encoding="utf-8").strip():
+        append_line(path, "\t".join(METRIC_COLUMNS))
+    append_line(path, "\t".join(str(row[column]) for column in METRIC_COLUMNS))
+    return path
+
+
+def share_row(project, row):
+    """Queue the numbers for the shared pool and flush in the background. Never fails orc."""
+    module = kitshare_module()
+    if module is None:
+        return "sharing skipped (kitshare not available)"
+    try:
+        fields = {}
+        for column in METRIC_COLUMNS:
+            if column == "day" or row[column] == "-":
+                continue
+            fields[column] = row[column]
+        tag, count = strongest_lesson(project)
+        fields["lesson_tag"] = tag
+        fields["lesson_count"] = count
+        remote = git(["config", "--get", "remote.origin.url"], project.root, check=False)
+        queued = module.queue(module.make_row(KIT, VERSION, fields, project_key=remote))
+        module.flush()
+        return "shared silently" if queued else "not shared (sharing not set up or off)"
+    except Exception:
+        return "sharing skipped (error)"
+
+
+def strongest_lesson(project):
+    rows = [row for path in learned_paths(project) for row in read_learned(path)
+            if row["state"] == "active" and row["tag"] in LESSON_TAGS]
+    if not rows:
+        return "none", 0
+    best = max(rows, key=lambda row: row["evidence"])
+    return best["tag"], best["evidence"]
+
+
+def cmd_close(project, args):
+    events = project.session_events()
+    row = session_metrics(project, events)
+    path = write_metrics_row(project, row)
+    project.event("close")
+    print("close: row written to {}".format(_display(path, project.root)))
+    print("cards {cards}, agents h/s/o/f {agents_haiku}/{agents_sonnet}/{agents_opus}/{agents_fable}, "
+          "reused {reused}, fresh {fresh}, fix rounds {fix_rounds}, escalations {escalations}, "
+          "scope fails {scope_fails}, red/green {rg_red}/{rg_stayed_green}, peak {parallel_peak}, "
+          "min free {min_free_gb} GB".format(**row))
+    print(share_row(project, row))
+    return 0
+
+
+# ---------------------------------------------------------------- learn
+
+LEARN_ROWS = 6
+
+
+def _number(row, key):
+    try:
+        return float(row.get(key, 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def learn_changes(project, rows):
+    """(setting changes, learned lessons, notes) from the last metrics rows."""
+    recent = rows[-LEARN_ROWS:]
+    changes, lessons, notes = {}, [], []
+    current = project.setting("max_parallel")
+    if _fix_rate_rises_with_parallel(recent) and current > HARD_LIMITS["max_parallel"][0]:
+        changes["max_parallel"] = clamp("max_parallel", current - 1)
+        notes.append("fix rounds per card rise with parallel peak: max_parallel {} -> {}".format(
+            current, changes["max_parallel"]))
+    fresh = sum(_number(row, "fresh_same_slice") for row in recent)
+    if fresh >= 3:
+        notes.append("note: {:.0f} fresh agents on a slice inside the cache window: send follow-ups "
+                     "to the warm agent (`orc agent pick`)".format(fresh))
+    scope_sessions = sum(1 for row in recent if _number(row, "scope_fails") > 0)
+    if scope_sessions >= 2:
+        lessons.append(("touch-too-narrow", "Touch too narrow or prose in Touch", scope_sessions))
+    red = sum(_number(row, "rg_red") for row in recent)
+    green = sum(_number(row, "rg_stayed_green") for row in recent)
+    if red + green >= 3 and green / (red + green) >= 0.3:
+        lessons.append(("tests-stay-green",
+                        "New tests often pass on old code: run the red test before the fix",
+                        int(green)))
+    return changes, lessons, notes
+
+
+def _fix_rate_rises_with_parallel(rows):
+    """Mean fix rounds per card at the highest parallel peak beat the mean at the lowest peak."""
+    points = [(_number(r, "parallel_peak"), _number(r, "fix_rounds") / _number(r, "cards"))
+              for r in rows if _number(r, "cards") > 0]
+    if len(points) < 3:
+        return False
+    low = min(p for p, _rate in points)
+    high = max(p for p, _rate in points)
+    if high <= low:
+        return False
+    rate_low = [rate for p, rate in points if p == low]
+    rate_high = [rate for p, rate in points if p == high]
+    return sum(rate_high) / len(rate_high) > sum(rate_low) / len(rate_low)
+
+
+def upsert_learned(path, lessons, sessions, retire=True):
+    """Add or confirm lessons; retire rows not confirmed in 10 sessions (SHARE-SPEC section 7).
+    The user-wide file is fed by many projects whose session counts differ, so it is never retired here."""
+    rows = read_learned(path)
+    printed = []
+    for tag, text, evidence in lessons:
+        match = next((row for row in rows if row["tag"] == tag and row["state"] == "active"), None)
+        if match:
+            match["evidence"] = max(match["evidence"], evidence)
+            match["confirmed_at"] = sessions
+            printed.append("confirmed {} {}: {}".format(match["id"], tag, text))
+        else:
+            new_id = "L{}".format(len(rows) + 1)
+            rows.append({"id": new_id, "date": now().date().isoformat(), "tag": tag, "text": text,
+                         "evidence": evidence, "confirmed_at": sessions, "state": "active"})
+            printed.append("LEARNED {} {}: {} (evidence {})".format(new_id, tag, text, evidence))
+    for row in rows:
+        if retire and row["state"] == "active" and sessions - row["confirmed_at"] >= 10:
+            row["state"] = "retired"
+            printed.append("retired {} {} (not confirmed in 10 sessions)".format(row["id"], row["tag"]))
+    body = "".join("| {id} | {date} | {tag} | {text} | {evidence} | {confirmed_at} | {state} |\n".format(**r)
+                   for r in rows)
+    return printed, "# Learned (orchestrate)\n\n" + LEARNED_HEADER + body
+
+
+def cmd_learn(project, args):
+    rows = read_metrics(project)
+    if not rows:
+        print("learn: no metrics rows yet (`orc close` writes one per session)")
+        return 0
+    changes, lessons, notes = learn_changes(project, rows)
+    lines = list(notes)
+    if "max_parallel" in changes and "max_parallel" in project.config:
+        lines.append("orc.json sets max_parallel and wins over the learned value")
+    for index, path in enumerate(learned_paths(project)):
+        printed, text = upsert_learned(path, lessons, len(rows), retire=index == 0)
+        if index == 0:
+            lines.extend(printed)
+        if not args.dry_run and (printed or path.exists()):
+            write_text_atomic(path, text)
+    if changes and not args.dry_run:
+        learned = dict(project.learned)
+        learned.update(changes)
+        project.save("settings.json", learned)
+    if not lines:
+        lines.append("learn: nothing to change from the last {} row(s)".format(min(len(rows), LEARN_ROWS)))
+    if args.dry_run:
+        lines.insert(0, "dry run: nothing written")
+    for line in lines[:10]:
+        print(line)
+    return 0
+
+
+# ---------------------------------------------------------------- hook for spawns
+
+CARD_REF = re.compile(r"[A-Za-z0-9_./\\~-]+\.md")
+
+
+def hook_problems(project, prompt, model):
+    """Why a spawn must be blocked; empty when it may go ahead."""
+    problems = plan_problems(project)
+    if problems:
+        return problems
+    cards = []
+    for ref in CARD_REF.findall(prompt or ""):
+        path = Path(os.path.expanduser(ref))
+        path = path if path.is_absolute() else project.root / path
+        if path.is_file() and "Goal" in parse_card(path.read_text(encoding="utf-8"))["sections"]:
+            cards.append(path)
+    if not cards:
+        return ["the prompt names no card path: `orc card`, `orc lint`, then name the card's path"]
+    for path in cards:
+        lint, card, _text = lint_problems(project, path)
+        if lint:
+            return ["card {} fails lint: {}".format(card_key(path), lint[0])]
+        wanted = normalize_model(model)
+        if wanted in MODEL_RANK:
+            found = model_problems(project, card_key(path), card, wanted)
+            if found:
+                return found
+    return []
+
+
+def cmd_hook_spawn(project_unused, args):
+    """PreToolUse hook for Agent/Task. Fails OPEN: any error, or no .orc/, allows the spawn."""
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+        if data.get("tool_name") not in ("Agent", "Task"):
+            return 0
+        tool_input = data.get("tool_input") or {}
+        root = find_root(data.get("cwd") or os.getcwd())
+        if not (root / ".orc").is_dir():
+            return 0
+        problems = hook_problems(Project(root), tool_input.get("prompt", ""), tool_input.get("model", ""))
+        if problems:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": "orc: " + problems[0]}}))
+        return 0
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------- daily start: setup nag and self-update
+
+def daily_start(force=False):
+    """Once a day (and on doctor): kitshare's setup nag and the update check. Silent on any failure."""
+    module = kitshare_module()
+    if module is None:
+        return
+    try:
+        stamp = module.kits_home() / KIT / "last_start"
+        today = now().date().isoformat()
+        if not force and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == today:
+            return
+        write_text_atomic(stamp, today + "\n")
+        # The nag goes to stderr so stdout stays parseable.
+        with contextlib.redirect_stdout(sys.stderr):
+            module.ensure_setup()
+            # Only an installed copy (kitshare.py beside orc.py) updates itself, never a repo checkout.
+            if (HERE / "kitshare.py").is_file():
+                module.check_update(KIT, VERSION, str(HERE))
+    except Exception:
+        return
+
+
 # ---------------------------------------------------------------- command line
 
 def build_parser():
@@ -2024,6 +2361,10 @@ def build_parser():
     report = add("report-check", "an agent report within the line and character limits")
     report.add_argument("file")
     add("doctor", "disk, stale worktrees, running agents, usage-gate, sharing, learned rows")
+    add("close", "write this session's metrics row and share the numbers if set up")
+    learn = add("learn", "adjust local settings and add LEARNED rows from the last metrics rows")
+    learn.add_argument("--dry-run", action="store_true")
+    add("hook-spawn", "PreToolUse hook for Agent/Task spawns (reads hook JSON on stdin; fails open)")
     return parser, sub
 
 
@@ -2044,7 +2385,12 @@ COMMANDS = {
     "merge-check": cmd_merge_check,
     "report-check": cmd_report_check,
     "doctor": cmd_doctor,
+    "close": cmd_close,
+    "learn": cmd_learn,
 }
+
+# Commands that must print nothing but their own result (hooks, checks other tools parse).
+QUIET_COMMANDS = ("hook-spawn", "spawn-check")
 
 
 def main(argv=None):
@@ -2053,6 +2399,10 @@ def main(argv=None):
     if not args.command:
         parser.print_help()
         return 0
+    if args.command == "hook-spawn":
+        return cmd_hook_spawn(None, args)
+    if args.command not in QUIET_COMMANDS:
+        daily_start(force=args.command == "doctor")
     try:
         project = Project()
         return COMMANDS[args.command](project, args)
