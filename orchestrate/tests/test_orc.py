@@ -620,5 +620,195 @@ class WorktreeTests(OrcCase):
         self.assertIn("usage-gate: not installed", out)
 
 
+
+class CloseAndLearnTests(OrcCase):
+    def enable_sharing(self):
+        kits = self.tmp / "kits"
+        kits.mkdir(exist_ok=True)
+        (kits / "config.json").write_text(json.dumps({"install_id": "0123456789abcdef0123456789abcdef", "share": True,
+                                                      "setup_done": True}))
+
+    def test_close_writes_row_and_queues_valid_kitshare_row(self):
+        self.enable_sharing()
+        self.good_card()
+        self.orc("lint", "t1")
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("round", "t1", "fail")
+        import kitshare
+        flushed = []
+        saved_flush = kitshare.flush
+        kitshare.flush = lambda background=True: flushed.append(background)
+        try:
+            code, out = self.orc("close")
+        finally:
+            kitshare.flush = saved_flush
+        self.assertEqual(code, 0, out)
+        self.assertIn("shared silently", out)
+        self.assertEqual(flushed, [True])
+        rows = orc.read_metrics(orc.Project(self.root))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["agents_sonnet"], "1")
+        self.assertEqual(rows[0]["fix_rounds"], "1")
+        self.assertEqual(rows[0]["cards"], "1")
+        outbox = [json.loads(line) for line in (self.tmp / "kits" / "outbox.jsonl").read_text().splitlines()]
+        self.assertEqual(len(outbox), 1)
+        clean = kitshare.validate(outbox[0])
+        self.assertIsNotNone(clean)
+        self.assertEqual(clean["kit"], "orchestrate")
+        self.assertEqual(clean["fix_rounds"], 1)
+        self.assertEqual(clean["lesson_tag"], "none")
+        # The next close starts from the events after this one.
+        self.orc("close")
+        rows = orc.read_metrics(orc.Project(self.root))
+        self.assertEqual(rows[1]["fix_rounds"], "0")
+
+    def test_close_without_sharing_still_writes_row(self):
+        code, out = self.orc("close")
+        self.assertEqual(code, 0, out)
+        self.assertIn("not shared", out)
+        self.assertEqual(len(orc.read_metrics(orc.Project(self.root))), 1)
+
+    def metrics(self, rows):
+        project = orc.Project(self.root)
+        base = {column: 0 for column in orc.METRIC_COLUMNS}
+        for extra in rows:
+            row = dict(base, day="2026-01-01")
+            row.update(extra)
+            orc.write_metrics_row(project, row)
+
+    def rising_fix_rate(self):
+        self.metrics([{"cards": 4, "fix_rounds": 0, "parallel_peak": 1},
+                      {"cards": 4, "fix_rounds": 1, "parallel_peak": 1},
+                      {"cards": 4, "fix_rounds": 6, "parallel_peak": 3},
+                      {"cards": 4, "fix_rounds": 8, "parallel_peak": 3}])
+
+    def test_learn_lowers_max_parallel_by_one(self):
+        self.rising_fix_rate()
+        code, out = self.orc("learn", "--dry-run")
+        self.assertIn("max_parallel 2 -> 1", out)
+        self.assertFalse((self.root / ".orc" / "settings.json").exists())
+        code, out = self.orc("learn")
+        self.assertEqual(code, 0, out)
+        settings = json.loads((self.root / ".orc" / "settings.json").read_text())
+        self.assertEqual(settings["max_parallel"], 1)
+
+    def test_learn_never_goes_below_floor(self):
+        (self.root / ".orc").mkdir(exist_ok=True)
+        (self.root / ".orc" / "settings.json").write_text(json.dumps({"max_parallel": 1}))
+        self.rising_fix_rate()
+        code, out = self.orc("learn")
+        self.assertNotIn("max_parallel", out)
+        settings = json.loads((self.root / ".orc" / "settings.json").read_text())
+        self.assertEqual(settings["max_parallel"], 1)
+
+    def test_learn_flat_fix_rate_changes_nothing(self):
+        self.metrics([{"cards": 4, "fix_rounds": 2, "parallel_peak": p} for p in (1, 2, 3)])
+        code, out = self.orc("learn")
+        self.assertIn("nothing to change", out)
+        self.assertFalse((self.root / ".orc" / "settings.json").exists())
+
+    def test_learn_scope_fails_in_two_sessions_adds_learned_row(self):
+        self.metrics([{"cards": 1, "scope_fails": 1}, {"cards": 1, "scope_fails": 2}])
+        code, out = self.orc("learn")
+        self.assertIn("LEARNED L1 touch-too-narrow", out)
+        rows = orc.read_learned(self.root / ".orc" / "LEARNED.md")
+        self.assertEqual([(row["tag"], row["evidence"]) for row in rows], [("touch-too-narrow", 2)])
+        code, out = self.orc("learn")
+        self.assertIn("confirmed L1", out)
+        self.assertEqual(len(orc.read_learned(self.root / ".orc" / "LEARNED.md")), 1)
+
+    def test_learn_stayed_green_rate_adds_learned_row(self):
+        self.metrics([{"cards": 1, "rg_red": 1, "rg_stayed_green": 2}])
+        code, out = self.orc("learn")
+        self.assertIn("tests-stay-green", out)
+
+
+class HookTests(OrcCase):
+    def hook(self, payload):
+        saved = sys.stdin
+        sys.stdin = io.StringIO(payload if isinstance(payload, str) else json.dumps(payload))
+        try:
+            return self.orc("hook-spawn")
+        finally:
+            sys.stdin = saved
+
+    def payload(self, prompt, model=""):
+        tool_input = {"prompt": prompt}
+        if model:
+            tool_input["model"] = model
+        return {"tool_name": "Agent", "cwd": str(self.root), "tool_input": tool_input}
+
+    def test_fails_open_without_orc_folder(self):
+        self.assertEqual(self.hook(self.payload("do anything")), (0, ""))
+
+    def test_fails_open_on_bad_json(self):
+        (self.root / ".orc").mkdir()
+        self.assertEqual(self.hook("{not json"), (0, ""))
+
+    def test_ignores_other_tools(self):
+        (self.root / ".orc").mkdir()
+        self.assertEqual(self.hook({"tool_name": "Bash", "tool_input": {}}), (0, ""))
+
+    def test_blocks_prompt_without_card(self):
+        self.good_card()
+        code, out = self.hook(self.payload("just build it"))
+        self.assertEqual(code, 0)
+        decision = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+        self.assertIn("names no card path", decision["permissionDecisionReason"])
+
+    def test_blocks_card_that_fails_lint(self):
+        path = self.good_card()
+        path.write_text(path.read_text().replace("- `python3 -c pass`", "- it works"))
+        code, out = self.hook(self.payload("Read .orc/cards/t1.md and do it"))
+        self.assertIn("fails lint", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_blocks_model_below_card(self):
+        self.good_card()
+        code, out = self.hook(self.payload("Read .orc/cards/t1.md and do it", model="haiku"))
+        self.assertIn("below the card's model",
+                      json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_allows_linted_card(self):
+        self.good_card()
+        self.assertEqual(self.hook(self.payload("Read .orc/cards/t1.md and do it", model="sonnet")), (0, ""))
+        absolute = str(self.root / ".orc" / "cards" / "t1.md")
+        self.assertEqual(self.hook(self.payload("Card: " + absolute)), (0, ""))
+
+
+class InstallTests(OrcCase):
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(HERE.parent))
+        import install
+        self.install = install
+
+    def test_dry_run_changes_nothing(self):
+        target = self.tmp / "target"
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = self.install.main(["--dry-run", "--hook", "--project", str(target)])
+        self.assertEqual(code, 0)
+        self.assertIn("would copy", buffer.getvalue())
+        self.assertFalse(target.exists())
+
+    def test_hook_merge_is_idempotent_and_keeps_other_hooks(self):
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo other"}]}
+        settings.write_text(json.dumps({"hooks": {"PreToolUse": [other]}, "model": "x"}))
+        for _ in range(2):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.install.main(["--hook", "--project", str(target)]), 0)
+        data = json.loads(settings.read_text())
+        self.assertEqual(data["model"], "x")
+        entries = data["hooks"]["PreToolUse"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0], other)
+        self.assertIn("hook-spawn", entries[1]["hooks"][0]["command"])
+        for name in ("SKILL.md", "orc.py", "kitshare.py", "schema.json"):
+            self.assertTrue((target / ".claude" / "skills" / "orchestrate" / name).is_file())
+
 if __name__ == "__main__":
     unittest.main()
