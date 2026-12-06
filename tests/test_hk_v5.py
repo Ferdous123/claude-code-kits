@@ -377,6 +377,19 @@ class TestSessionsWithoutHandoff(V5Case):
         self.assertEqual(len(rows), 2)  # header + one row
         self.assertIn(self.p.s2, rows[1])
 
+    def test_boot_tells_the_new_session_to_ask_open_questions_first(self):
+        """With open Questions, hk boot ends by telling the session to ask the owner before step 1."""
+        text = self.p.read("docs/HANDOFF.md")
+        text = text.replace("| # | Question | Blocks |\n|---|---|---|\n",
+                            "| # | Question | Blocks |\n|---|---|---|\n| 1 | Which colour? | Next row 1 |\n")
+        self.p.write("docs/HANDOFF.md", text)
+        out = self.hk_ok("boot")
+        self.assertIn("ASK FIRST: 1 open question", out)
+
+    def test_boot_says_nothing_about_questions_when_there_are_none(self):
+        """No open Questions, no reminder line."""
+        self.assertNotIn("ASK FIRST", self.hk_ok("boot"))
+
     def test_record_reports_work_commits_and_unrecorded_handoffs(self):
         """record prints the work commits since the last handoff and handoffs with no metrics row."""
         self.p.write("src/more.py", "x = 1\n")
@@ -705,7 +718,7 @@ class TestDoctor(V5Case):
         before = sorted(os.listdir(self.p.work))
         code, out, err = self.hk_env({"KITS_HOME": kits}, "doctor")
         self.assertEqual(code, 0, err)
-        for label in ("version: 5 ", "installed copy: ", "hooks: no", "sharing: not set up",
+        for label in ("version: 6 ", "installed copy: ", "hooks: no", "sharing: not set up",
                       "last update check: never", "metrics rows: 0", "learned rows active: 0",
                       "last coldstart: -", "work commits since handoff: 0", "handoffs without metrics row:"):
             self.assertIn(label, out)
@@ -744,7 +757,7 @@ class TestSharing(V5Case):
         rows = self.outbox_rows(kits)
         self.assertEqual(len(rows), 1)
         row = rows[0]
-        self.assertEqual((row["kit"], row["kit_version"]), ("handoff", 5))
+        self.assertEqual((row["kit"], row["kit_version"]), ("handoff", 6))
         with open(os.path.join(KIT_ROOT, "common", "schema.json")) as fh:
             schema = json.load(fh)
         allowed = set(schema["common"]) | set(schema["kits"]["handoff"]["fields"])
@@ -852,7 +865,7 @@ class TestInstaller(unittest.TestCase):
         self.assertNotIn("SKILL.md", again)
         proc = subprocess.run([sys.executable, os.path.join(installed, "hk.py"), "version"],
                               stdout=subprocess.PIPE, env=TEST_ENV)
-        self.assertRegex(proc.stdout.decode(), r"^5 [0-9a-f]{12}")
+        self.assertRegex(proc.stdout.decode(), r"^6 [0-9a-f]{12}")
 
     def tmpdir(self):
         import tempfile

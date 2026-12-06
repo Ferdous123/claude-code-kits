@@ -60,7 +60,7 @@ DEFAULTS = {
     "format": None,
 }
 
-VERSION = "5"
+VERSION = "6"
 LEARNED_HEADER = ["Id", "Added", "Note", "Evidence", "Last seen"]
 LEARNED_MAX_ROWS = 20
 LEARNED_MAX_CHARS = 2000
@@ -1283,7 +1283,19 @@ def cmd_boot(args):
     else:
         emit("\n".join(chunks))
     emit("BOOT %d chars, budget %d" % (total, budget))
+    emit_question_reminder(root, cfg, args.ref)
     return 1 if total > budget else 0
+
+
+def emit_question_reminder(root, cfg, gitref):
+    """Open questions belong to the START of the next session, not to the end of the last one:
+    tell the booting session to put them to the owner before it begins step 1."""
+    _, sections, _ = load_handoff(root, cfg, gitref)
+    count = len(section_rows(sections, "Questions"))
+    if count:
+        noun = "question" if count == 1 else "questions"
+        emit("ASK FIRST: %d open %s for the owner (Questions table above). "
+             "Ask them now, before starting Next row 1." % (count, noun))
 
 
 def record_boot(root, cfg):
@@ -3803,6 +3815,7 @@ INIT_BRIEF_TODO = "TODO name a brief in %s/"
 INIT_START_PROMPT = """# Start prompt
 
 1. Run `python3 <skill folder>/hk.py boot` and read nothing else.
+   If boot prints `ASK FIRST`, put those open questions to the owner before any other step.
 2. When a Read-when trigger fires or a step names a file, `hk get <ref>` for that section, not the whole file.
 3. If the handoff turns out to be lacking, run `hk miss <tag>` (tags: {tags}).
 4. Every task is a brief; long commands go through `hk run`.

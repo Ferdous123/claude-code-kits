@@ -66,7 +66,7 @@ Last: `hk record --coldstart <right>/<asked> --coldstart-model smallest` (only t
 
 These live in the project's fixed start prompt, not in the handoff.
 
-1. Start with `hk boot` and read nothing else. When the handoff turns out lacking, run `hk miss <tag>` at once (`missing_state`, `wrong_next`, `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`).
+1. Start with `hk boot` and read nothing else. If it prints `ASK FIRST`, ask the owner those open questions before any other step, and record each answer at once. When the handoff turns out lacking, run `hk miss <tag>` at once (`missing_state`, `wrong_next`, `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`).
 2. When a Read-when trigger fires or a step names a file, `hk get <ref>` for that section. Not the whole file.
 3. The orchestrator plans, briefs, reads verdicts and integrates. It does not explore: a question about the codebase goes to the code map if there is one, otherwise to an agent on the smallest model, answered in 15 lines at most with `file:line`.
 4. Every task is a brief file. The spawn prompt is three lines: run `hk pack <brief>`, do what it says, reply in its report shape. State the model on every spawn: smallest for mechanical work, middle for writing code, strongest for review and design.
@@ -78,7 +78,7 @@ These live in the project's fixed start prompt, not in the handoff.
 
 ## 9. Reply
 
-Only: the handoff path; the `HANDOFF OK` line; pushed branches with their commit ids; the cold-start result; what is red or unverified, if anything; the questions for the owner; and the fixed start prompt in one fenced code block for the owner to paste on the next machine.
+Only: the handoff path; the `HANDOFF OK` line; pushed branches with their commit ids; the cold-start result; what is red or unverified, if anything; and the fixed start prompt in one fenced code block for the owner to paste on the next machine. Do NOT list or ask the open questions here: they stay in the handoff's Questions table, and the next session asks them at its start (`hk boot` prints `ASK FIRST`). Say only how many are waiting, in one short line. The one exception is a question that blocks the handoff itself.
 
 ## Installing
 
