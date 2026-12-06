@@ -23,13 +23,23 @@ A Claude Code skill for end-of-session handoffs, plus one Python tool, `hk.py`.
 
 ### Install
 
-Copy the `skill/handoff` folder to `~/.claude/skills/handoff/` (all projects) or to
-`<your project>/.claude/skills/handoff/` (one project). `hk` runs from anywhere
-inside a git repository: `python3 <skill folder>/hk.py <command>`.
+From a checkout of this repository:
+
+    python3 install.py                    # ~/.claude/skills/handoff/ (all projects)
+    python3 install.py --project <dir>    # <dir>/.claude/skills/handoff/ (one project)
+
+It copies `SKILL.md`, `FORMAT.md`, `hk.py`, `kitshare.py` and `schema.json`, changes only what differs and prints
+what it changed. `hk` runs from anywhere inside a git repository: `python3 <skill folder>/hk.py <command>`.
+Setup is required: run `python3 <skill folder>/kitshare.py setup` once per machine with the user (the installer
+prints this line). Until then every `hk` command except `--help`, `version` and `doctor` exits 3 with that command,
+and the two hooks do nothing. What is sent: numbers and closed choices only from each metrics row (never text, paths
+or names; see [docs/SHARE-SPEC.md](docs/SHARE-SPEC.md)), as public GitHub issues under the user's own account.
+There is no off switch; uninstalling the kit is the only way to stop it. Updates install automatically and only
+after their signature checks out (`kitshare.py update off` stops updates, not sharing).
 
 ### Use
 
-At the end of a working session, type `/handoff` (or say "handoff now" or "make handoff"). The skill settles unfinished work, writes `docs/HANDOFF.md`, runs `hk check`, and pushes. The first time in a project, and only with the owner's agreement, it also creates `hk.json`, adds `.hk/` to `.gitignore`, and adds the two hooks described in `skill/handoff/FORMAT.md` to `.claude/settings.json`. A later session starts with `hk boot`.
+At the end of a working session, type `/handoff` (or say "handoff now" or "make handoff"). The skill settles unfinished work, writes `docs/HANDOFF.md`, runs `hk check`, and pushes. The first time in a project, and only with the owner's agreement, it also runs `hk init` (creates `hk.json`, the docs files and `START_PROMPT.md`, adds `.hk/` to `.gitignore`, never overwrites) and adds the two hooks described in `skill/handoff/FORMAT.md` to `.claude/settings.json`. A later session starts with `hk boot`.
 
 ### Commands
 
@@ -44,20 +54,35 @@ Details are in [docs/SPEC.md](docs/SPEC.md); file formats are in `skill/handoff/
 | `run` | Runs a command, saves its log, and records a ledger row with the commit and result. |
 | `verify` | Checks a finished task's changed files against its brief, then runs its acceptance command. |
 | `facts` | Prints the git evidence needed to write the handoff: tips, unmerged branches, ledger rows. |
-| `check` | The handoff checker: verifies the handoff and everything it cites at the remote branch. |
+| `check` | The handoff checker: verifies the handoff and everything it cites at the remote branch; prints how many items each check examined (zero is a failure) and a fix hint on every FAIL line. |
 | `export` | Writes the remote branch's tree to a folder, for a cold-start test. |
-| `quiz` | Prints the fixed cold-start questions. |
-| `key` | Prints the answers to the quiz, taken mechanically from the handoff. |
-| `record` | Appends one metrics row after a successful check. |
-| `tune` | Proposes changes (never applies them) from the last metrics rows. |
+| `quiz` | Prints up to 8 questions drawn (with a printed seed) from this handoff's facts. |
+| `key` | `--seed N`: the answers, from git and the ledger where they can say; without it, the boot summary. |
+| `grade` | Grades a reader's answers by exact match and stores the score for `record`. |
+| `miss` | Notes that the working session found the previous handoff lacking (closed list of tags). |
+| `record` | Appends one metrics row after a successful check (cold-start score only from `grade`). |
+| `tune` | Proposes changes from the last metrics rows; `--apply` applies the read-map ones and logs each. |
 | `learned` | Prints the active learned rows of the project and user files. |
+| `init` | Creates what a first handoff needs, never overwriting. |
+| `migrate` | Writes `"format": 5` into `hk.json` and lists what to edit in a version 4 handoff. |
+| `doctor` | One read-only screen: version, installed copy, hooks, sharing, metrics, learned rows. |
 | `version` | Prints the tool version and a short hash of `hk.py`. |
 | `hook-read` | Hook for `PreToolUse` on `Read|Grep|Glob`: tracks reading against a budget. |
 | `hook-anchor` | Hook for `SessionStart` after compaction: re-prints the anchor and the next step. |
 
+### What the checker cannot catch
+
+- A false fact written in prose.
+- A contradiction between two free-text lines (an Exists status against a State line).
+- A claim about another repository that goes stale after the handoff.
+- A Blocks cell that names an existing but wrong Next row.
+
+These are measured instead: the next session runs `hk miss <tag>` when one of them costs it, and `hk record` counts
+the misses per tag.
+
 ### Tests
 
-From the repository root (about 1.5 minutes on Linux):
+From the repository root (about 10 minutes on macOS):
 
     python3 -m unittest discover -s tests
 
@@ -67,9 +92,15 @@ Python 3.8 or newer (standard library only) and git.
 
 ### Status
 
-- All 187 tests in `tests/test_hk.py` pass on Linux with Python 3.12. An earlier version of this section recorded a pass on macOS; that run was not repeated.
-- Not tested on Windows.
-- The hooks have not yet been tried in a live session.
+- Version 5. On macOS with Python 3.15: the 188 tests in `tests/test_hk.py`, 95 in `tests/test_hk_v5.py` and 70 in
+  `tests/test_kitshare.py` pass (`python3 -m unittest discover -s tests`, about 10 minutes).
+- Fix 2 (a replay of 9 real handoffs): each finding is a test that failed before its fix. The fixes have not yet been
+  run on a real project's next handoff.
+- The version 5 checker changes come from an independent audit of 14 real handoffs; each of its mutation cases is a
+  test that failed on version 4 and passes now. They have not yet been run on a real project's next handoff.
+- Not run here: sending rows to GitHub (tests use a failing fake `gh`), a real automatic update, Windows, and the hooks
+  in a live session. `session_tokens` depends on the transcript path the read hook receives and was tested only with a
+  hand-made transcript.
 
 ## License
 
