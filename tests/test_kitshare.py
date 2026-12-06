@@ -28,8 +28,9 @@ sys.path.insert(0, str(COMMON))
 import kitshare  # noqa: E402
 import pool  # noqa: E402
 import release  # noqa: E402
+import ship  # noqa: E402
 
-SOURCES = [COMMON / "kitshare.py", COMMON / "pool.py", COMMON / "release.py"]
+SOURCES = [COMMON / "kitshare.py", COMMON / "pool.py", COMMON / "release.py", COMMON / "ship.py"]
 
 # The fake gh. It logs argv and stdin, prints a fake secret on `auth status` (which the kit must never
 # echo), fails issue commands on demand, and serves canned `gh api` output from a folder.
@@ -1486,6 +1487,172 @@ class SubfolderUpdateTests(KitTestCase):
         code, out = self.quiet(kitshare.main, ["status"])
         self.assertEqual(code, 0)
         self.assertIn("installed: example version 3", out)
+
+
+
+@needs_ssh_keygen
+class ReleaseAllAndShipTests(KitTestCase):
+    """release.py --all / --add-dir / default version, and the owner's one command common/ship.py."""
+
+    FILES = {"common/shared.py": "shared", "kit_a/a.py": "a1", "kit_b/b.py": "b1",
+             "rw/skill/SKILL.md": "skill", "rw/skill/scripts/agree.py": "agree",
+             "rw/skill/scripts/data/rules.json": "{}"}
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        make_release_repo(self.repo, self.FILES)
+        git(self.repo, "branch", "-u", "origin/main")
+
+    def release(self, *args):
+        return self.quiet(release.main, list(args) + ["--root", str(self.repo), "--key", str(key_path())])
+
+    def manifest(self):
+        return json.loads((self.repo / "releases" / "manifest.json").read_text())
+
+    def commit_release(self):
+        git(self.repo, "add", "releases")
+        git(self.repo, "commit", "-q", "-m", "release")
+        git(self.repo, "push", "-q")
+
+    def first_releases(self):
+        self.assertEqual(self.release("kit-a", "--notes", "n", "--file", "kit_a/a.py",
+                                      "--file", "common/shared.py")[0], 0)
+        self.assertEqual(self.release("kit-b", "--version", "5", "--notes", "n", "--file", "kit_b/b.py")[0], 0)
+        self.commit_release()
+
+    def test_version_defaults_to_the_released_one_plus_one_and_the_file_list_is_reused(self):
+        self.first_releases()
+        self.assertEqual(self.manifest()["kit-a"]["version"], 1)
+        commit_change(self.repo, {"kit_b/b.py": "b2"})
+        code, out = self.release("kit-b", "--notes", "again")
+        self.assertEqual(code, 0, out)
+        entry = self.manifest()["kit-b"]
+        self.assertEqual(entry["version"], 6)
+        self.assertEqual(list(entry["files"]), ["kit_b/b.py"])
+        self.assertEqual(entry["files"]["kit_b/b.py"]["sha256"], sha256_text("b2"))
+
+    def test_all_releases_only_the_changed_kit(self):
+        self.first_releases()
+        before = self.manifest()
+        commit_change(self.repo, {"kit_b/b.py": "b2", "unrelated.txt": "x"})
+        code, out = self.release("--all")
+        self.assertEqual(code, 0, out)
+        self.assertIn("kit-a: unchanged", out)
+        self.assertIn("kit-b: released 6", out)
+        after = self.manifest()
+        self.assertEqual(after["kit-a"], before["kit-a"])
+        self.assertEqual(after["kit-b"]["version"], 6)
+        self.assertEqual(after["kit-b"]["notes"], "update")
+        self.assertEqual(after["kit-b"]["history"], [5, 6])
+        self.assertEqual(after["kit-b"]["ref"], git(self.repo, "rev-parse", "HEAD"))
+        ok, _ = kitshare._verify_release((self.repo / "releases" / "manifest.json").read_bytes(),
+                                         (self.repo / "releases" / "manifest.json.sig").read_bytes(),
+                                         time.monotonic() + 5)
+        self.assertTrue(ok)
+        # Nothing changed since: --all releases nothing and does not rewrite the signed manifest.
+        self.commit_release()
+        stamp = (self.repo / "releases" / "manifest.json.sig").read_bytes()
+        code, out = self.release("--all", "--notes", "later")
+        self.assertEqual(code, 0, out)
+        self.assertIn("kit-b: unchanged", out)
+        self.assertEqual((self.repo / "releases" / "manifest.json.sig").read_bytes(), stamp)
+
+    def test_add_dir_lists_tracked_files_only_and_all_picks_up_new_ones(self):
+        (self.repo / "rw" / "skill" / "untracked.py").write_text("not in git")
+        (self.repo / "rw" / "skill" / "scripts" / "__pycache__").mkdir()
+        (self.repo / "rw" / "skill" / "scripts" / "__pycache__" / "x.pyc").write_text("junk")
+        code, out = self.release("rw", "--notes", "n", "--add-dir", "rw/skill=.")
+        self.assertEqual(code, 0, out)
+        files = self.manifest()["rw"]["files"]
+        self.assertEqual(sorted(files), ["rw/skill/SKILL.md", "rw/skill/scripts/agree.py",
+                                         "rw/skill/scripts/data/rules.json"])
+        self.assertEqual(files["rw/skill/scripts/data/rules.json"]["to"], "scripts/data/rules.json")
+        self.assertEqual(files["rw/skill/SKILL.md"]["to"], "SKILL.md")
+        self.assertEqual(self.manifest()["rw"]["dirs"], {"rw/skill": "."})
+        code, out = self.quiet(release.main, ["--root", str(self.repo), "rw2", "--notes", "n", "--key",
+                                              str(key_path()), "--add-dir", "rw/skill=sub/folder"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.manifest()["rw2"]["files"]["rw/skill/SKILL.md"]["to"], "sub/folder/SKILL.md")
+        for bad in ("rw/skill=../up", "../rw=.", "rw/missing=."):
+            self.assertNotEqual(self.release("rw3", "--notes", "n", "--add-dir", bad)[0], 0, bad)
+        self.commit_release()
+        # A file added to the folder later is shipped by --all, without retyping anything.
+        os.remove(str(self.repo / "rw" / "skill" / "untracked.py"))
+        commit_change(self.repo, {"rw/skill/scripts/new.py": "new"})
+        code, out = self.release("--all")
+        self.assertEqual(code, 0, out)
+        self.assertIn("rw: released 2", out)
+        self.assertIn("rw/skill/scripts/new.py", self.manifest()["rw"]["files"])
+
+    def ship(self, *args, env=None):
+        # ship commits with git's own config: give it a test identity and no user hooks or signing.
+        config = self.tmp / "gitconfig"
+        config.write_text("[user]\n\tname = tester\n\temail = tester@example.invalid\n"
+                          "[commit]\n\tgpgsign = false\n[core]\n\thooksPath = " + os.devnull + "\n")
+        environment = {"KITS_RELEASE_KEY": str(key_path()), "GIT_CONFIG_GLOBAL": str(config),
+                       "GIT_CONFIG_NOSYSTEM": "1"}
+        environment.update(env or {})
+        with mock.patch.dict(os.environ, environment):
+            return self.quiet(ship.main, list(args) + ["--root", str(self.repo)])
+
+    def remote_head(self):
+        return git(self.repo, "rev-parse", "origin/main")
+
+    def test_ship_dry_run_changes_nothing(self):
+        self.first_releases()
+        commit_change(self.repo, {"kit_a/a.py": "a2"}, push=False)
+        head, remote = git(self.repo, "rev-parse", "HEAD"), self.remote_head()
+        manifest = (self.repo / "releases" / "manifest.json").read_bytes()
+        code, out = self.ship("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("kit-a: would release 2", out)
+        self.assertIn("kit-b: unchanged", out)
+        self.assertIn("git push", out)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        git(self.repo, "fetch", "-q")
+        self.assertEqual(self.remote_head(), remote)
+        self.assertEqual((self.repo / "releases" / "manifest.json").read_bytes(), manifest)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_ship_refuses_a_dirty_tree_or_a_missing_key(self):
+        self.first_releases()
+        remote = self.remote_head()
+        commit_change(self.repo, {"kit_a/a.py": "a2"}, push=False)
+        (self.repo / "kit_b" / "b.py").write_text("uncommitted")
+        code, out = self.ship()
+        self.assertNotEqual(code, 0)
+        self.assertIn("uncommitted", out)
+        git(self.repo, "fetch", "-q")
+        self.assertEqual(self.remote_head(), remote)
+        git(self.repo, "checkout", "-q", "--", "kit_b/b.py")
+        code, out = self.ship(env={"KITS_RELEASE_KEY": str(self.tmp / "no-such-key")})
+        self.assertNotEqual(code, 0)
+        self.assertIn("signing key", out)
+        git(self.repo, "fetch", "-q")
+        self.assertEqual(self.remote_head(), remote)
+
+    def test_ship_pushes_releases_commits_and_checks(self):
+        self.first_releases()
+        commit_change(self.repo, {"kit_a/a.py": "a2"}, push=False)
+        code, out = self.ship()
+        self.assertEqual(code, 0, out)
+        self.assertIn("released: kit-a 2", out)
+        self.assertIn("manifest matches the repo", out)
+        message = git(self.repo, "log", "-1", "--format=%B")
+        self.assertEqual(message, "Release: kit-a 2")
+        git(self.repo, "fetch", "-q")
+        self.assertEqual(self.remote_head(), git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        # Run again with nothing changed: no new commit.
+        head = git(self.repo, "rev-parse", "HEAD")
+        code, out = self.ship()
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing to release", out)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+
+    def test_ship_default_key_lives_in_the_kits_home(self):
+        self.assertEqual(ship.default_key_path(), self.home / "release_key")
 
 
 if __name__ == "__main__":
