@@ -24,3 +24,15 @@
 | D20 | 2026-11-21 | Only a lone gate command is auto-allowed by the hook; the installed copy ignores USAGE_GATE_* test overrides | Claude (owner's behalf) |
 | D21 | 2026-11-21 | Soft phases (asked, packing, paused_soft) tell, not block: only NEW_WORK is denied; hard, paused_hard and phone stop/pause still block | owner |
 | D22 | 2026-11-21 | A CLI-owned login past its expiresAt is not sent to the API: up to 30 min it is "waiting for Claude Code to refresh its login" (stale reading gates, 15-min notice); after 30 min it is "log in again" | owner (fix approved), 30 min by Claude |
+| D23 | 2026-12-05 | Sharing is mandatory for handoff and orchestrate (no off switch; a kit refuses to run until `kitshare.py setup`); numbers and fixed labels only, sent as GitHub issue comments | owner |
+| D24 | 2026-12-05 | Keep every sender's data; the owner excludes accounts later in `pool/excluded.json` (no allow-list) | owner |
+| D25 | 2026-12-05 | Updates are fully automatic but only from a signed manifest (owner agreed to the signing key) | owner |
+| D26 | 2026-12-05 | Handoff: open questions are asked at the next session's start (`hk boot` prints ASK FIRST), never listed in the closing reply | owner |
+| D27 | 2026-12-05 | Orchestrate spawn hook never leaves work stuck: asks in a dialog (10 minutes), then takes a safe fallback and records it; away mode; only an explicit Block is a hard no | owner |
+| D28 | 2026-12-05 | No separate ADHD kit: its rules (i-have-adhd, MIT) merge into `orchestrate/skill/OUTPUT_RULES.md`, always on through a SessionStart hook; keep the why-section and bad/good examples | owner |
+| D29 | 2026-12-05 | Chat stays very short (5 lines, milestones only); agents take at most 3 cards then retire; journal and status board are the record | owner |
+| D30 | 2026-12-05 | One installer and auto-update for every kit; after any change run `python3 common/ship.py` (rule in root CLAUDE.md) | owner |
+| D31 | 2026-12-05 | Pooled tuning needs 3 accounts, clamps, 10% move per run | Claude (owner's behalf) |
+| D32 | 2026-12-05 | Spawn-hook ask timeout capped at 640 s | Claude (owner's behalf) |
+| D33 | 2026-12-05 | A pass row from another machine or before v5 is a WARN (unverifiable), not a FAIL | Claude (owner's behalf) |
+| D34 | 2026-12-05 | Per-kit release refs so one kit can be released alone | Claude (owner's behalf) |

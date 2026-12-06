@@ -12,3 +12,8 @@
 - [hooks] Run gate commands alone: the hook rewrites their input, so a call batched with them loses auto-mode review.
 - [tests] Keep gate tests in python unittest with HOME isolated; a shell quoting slip made the hook exit silently and hid it.
 - [accounts] Never assume which account a keychain login belongs to; ask /api/oauth/profile (`gate.py accounts`).
+- [process] Never chain a commit after `... | tail`: the pipe hid a failing test's exit code and a red commit went in (fixed in the next commit).
+- [tests] Insert a new test after the last line of an existing method, never at an anchor in its middle (one test landed inside another).
+- [release] Do not list a shared file (common/schema.json) in every kit's release files: it forces re-releasing all kits; use per-kit release refs and installed.json.
+- [design] A spawn hook that blocks unattended work is wrong (it must ask, then fall back and record); never cut examples from output rules to save size: both were corrected by the owner.
+- [session] An app restart killed three builders mid-work; they resumed from their worktrees, so every card needs a progress file (one builder had none).

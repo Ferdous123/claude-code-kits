@@ -8,3 +8,4 @@
 | 3b | 2026-11-21 03:20 +06 | 2026-11-21 09:43 +06 | the Mac | VS Code extension | Opus lead; Sonnet build; Opus review | Port merged + installed via install.py; 429 handling merged; published 45923ad |
 | 3c | 2026-11-21 10:30 +06 | 2026-11-21 12:55 +06 | the Mac | VS Code extension | Opus lead; Sonnet build; Opus review | continue fix, buttons + menu + 429 root cause, reexec-on-update; live button test blocked by old-code listener |
 | 3d | 2026-11-21 16:20 +06 | 2026-11-21 17:04 +06 | the Mac | VS Code extension | Opus lead; Sonnet build; Opus review | resumed after crash; soft-tells D21 merged + live; Telegram button live-verified |
+| 4 | 2026-12-05 | 2026-12-06 11:35 +06 | the Mac | Claude desktop | Fable 5.2 lead; Opus builders and reviewers; Sonnet research | Whole-repo session: handoff v5 to v10, orchestrate kit v1 to v5, shared kitshare (sharing, pool, signed auto-update), install_all.py, ship.py, root CLAUDE.md; all merged and pushed |
