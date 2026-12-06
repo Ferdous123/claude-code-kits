@@ -108,6 +108,42 @@ def sign_bytes(data, name="release"):
     return done.stdout
 
 
+def git(cwd, *args):
+    """Run git in cwd with a fixed test identity; returns stdout."""
+    base = ["git", "-c", "user.name=tester", "-c", "user.email=tester@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull]
+    done = subprocess.run(base + list(args), cwd=str(cwd), check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True)
+    return done.stdout.strip()
+
+
+def make_release_repo(repo, files, push=True):
+    """A git repo holding `files` ({repo path: text}) in one commit, pushed to a bare remote."""
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    git(repo.parent, "init", "-q", "-b", "main", str(repo))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "files")
+    remote = repo.parent / (repo.name + "-remote.git")
+    git(repo.parent, "init", "-q", "--bare", str(remote))
+    git(repo, "remote", "add", "origin", str(remote))
+    if push:
+        git(repo, "push", "-q", "origin", "main")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def commit_change(repo, files, push=True):
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change")
+    if push:
+        git(repo, "push", "-q", "origin", "main")
+    return git(repo, "rev-parse", "HEAD")
+
+
 class _TestServer(http.server.BaseHTTPRequestHandler):
     """/redirect/<path> answers 302 to /plain/<path>; /plain/ serves a small JSON; /drip/ sends a byte at a time."""
 
@@ -716,8 +752,7 @@ class UpdateTests(KitTestCase):
 class ReleaseTests(KitTestCase):
     def test_release_writes_manifest_the_client_accepts(self):
         repo = self.tmp / "repo"
-        (repo / "common").mkdir(parents=True)
-        (repo / "common" / "tool.py").write_text("v4 code")
+        make_release_repo(repo, {"common/tool.py": "v4 code"})
         args = ["example", "--version", "4", "--notes", "faster start", "--file", "common/tool.py=tool.py",
                 "--root", str(repo), "--key", str(key_path())]
         result, _ = self.quiet(release.main, args)
@@ -727,10 +762,6 @@ class ReleaseTests(KitTestCase):
         self.assertEqual(entry["version"], 4)
         self.assertEqual(entry["files"]["common/tool.py"]["sha256"], sha256_text("v4 code"))
         self.assertEqual(self.quiet(release.main, ["--check", "--root", str(repo)])[0], 0)
-        (repo / "common" / "tool.py").write_text("changed")
-        self.assertNotEqual(self.quiet(release.main, ["--check", "--root", str(repo)])[0], 0)
-
-        (repo / "common" / "tool.py").write_text("v4 code")
         with mock.patch.dict(os.environ, {"KITS_RAW_BASE": str(repo)}):
             self.do_setup()
             install_dir = self.tmp / "inst"
@@ -741,8 +772,7 @@ class ReleaseTests(KitTestCase):
 
     def test_release_refuses_bad_input(self):
         repo = self.tmp / "repo"
-        (repo / "common").mkdir(parents=True)
-        (repo / "common" / "tool.py").write_text("code")
+        make_release_repo(repo, {"common/tool.py": "code"})
         ok = ["example", "--version", "4", "--notes", "n", "--file", "common/tool.py", "--root", str(repo),
               "--key", str(key_path())]
         self.assertEqual(self.quiet(release.main, ok)[0], 0)
@@ -757,6 +787,120 @@ class ReleaseTests(KitTestCase):
             for args in bad_cases:
                 result, _ = self.quiet(release.main, args)
                 self.assertNotEqual(result, 0, args)
+
+
+    def release_args(self, repo, kit, version, *files):
+        args = [kit, "--version", str(version), "--notes", "n", "--root", str(repo), "--key", str(key_path())]
+        for spec in files:
+            args += ["--file", spec]
+        return args
+
+    def test_release_records_the_head_commit_and_check_reads_each_kit_at_its_ref(self):
+        repo = self.tmp / "repo"
+        first = make_release_repo(repo, {"common/tool.py": "tool", "common/shared.json": "shared v1"})
+        self.assertEqual(self.quiet(release.main, self.release_args(
+            repo, "example", 4, "common/tool.py", "common/shared.json"))[0], 0)
+        second = commit_change(repo, {"common/shared.json": "shared v2", "common/other.py": "other"})
+        self.assertEqual(self.quiet(release.main, self.release_args(
+            repo, "other", 1, "common/other.py", "common/shared.json"))[0], 0)
+        manifest = json.loads((repo / "releases" / "manifest.json").read_text())
+        self.assertRegex(first, r"^[0-9a-f]{40}$")
+        self.assertEqual(manifest["example"]["ref"], first)
+        self.assertEqual(manifest["other"]["ref"], second)
+        self.assertEqual(manifest["example"]["files"]["common/shared.json"]["sha256"], sha256_text("shared v1"))
+        # The shared file changed after example's release: example still checks out at its own ref.
+        code, out = self.quiet(release.main, ["--check", "--root", str(repo)])
+        self.assertEqual(code, 0, out)
+        (repo / "common" / "shared.json").write_text("uncommitted edit")
+        self.assertEqual(self.quiet(release.main, ["--check", "--root", str(repo)])[0], 0)
+        # A manifest hash that does not match the file at the ref is still caught.
+        manifest["example"]["files"]["common/tool.py"]["sha256"] = sha256_text("other text")
+        (repo / "releases" / "manifest.json").write_text(json.dumps(manifest))
+        code, out = self.quiet(release.main, ["--check", "--root", str(repo)])
+        self.assertNotEqual(code, 0)
+        self.assertIn("common/tool.py", out)
+
+    def test_release_refuses_uncommitted_unpushed_or_non_git(self):
+        repo = self.tmp / "repo"
+        make_release_repo(repo, {"common/tool.py": "code"})
+        (repo / "common" / "tool.py").write_text("edited")
+        code, out = self.quiet(release.main, self.release_args(repo, "example", 4, "common/tool.py"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("uncommitted", out)
+        commit_change(repo, {"common/tool.py": "edited"}, push=False)
+        code, out = self.quiet(release.main, self.release_args(repo, "example", 4, "common/tool.py"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("push first", out)
+        self.assertFalse((repo / "releases" / "manifest.json").exists())
+        plain = self.tmp / "plain"
+        (plain / "common").mkdir(parents=True)
+        (plain / "common" / "tool.py").write_text("code")
+        code, out = self.quiet(release.main, self.release_args(plain, "example", 4, "common/tool.py"))
+        self.assertNotEqual(code, 0)
+        self.assertFalse((plain / "releases" / "manifest.json").exists())
+
+    def test_client_downloads_files_at_the_entry_ref_from_a_local_git_folder(self):
+        repo = self.tmp / "repo"
+        make_release_repo(repo, {"common/tool.py": "v4 code"})
+        self.assertEqual(self.quiet(release.main, self.release_args(repo, "example", 4, "common/tool.py=tool.py"))[0], 0)
+        # main moves on and the working tree changes: the client still gets the released bytes.
+        commit_change(repo, {"common/tool.py": "later work"})
+        (repo / "common" / "tool.py").write_text("uncommitted work")
+        with mock.patch.dict(os.environ, {"KITS_RAW_BASE": str(repo)}):
+            self.do_setup()
+            install_dir = self.tmp / "inst"
+            install_dir.mkdir()
+            result, _ = self.quiet(kitshare.check_update, "example", 3, str(install_dir))
+        self.assertEqual(result, "updated")
+        self.assertEqual((install_dir / "tool.py").read_text(), "v4 code")
+
+
+class RefTests(KitTestCase):
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def entry(self, **extra):
+        entry = {"version": 4, "notes": "n", "files": {"common/tool.py": {"sha256": sha256_text("new"),
+                                                                         "to": "tool.py"}}}
+        entry.update(extra)
+        return entry
+
+    def test_ref_is_strictly_validated(self):
+        self.assertIsNotNone(kitshare.parse_manifest_entry(self.entry()))
+        self.assertIsNone(kitshare.entry_ref(self.entry()))
+        self.assertIsNotNone(kitshare.parse_manifest_entry(self.entry(ref=self.SHA)))
+        self.assertEqual(kitshare.entry_ref(self.entry(ref=self.SHA)), self.SHA)
+        for bad in ("main", self.SHA[:39], self.SHA.upper(), self.SHA + "0", "../" + self.SHA[3:], 7, None, "",
+                    self.SHA[:39] + "\n"):
+            self.assertIsNone(kitshare.parse_manifest_entry(self.entry(ref=bad)), repr(bad))
+
+    def test_file_urls_use_the_ref_and_the_manifest_stays_on_main(self):
+        with mock.patch.dict(os.environ, {"KITS_RAW_BASE": "https://raw.example.invalid/owner/repo/main"}):
+            self.assertEqual(kitshare._file_url("common/x.py", self.SHA),
+                             "https://raw.example.invalid/owner/repo/" + self.SHA + "/common/x.py")
+            self.assertEqual(kitshare._file_url("releases/manifest.json"),
+                             "https://raw.example.invalid/owner/repo/main/releases/manifest.json")
+        os.environ.pop("KITS_RAW_BASE")
+        self.assertEqual(kitshare._file_url("common/x.py", self.SHA),
+                         "https://raw.githubusercontent.com/" + kitshare.REPOSITORY + "/" + self.SHA + "/common/x.py")
+
+    @needs_ssh_keygen
+    def test_invalid_ref_refuses_the_update_and_plain_folder_ignores_a_valid_ref(self):
+        self.do_setup()
+        install_dir = self.tmp / "inst"
+        install_dir.mkdir()
+        (install_dir / "tool.py").write_text("old")
+        (self.raw / "common").mkdir()
+        (self.raw / "common" / "tool.py").write_text("new")
+        (self.raw / "releases").mkdir()
+        now = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc)
+        for index, (ref, expected) in enumerate((("main", "failed"), (self.SHA, "updated"))):
+            data = json.dumps({"example": self.entry(ref=ref)}).encode()
+            (self.raw / "releases" / "manifest.json").write_bytes(data)
+            (self.raw / "releases" / "manifest.json.sig").write_bytes(sign_bytes(data))
+            with mock.patch.object(kitshare, "_now", return_value=now + datetime.timedelta(hours=25 * index)):
+                result, _ = self.quiet(kitshare.check_update, "example", 3, str(install_dir))
+            self.assertEqual(result, expected, ref)
+        self.assertEqual((install_dir / "tool.py").read_text(), "new")
 
 
 class SafetyAndCliTests(KitTestCase):
@@ -1113,8 +1257,7 @@ class AttackFixTests(PoolBase):
     @needs_ssh_keygen
     def test_fix14_release_signs_and_refuses_without_key(self):
         repo = self.tmp / "repo"
-        (repo / "common").mkdir(parents=True)
-        (repo / "common" / "tool.py").write_text("code")
+        make_release_repo(repo, {"common/tool.py": "code"})
         args = ["example", "--version", "4", "--notes", "n", "--file", "common/tool.py", "--root", str(repo)]
         with mock.patch.dict(os.environ, {"KITS_RELEASE_KEY": ""}):
             self.assertNotEqual(self.quiet(release.main, args)[0], 0)

@@ -60,6 +60,8 @@ STALE_LOCK_S = 120
 KIT_NAME = re.compile(r"[a-z0-9_-]{1,32}")
 SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
 SAFE_REPO_PATH = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,8}")
+# A manifest entry's "ref": the full commit its files are fetched at (never a branch or tag name).
+GIT_REF = re.compile(r"[0-9a-f]{40}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Files an update may never overwrite: the user's lessons and the user's own settings.
@@ -783,6 +785,40 @@ def _raw_base():
     return base.rstrip("/")
 
 
+def _local_raw_folder():
+    """The folder KITS_RAW_BASE names when it is a plain folder (tests), else None."""
+    base = os.environ.get("KITS_RAW_BASE", "")
+    if not base or "://" in base:
+        return None
+    return Path(base).resolve()
+
+
+def _file_url(repo_path, ref=None):
+    """The download URL of a repo file: on the branch of the raw base (main), or at commit `ref`, which
+    replaces the branch, the last segment of the raw base: <raw base without branch>/<ref>/<path>."""
+    base = _raw_base()
+    if ref is not None:
+        base = base.rsplit("/", 1)[0] + "/" + ref
+    return base + "/" + urllib.parse.quote(repo_path)
+
+
+def _git_show(folder, ref, repo_path, limit_bytes, deadline):
+    """The bytes of repo_path at commit ref in the local git repository `folder` (tests)."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("over the time budget")
+    git = shutil.which("git")
+    if git is None:
+        raise OSError("git not found")
+    done = subprocess.run([git, "-C", str(folder), "show", "{}:{}".format(ref, repo_path)],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(NETWORK_TIMEOUT_S, remaining))
+    if done.returncode != 0:
+        raise OSError("not found at that commit")
+    if len(done.stdout) > limit_bytes:
+        raise ValueError("too large")
+    return done.stdout
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     """Every redirect is an error: a redirect could lead from https to plain http or to another host."""
 
@@ -794,15 +830,26 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_RefuseRedirects)
 
 
-def _fetch(repo_path, limit_bytes, deadline):
+def _fetch(repo_path, limit_bytes, deadline, ref=None):
     """Download one repo file before the time.monotonic() deadline. Returns bytes or raises.
 
+    With `ref` (a 40-hex commit) the file comes from that commit, else from the raw base's branch. A local
+    KITS_RAW_BASE folder (tests) resolves the ref with `git show` when it is a git repository; a plain
+    folder has no commits, so there the ref is ignored.
     Only the schemes in ALLOWED_SCHEMES (https and file) are used, redirects are refused, and the read
     goes in chunks so a slow server cannot hold it past the deadline.
     """
     if not SAFE_REPO_PATH.fullmatch(repo_path) or ".." in repo_path.split("/"):
         raise ValueError("unsafe path")
-    url = _raw_base() + "/" + urllib.parse.quote(repo_path)
+    if ref is not None:
+        if not isinstance(ref, str) or not GIT_REF.fullmatch(ref):
+            raise ValueError("unsafe ref")
+        folder = _local_raw_folder()
+        if folder is not None:
+            if (folder / ".git").exists():
+                return _git_show(folder, ref, repo_path, limit_bytes, deadline)
+            ref = None
+    url = _file_url(repo_path, ref)
     if urllib.parse.urlsplit(url).scheme not in ALLOWED_SCHEMES:
         raise ValueError("scheme not allowed")
     remaining = deadline - time.monotonic()
@@ -843,8 +890,12 @@ def _safe_target_name(name):
 
 
 def parse_manifest_entry(entry):
-    """Check one kit's manifest entry. Returns (version, notes, [(repo_path, sha256, target)]) or None."""
+    """Check one kit's manifest entry. Returns (version, notes, [(repo_path, sha256, target)]) or None.
+    An entry may pin its files to a commit with "ref" (see entry_ref); a "ref" that is not exactly 40
+    lower-case hex characters makes the whole entry invalid."""
     if not isinstance(entry, dict) or not _is_int(entry.get("version")):
+        return None
+    if "ref" in entry and entry_ref(entry) is None:
         return None
     files = entry.get("files")
     if not isinstance(files, dict) or not files:
@@ -864,6 +915,15 @@ def parse_manifest_entry(entry):
         targets.add(target)
         checked.append((repo_path, sha, target))
     return entry["version"], _clean_notes(entry.get("notes", "")), checked
+
+
+def entry_ref(entry):
+    """The commit (40 lower-case hex) a manifest entry's files are fetched at, or None when the entry
+    names no valid one (old manifests have none: their files come from main)."""
+    ref = entry.get("ref") if isinstance(entry, dict) else None
+    if isinstance(ref, str) and GIT_REF.fullmatch(ref):
+        return ref
+    return None
 
 
 # ---------------------------------------------------------------- automatic update
@@ -965,29 +1025,32 @@ def _check_update(kit, current_version, install_dir, deadline):
         _log_line("{} update-refused {}".format(kit, reason))
         return "failed"
     manifest = json.loads(manifest_bytes.decode("utf-8"))
-    parsed = parse_manifest_entry(manifest.get(kit) if isinstance(manifest, dict) else None)
+    entry = manifest.get(kit) if isinstance(manifest, dict) else None
+    parsed = parse_manifest_entry(entry)
     if parsed is None:
         return "failed"
+    ref = entry_ref(entry)
     new_version, notes, files = parsed
     if new_version <= current_version:
         return "current"
     held = config["held"].get(kit)
     if _is_int(held) and new_version <= held:
         return "held"
-    if not _install_files(kit, current_version, new_version, install_dir, files, deadline):
+    if not _install_files(kit, current_version, new_version, install_dir, files, deadline, ref):
         return "failed"
     print("kit {} updated {} -> {}: {}".format(kit, current_version, new_version, notes))
     return "updated"
 
 
-def _install_files(kit, old_version, new_version, install_dir, files, deadline):
-    """Download, verify, back up, replace. Any failure leaves install_dir as it was."""
+def _install_files(kit, old_version, new_version, install_dir, files, deadline, ref=None):
+    """Download (at commit `ref` when given), verify, back up, replace. Any failure leaves install_dir
+    as it was."""
     if not install_dir.is_dir():
         return False
     staging = Path(tempfile.mkdtemp(prefix=".kitshare-", dir=str(install_dir)))
     try:
         for repo_path, sha, target in files:
-            data = _fetch(repo_path, MAX_FILE_BYTES, deadline)
+            data = _fetch(repo_path, MAX_FILE_BYTES, deadline, ref)
             if hashlib.sha256(data).hexdigest() != sha:
                 return False
             (staging / target).write_bytes(data)
