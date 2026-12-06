@@ -98,13 +98,19 @@ be turned into http or another host), uses only https (or file:// in tests), has
 wall-clock deadline (chunked read checked against `time.monotonic`), and the whole check has a budget of
 8 s: over budget means no change, silently.
 1. GET `https://raw.githubusercontent.com/Ferdous123/claude-code-kits/main/releases/manifest.json`:
-   `{"<kit>": {"version": int, "notes": "<one line>", "history": [int, ...], "files": {"<repo path>": {"sha256": "...", "to": "<name in install dir>"}}}}`.
+   `{"<kit>": {"version": int, "notes": "<one line>", "history": [int, ...], "ref": "<40-hex commit>", "files": {"<repo path>": {"sha256": "...", "to": "<name in install dir>"}}}}`.
+   `ref` pins the kit's files to the commit it was released from, so changing a shared file (for example
+   `common/schema.json`) for one kit never breaks the hashes of another kit. It must be exactly 40 lower-case
+   hex characters; anything else makes the entry invalid and the update is refused. An entry without `ref`
+   (an old manifest) still downloads its files from `main`. The manifest and its signature always come from `main`.
 2. GET `releases/manifest.json.sig` and verify it with `ssh-keygen -Y verify -n kits-release` against the
    public key(s) in the constant `RELEASE_SIGNERS` in `kitshare.py` (empty in the source; the owner's key is
    added at release time). Fail closed: no signers, `ssh-keygen` missing, no signature or a bad one → no
    update and one quiet line in `sent.log` (`<kit> update-refused <reason>`). Tests inject signers through
    env `KITS_TEST_SIGNERS`, honoured only when `KITS_TEST=1`.
-3. If `version` is newer and `auto_update` is true: download every file to a temp dir, verify each sha256,
+3. If `version` is newer and `auto_update` is true: download every file to a temp dir (from
+   `https://raw.githubusercontent.com/Ferdous123/claude-code-kits/<ref>/<repo path>` when the entry has a
+   `ref`, else from `main`), verify each sha256,
    copy the current files to `backup/<kit>-<old version>/`, replace atomically (write temp, `os.replace`).
    Any failure → nothing changes. Prints one line: `kit <name> updated <old> -> <new>: <notes>`.
 4. Also GET `pool/tuning.json` → `~/.claude/kits/tuning.json` (no signature needed: numbers, clamped). Kits read
@@ -115,10 +121,15 @@ wall-clock deadline (chunked read checked against `time.monotonic`), and the who
 6. Never touched by an update: anything in a project, `LEARNED.md` files, `config.json`.
 `kitshare.py rollback <kit>` restores the newest backup. `kitshare.py status` prints config, outbox size,
 last check, versions.
-`common/release.py` (owner side) writes `releases/manifest.json` from the files in the repo (sha256 of each),
-keeps each kit's `history` of released versions, and signs it into `releases/manifest.json.sig` with
-`ssh-keygen -Y sign -n kits-release -f <key>` (key from `--key` or env `KITS_RELEASE_KEY`; without a key it
-writes nothing).
+`common/release.py` (owner side) writes `releases/manifest.json` from the files at the HEAD commit (sha256 of
+each, `git show <ref>:<path>`), records that commit as the kit's `ref`, keeps each kit's `history` of released
+versions, and signs it into `releases/manifest.json.sig` with `ssh-keygen -Y sign -n kits-release -f <key>`
+(key from `--key` or env `KITS_RELEASE_KEY`; without a key it writes nothing). It refuses while a listed file
+has uncommitted changes, or while HEAD is on no remote branch (`git branch -r --contains HEAD` empty: push
+first), since clients could not fetch that commit. `release.py --check` verifies each kit's files at that kit's
+own `ref` (`git show <ref>:<path>`), not the working tree; an old entry without `ref` is checked against the
+working tree. Tests: with `KITS_RAW_BASE` set to a local folder, a `ref` is resolved with `git show` in that
+folder when it is a git repository, and ignored when it is a plain folder.
 
 ## 7. Local learning loop (per user)
 

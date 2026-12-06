@@ -28,7 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = 2
+VERSION = 3
 KIT = "orchestrate"
 HERE = Path(__file__).resolve().parent
 
@@ -52,6 +52,7 @@ DEFAULTS = {
     "clean_globs": [],
     "worktree_dir": "",
     "ask_timeout_s": 600,
+    "away_minutes": 120,
 }
 
 # Hard limits: no config file, learned setting or pooled value can move a key outside these.
@@ -67,12 +68,15 @@ HARD_LIMITS = {
     "similarity_threshold": (0.05, 0.95),
     "command_timeout_s": (10, 7200),
     "ask_timeout_s": (5, 640),
+    "away_minutes": (10, 720),
 }
 TUNED_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines")
 INT_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines",
-            "report_max_chars", "cache_minutes", "command_timeout_s", "ask_timeout_s")
+            "report_max_chars", "cache_minutes", "command_timeout_s", "ask_timeout_s",
+            "away_minutes")
 BURST_MAX = 8
 FABLE_TOKEN_MINUTES = 30
+FALLBACK_GRANT_HOURS = 24
 READ_WHOLE_FILE_MAX_CHARS = 8000
 STALE_WORKTREE_DAYS = 7
 LOG_TAIL_LINES = 15
@@ -1552,9 +1556,34 @@ def model_problems(project, path, card, model):
                 name, card["meta"].get("kind", "?")))
         elif not fable_token_fresh(project, state_key(project, path)):
             problems.append("Fable needs the owner's yes: ask, then `orc fable-ok {}`".format(name))
+    if fallback_grant_allows(project, state_key(project, path), model):
+        return problems
     if wanted in MODEL_RANK and MODEL_RANK[model] < MODEL_RANK[wanted]:
         problems.append("model {} is below the card's model {}".format(model, wanted))
     return problems
+
+
+def write_fallback_grant(project, key, model):
+    """When the owner did not answer about Fable, the hook grants `model` (always opus) on the card for
+    24 hours, so the retry it asks for passes the model check although the card names fable."""
+    if model == "fable":
+        raise OrcError("a fallback grant never allows fable")
+    grants = project.load("grants.json", {})
+    expiry = now() + datetime.timedelta(hours=FALLBACK_GRANT_HOURS)
+    grants[key] = {"model": model, "expires": iso(expiry)}
+    project.save("grants.json", grants)
+
+
+def fallback_grant_allows(project, key, model):
+    """True when an unexpired fallback grant on the card allows `model` (never fable)."""
+    if model == "fable":
+        return False
+    grants = project.load("grants.json", {})
+    grant = grants.get(key) if isinstance(grants, dict) else None
+    if not isinstance(grant, dict) or grant.get("model") != model:
+        return False
+    expiry = parse_time(grant.get("expires", ""))
+    return expiry is not None and now() <= expiry
 
 
 def cmd_spawn_check(project, args):
@@ -1562,8 +1591,9 @@ def cmd_spawn_check(project, args):
     if problems:
         for problem in problems:
             print("REFUSE: {}".format(problem))
-        print("(the spawn hook would ask the owner about this; no answer in {} = blocked)".format(
-            wait_text(ask_timeout_s(project))))
+        print("(the spawn hook would ask the owner about a Fable or model problem, and take a safe "
+              "fallback after {} without an answer; a lint problem is denied at once)".format(
+                  wait_text(ask_timeout_s(project))))
         return 1
     model = normalize_model(args.model)
     if model == "fable":
@@ -1582,15 +1612,32 @@ def _numbered_rows(path, prefix):
     return re.findall(r"^- " + prefix + r"(\d+)\b.*$", text, flags=re.M)
 
 
-def cmd_decide(project, args):
+def append_decision(project, text):
+    """Append one numbered row to .orc/decisions.md; returns its number."""
     path = project.path("decisions.md")
     number = len(_numbered_rows(path, "D")) + 1
     if not path.exists():
         project.ensure_state()
         append_line(path, "# Decisions")
-    text = " ".join(args.text.split())
+    text = " ".join(text.split())
     append_line(path, "- D{} ({}): {}".format(number, now().date().isoformat(), text))
     project.event("decide", n=number)
+    return number
+
+
+def decision_rows(project, numbers):
+    """The decisions.md rows with these numbers, in file order."""
+    wanted = {"D{}".format(number) for number in numbers}
+    try:
+        lines = project.path("decisions.md").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [line for line in lines
+            if line.startswith("- D") and line[2:].split(" ", 1)[0] in wanted]
+
+
+def cmd_decide(project, args):
+    number = append_decision(project, args.text)
     print("D{} recorded".format(number))
     return 0
 
@@ -2306,6 +2353,7 @@ def cmd_doctor(project, args):
             flagged += 1
             print("agent {} still running on {} since {}".format(agent["name"], agent.get("card"),
                                                                  agent.get("started")))
+    print(away_line(project))
     print(_usage_gate_line())
     print(_kitshare_line())
     active = sum(1 for path in learned_paths(project) for row in read_learned(path)
@@ -2350,7 +2398,7 @@ METRIC_COLUMNS = (
     "min_free_gb", "tokens_haiku", "tokens_sonnet", "tokens_opus", "tokens_fable", "minutes",
     "fable_asks", "fable_ok", "backlog_adds", "decisions", "max_parallel", "slice_max_tasks",
     "reuse_limit_tokens", "report_max_lines", "cardless_spawns",
-    "hook_asks", "hook_allowed", "hook_blocked", "hook_timeouts",
+    "hook_asks", "hook_allowed", "hook_blocked", "hook_timeouts", "hook_fallbacks", "away_skips",
 )
 MODELS = ("haiku", "sonnet", "opus", "fable")
 LESSON_TAGS = ("touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none")
@@ -2373,7 +2421,9 @@ def session_metrics(project, events):
     row["hook_asks"] = _count(events, "hook_ask")
     row["hook_allowed"] = _count(events, "hook_ask", outcome="allow")
     row["hook_blocked"] = _count(events, "hook_ask", outcome="block")
-    row["hook_timeouts"] = _count(events, "hook_ask", outcome="timeout")
+    row["hook_timeouts"] = _count(events, "hook_ask", why="timeout")
+    row["hook_fallbacks"] = _count(events, "hook_ask", outcome="fallback")
+    row["away_skips"] = _count(events, "hook_ask", why="away")
     started = {}
     for e in events:
         if e.get("e") == "agent_start":
@@ -2488,8 +2538,23 @@ def cmd_close(project, args):
           "reused {reused}, fresh {fresh}, fix rounds {fix_rounds}, escalations {escalations}, "
           "scope fails {scope_fails}, red/green {rg_red}/{rg_stayed_green}, peak {parallel_peak}, "
           "min free {min_free_gb} GB".format(**row))
+    for line in owner_lines(project, events):
+        print(line)
     print(share_row(project, row))
     return 0
+
+
+def owner_lines(project, events):
+    """Decisions taken on the owner's behalf and spawns the owner blocked this session, under a line
+    FOR THE OWNER: (nothing when there are none)."""
+    asks = [e for e in events if e.get("e") == "hook_ask"]
+    numbers = [e["decision"] for e in asks if e.get("outcome") == "fallback" and e.get("decision")]
+    lines = decision_rows(project, numbers)
+    for e in asks:
+        if e.get("outcome") == "block":
+            lines.append("- blocked by the owner: {} spawn on {} (not retried)".format(
+                e.get("case", "?"), ", ".join(e.get("cards") or []) or "no card"))
+    return ["FOR THE OWNER:"] + lines if lines else []
 
 
 # ---------------------------------------------------------------- learn
@@ -2641,29 +2706,29 @@ def prompt_cards(project, prompt):
 
 
 def hook_problem(project, prompt, model):
-    """(case, reason, cards) when the owner must be asked about a spawn; None when it may go ahead.
+    """(case, problems, cards, card_model) when a spawn breaks a card rule; None when it may go ahead.
     A spawn that names no card is allowed (lookups and read-only agents need none) and only counted.
     The cases: "fable" (Fable without a fresh owner's yes, or on a card that is not ui_design),
-    "lint" (a named card fails lint or was edited since its lint) and "model" (a model below the
-    card's model)."""
+    "lint" (a named card fails lint or was edited since its lint: every problem is listed) and
+    "model" (a model below the card's; card_model is the model the card names)."""
     wanted = normalize_model(model)
     cards = prompt_cards(project, prompt or "")
     if not cards:
         if wanted == "fable":
-            return ("fable", "Fable needs the owner's yes for one card: ask, `orc fable-ok <card>`, "
-                    "name the card", [])
+            return ("fable", ["Fable needs the owner's yes for one card: ask, `orc fable-ok <card>`, "
+                              "name the card"], [], "")
         project.event("cardless_spawn", model=wanted if wanted in MODEL_RANK else "")
         return None
     for path in cards:
         lint, card, _text = lint_problems(project, path)
         if lint:
-            return ("lint", "card {} fails lint: {}".format(card_key(path), lint[0]), cards)
+            return ("lint", ["card {} fails lint:".format(card_key(path))] + lint, cards, "")
         if not lint_is_fresh(project, path):
-            return ("lint", stale_lint_problem(path), cards)
+            return ("lint", [stale_lint_problem(path)], cards, "")
         if wanted in MODEL_RANK:
             found = model_problems(project, path, card, wanted)
             if found:
-                return ("fable" if wanted == "fable" else "model", found[0], cards)
+                return ("fable" if wanted == "fable" else "model", found[:1], cards, card_model(card))
     if wanted == "fable":
         for path in cards:
             consume_fable_token(project, state_key(project, path))
@@ -2672,6 +2737,8 @@ def hook_problem(project, prompt, model):
 
 # ---------------------------------------------------------------- asking the owner
 
+# What the dialog returns. The hook turns timeout, unavailable and away mode into "fallback":
+# only an explicit Block is a hard no.
 ASK_OUTCOMES = ("allow", "block", "timeout", "unavailable")
 
 # The question and the time limit reach AppleScript as `argv`, never inside the script text.
@@ -2769,17 +2836,101 @@ def _ask_windows(question, timeout_s):
     return {"6": "allow", "7": "block", "-1": "timeout"}.get(result.stdout.strip(), "unavailable")
 
 
-def record_hook_ask(project, case, outcome, cards):
-    """Count the ask in the metrics and log it in .orc/hook.log (time, case, outcome; no prompt text).
+# ---------------------------------------------------------------- away mode
+
+def away_until(project):
+    """The end of away mode, or None when it is off (no file, unreadable, or already over)."""
+    state = project.load("away.json", {})
+    until = parse_time(state.get("until", "")) if isinstance(state, dict) else None
+    if until is None or now() >= until:
+        return None
+    return until
+
+
+def set_away(project, minutes, why):
+    until = now() + datetime.timedelta(minutes=clamp("away_minutes", minutes))
+    project.save("away.json", {"until": iso(until), "why": why})
+    return until
+
+
+def clear_away(project):
+    try:
+        project.path("away.json").unlink()
+    except OSError:
+        pass
+
+
+def away_line(project):
+    until = away_until(project)
+    if until is None:
+        return "away mode: off"
+    return "away mode: on until {} (asks skip the dialog and take the fallback; `orc here` ends it)".format(
+        iso(until))
+
+
+def cmd_away(project, args):
+    minutes = args.minutes if args.minutes is not None else project.setting("away_minutes")
+    set_away(project, minutes, "manual")
+    print(away_line(project))
+    return 0
+
+
+def cmd_here(project, args):
+    clear_away(project)
+    print(away_line(project))
+    return 0
+
+
+# ---------------------------------------------------------------- the spawn hook
+
+LINT_FIX = "fix the card, run `orc lint`, spawn again"
+BLOCKED = "owner blocked this spawn: do not retry it; continue with the other slices; list it in the close report"
+FALLBACK_NOTE = "on the owner's behalf (no answer)"
+
+
+def fallback_text(case, card_tier):
+    """What the session must do when the owner did not answer, for the dialog and the deny reason."""
+    if case == "fable":
+        return "Owner did not answer: use opus for this design card now."
+    return "Owner did not answer. Spawn again with the card's model: {}.".format(card_tier)
+
+
+def apply_fallback(project, case, cards, card_tier, model):
+    """Record the fallback taken on the owner's behalf and grant what makes the retry pass.
+    Returns the decision number."""
+    names = ", ".join(card_key(path) for path in cards) or "no card"
+    if case == "fable":
+        for path in cards:
+            write_fallback_grant(project, state_key(project, path), "opus")
+        done = "Fable denied; use opus (opus granted on the card for {} h)".format(FALLBACK_GRANT_HOURS) \
+            if cards else "Fable denied; use opus"
+    else:
+        done = "{} denied; spawn again with the card's model {}".format(model or "the model", card_tier)
+    return append_decision(project, "{}: {} spawn on {}: {}".format(FALLBACK_NOTE, case, names, done))
+
+
+def why_text(why, timeout_s, project):
+    if why == "timeout":
+        return "no answer in {}".format(wait_text(timeout_s))
+    if why == "away":
+        until = away_until(project)
+        return "owner away until {}".format(iso(until)) if until else "owner away"
+    return "no dialog could be shown"
+
+
+def record_hook_ask(project, case, outcome, why, cards, decision=None):
+    """Count the ask in the metrics and log it in .orc/hook.log (time, case, outcome, why; no prompt
+    text). `outcome` is allow, block or fallback; `why` is the dialog's answer or "away".
     For Fable an Allow is the owner's yes: the same effect as a used `fable-ok` token."""
-    project.event("hook_ask", case=case, outcome=outcome)
-    append_line(project.path("hook.log"), "{}\t{}\t{}".format(iso(now()), case, outcome))
-    if case != "fable" or outcome == "unavailable":
+    project.event("hook_ask", case=case, outcome=outcome, why=why,
+                  cards=[card_key(path) for path in cards], decision=decision)
+    append_line(project.path("hook.log"), "{}\t{}\t{}\t{}".format(iso(now()), case, outcome, why))
+    if case != "fable" or why not in ("allow", "block", "timeout"):
         return
     keys = [state_key(project, path) for path in cards] or [""]
     for key in keys:
-        project.event("fable", card=key, approved=outcome == "allow")
-        if outcome == "allow":
+        project.event("fable", card=key, approved=why == "allow")
+        if why == "allow":
             consume_fable_token(project, key)
 
 
@@ -2790,9 +2941,13 @@ def hook_decision(decision, reason):
 
 
 def cmd_hook_spawn(project_unused, args):
-    """PreToolUse hook for Agent/Task. Never blocks outright: when a spawn breaks a rule it asks the
-    owner (Allow, Block, or no answer in the time limit = Block). Fails OPEN: any error, or no .orc/,
-    allows the spawn."""
+    """PreToolUse hook for Agent/Task. An unanswered question never stops the work:
+    - a card failing lint (or edited since its lint) is denied at once with every problem: no dialog;
+    - Fable without a yes, or a model below the card's: the owner gets a dialog (Allow / Block),
+      unless away mode is on. Allow lets the spawn go; Block denies it for good; no answer, no dialog
+      or away mode takes a safe fallback (opus instead of Fable, or the card's own model), records it
+      in .orc/decisions.md, and denies with the exact retry. One timeout starts away mode.
+    Fails OPEN: any error, or no .orc/, allows the spawn."""
     try:
         data = json.loads(sys.stdin.read() or "{}")
         if data.get("tool_name") not in ("Agent", "Task"):
@@ -2802,23 +2957,35 @@ def cmd_hook_spawn(project_unused, args):
         if not (root / ".orc").is_dir():
             return 0
         project = Project(root)
-        found = hook_problem(project, tool_input.get("prompt", ""), tool_input.get("model", ""))
+        model = normalize_model(tool_input.get("model", ""))
+        found = hook_problem(project, tool_input.get("prompt", ""), model)
         if found is None:
             return 0
-        case, reason, cards = found
+        case, problems, cards, card_tier = found
+        if case == "lint":
+            print(hook_decision("deny", "\n".join(problems + [LINT_FIX])))
+            return 0
+        reason = problems[0]
         timeout_s = ask_timeout_s(project)
-        outcome = ask_owner("Spawn breaks a card rule: {}. Allow it? (no answer in {} = Block)".format(
-            reason, wait_text(timeout_s)), timeout_s)
-        record_hook_ask(project, case, outcome, cards)
+        if away_until(project) is not None:
+            why = "away"
+        else:
+            why = ask_owner("Spawn breaks a card rule: {}. Allow it? (no answer in {}: {})".format(
+                reason, wait_text(timeout_s), fallback_text(case, card_tier)), timeout_s)
+        outcome = why if why in ("allow", "block") else "fallback"
+        if outcome != "fallback":
+            clear_away(project)
+        elif why == "timeout":
+            set_away(project, project.setting("away_minutes"), "timeout")
+        decision = apply_fallback(project, case, cards, card_tier, model) if outcome == "fallback" else None
+        record_hook_ask(project, case, outcome, why, cards, decision)
         if outcome == "allow":
             return 0
         if outcome == "block":
-            print(hook_decision("deny", "{} (owner blocked)".format(reason)))
-        elif outcome == "timeout":
-            print(hook_decision("deny", "{} (no answer in {}; carry on with other work and do not retry "
-                                        "until the owner answers)".format(reason, wait_text(timeout_s))))
+            print(hook_decision("deny", "{} ({})".format(BLOCKED, reason)))
         else:
-            print(hook_decision("ask", "{} (no dialog could be shown: your answer decides)".format(reason)))
+            print(hook_decision("deny", "{} ({}; {}; recorded as D{})".format(
+                fallback_text(case, card_tier), reason, why_text(why, timeout_s, project), decision)))
         return 0
     except Exception:
         return 0
@@ -2904,6 +3071,9 @@ def build_parser():
     add("close", "write this session's metrics row and share the numbers if set up")
     learn = add("learn", "adjust local settings and add LEARNED rows from the last metrics rows")
     learn.add_argument("--dry-run", action="store_true")
+    away = add("away", "away mode: spawn asks skip the dialog and take the safe fallback")
+    away.add_argument("minutes", nargs="?", type=int, help="how long (default away_minutes, 10..720)")
+    add("here", "end away mode: spawn asks show the dialog again")
     add("hook-spawn", "PreToolUse hook for Agent/Task spawns (reads hook JSON on stdin; fails open)")
     add("version", "print the kit version")
     return parser, sub
@@ -2928,6 +3098,8 @@ COMMANDS = {
     "doctor": cmd_doctor,
     "close": cmd_close,
     "learn": cmd_learn,
+    "away": cmd_away,
+    "here": cmd_here,
 }
 
 # Commands that must print nothing but their own result (hooks, checks other tools parse).

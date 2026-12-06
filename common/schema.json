@@ -65,6 +65,8 @@
         "hook_allowed": {"type": "int", "min": 0, "max": 10000},
         "hook_blocked": {"type": "int", "min": 0, "max": 10000},
         "hook_timeouts": {"type": "int", "min": 0, "max": 10000},
+        "hook_fallbacks": {"type": "int", "min": 0, "max": 10000},
+        "away_skips": {"type": "int", "min": 0, "max": 10000},
         "lesson_tag": {"type": "enum", "values": ["touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none"]},
         "lesson_count": {"type": "int", "min": 0, "max": 1000}
       },

@@ -3,11 +3,13 @@
 
   release.py <kit> --version N --notes "one line" --file common/kitshare.py=kitshare.py [--file ...]
              [--key <private key path>]   (or env KITS_RELEASE_KEY)
-  release.py --check        (every manifest hash matches the file in the repo)
+  release.py --check        (every manifest hash matches the file at that kit's own commit)
 
 Each --file is a repo path, optionally `=name` for the file name in the install folder (default: the
 repo file's own name). The manifest entry for the kit is replaced (its "history" of released versions is
-kept); other kits are kept. The manifest is signed with `ssh-keygen -Y sign -n kits-release` into
+kept); other kits are kept. The entry records "ref", the HEAD commit, and clients download its files at
+that commit, so a later change to a shared file never breaks another kit's hashes. Release refuses while
+a listed file has uncommitted changes or HEAD is not on a remote branch (push first). The manifest is signed with `ssh-keygen -Y sign -n kits-release` into
 releases/manifest.json.sig; clients install nothing without a valid signature.
 """
 import argparse
@@ -27,6 +29,7 @@ MANIFEST = Path("releases") / "manifest.json"
 SIGNATURE = Path("releases") / "manifest.json.sig"
 MAX_HISTORY = 100
 SIGN_TIMEOUT_S = 300
+GIT_TIMEOUT_S = 60
 
 
 class ReleaseError(Exception):
@@ -58,6 +61,51 @@ def _repo_file(root, repo_path):
     return path
 
 
+def _git(root, args, text=True):
+    """(exit code, stdout) of git in root; stdout is bytes when text is False."""
+    git = shutil.which("git")
+    if git is None:
+        raise ReleaseError("git not found; releases are made from a clone of the kits repo")
+    try:
+        done = subprocess.run([git, "-C", str(root)] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ReleaseError("git failed: " + str(error))
+    out = done.stdout.decode("utf-8", errors="replace").strip() if text else done.stdout
+    return done.returncode, out
+
+
+def head_commit(root):
+    """The 40-hex HEAD commit of the repo at root (root must be the top of a git repository)."""
+    code, top = _git(root, ["rev-parse", "--show-toplevel"])
+    if code != 0 or Path(top).resolve() != Path(root).resolve():
+        raise ReleaseError("{} is not the top of a git repository: release from a clone".format(root))
+    code, ref = _git(root, ["rev-parse", "HEAD"])
+    if code != 0 or not kitshare.GIT_REF.fullmatch(ref):
+        raise ReleaseError("no HEAD commit")
+    return ref
+
+
+def refuse_unreleasable(root, repo_paths):
+    """Refuse while a listed file has uncommitted changes or HEAD is not on a remote branch."""
+    code, status = _git(root, ["status", "--porcelain", "--"] + list(repo_paths))
+    if code != 0 or status:
+        raise ReleaseError("uncommitted changes in the listed files: commit and push first\n" + status)
+    code, branches = _git(root, ["branch", "-r", "--contains", "HEAD"])
+    if code != 0 or not branches:
+        raise ReleaseError("HEAD is not on any remote branch: push first")
+
+
+def file_at_ref(root, ref, repo_path):
+    """The bytes of repo_path at commit ref (`git show <ref>:<path>`)."""
+    if not kitshare.SAFE_REPO_PATH.fullmatch(repo_path) or ".." in repo_path.split("/"):
+        raise ReleaseError("unsafe repo path: " + repo_path)
+    code, data = _git(root, ["show", "{}:{}".format(ref, repo_path)], text=False)
+    if code != 0:
+        raise ReleaseError("{} not found at commit {}".format(repo_path, ref))
+    return data
+
+
 def _parse_file_spec(spec):
     repo_path, _, target = spec.partition("=")
     target = target or repo_path.rsplit("/", 1)[-1]
@@ -66,15 +114,24 @@ def _parse_file_spec(spec):
     return repo_path, target
 
 
-def build_entry(root, version, notes, file_specs):
+def build_entry(root, version, notes, file_specs, ref=None):
+    """The manifest entry for the given files. With `ref` (a commit) the hashes are of the files at that
+    commit and the entry records it; without, of the files in the working tree."""
     if "\n" in notes or "\r" in notes or kitshare._clean_notes(notes) != notes:
         raise ReleaseError("notes must be one printable line of at most {} characters".format(
             kitshare.MAX_NOTES_CHARS))
     files = {}
     for spec in file_specs:
         repo_path, target = _parse_file_spec(spec)
-        files[repo_path] = {"sha256": _sha256_file(_repo_file(root, repo_path)), "to": target}
+        if ref is None:
+            sha = _sha256_file(_repo_file(root, repo_path))
+        else:
+            _repo_file(root, repo_path)
+            sha = hashlib.sha256(file_at_ref(root, ref, repo_path)).hexdigest()
+        files[repo_path] = {"sha256": sha, "to": target}
     entry = {"version": version, "notes": notes, "files": files}
+    if ref is not None:
+        entry["ref"] = ref
     if kitshare.parse_manifest_entry(entry) is None:
         raise ReleaseError("entry rejected by the client's own checks (duplicate or protected names?)")
     return entry
@@ -113,7 +170,9 @@ def release(root, kit, version, notes, file_specs, key_path):
     history = old.get("history") if isinstance(old.get("history"), list) else []
     if not history and kitshare._is_int(current):
         history = [current]
-    entry = build_entry(root, version, notes, file_specs)
+    ref = head_commit(root)
+    refuse_unreleasable(root, [_parse_file_spec(spec)[0] for spec in file_specs])
+    entry = build_entry(root, version, notes, file_specs, ref=ref)
     entry["history"] = ([v for v in history if kitshare._is_int(v)] + [version])[-MAX_HISTORY:]
     manifest[kit] = entry
     data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -126,21 +185,28 @@ def release(root, kit, version, notes, file_specs, key_path):
 
 
 def check(root):
-    """List every problem; exit code 1 if any manifest hash differs from the repo file."""
+    """List every problem; exit code 1 if any manifest hash differs from the file at that kit's own
+    commit ("ref"), or in the working tree for an old entry without one."""
     problems = []
     for kit, entry in sorted(_load_manifest(root).items()):
         parsed = kitshare.parse_manifest_entry(entry)
         if parsed is None:
             problems.append("{}: entry not valid".format(kit))
             continue
+        ref = kitshare.entry_ref(entry)
         for repo_path, sha, _ in parsed[2]:
             try:
-                actual = _sha256_file(_repo_file(root, repo_path))
+                if ref is None:
+                    actual = _sha256_file(_repo_file(root, repo_path))
+                else:
+                    actual = hashlib.sha256(file_at_ref(root, ref, repo_path)).hexdigest()
             except ReleaseError as error:
                 problems.append("{}: {}".format(kit, error))
                 continue
-            if actual != sha:
+            if actual != sha and ref is None:
                 problems.append("{}: {} changed since release".format(kit, repo_path))
+            elif actual != sha:
+                problems.append("{}: {} does not match its hash at commit {}".format(kit, repo_path, ref[:12]))
     for problem in problems:
         print(problem)
     if not problems:

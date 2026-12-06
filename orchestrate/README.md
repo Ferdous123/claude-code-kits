@@ -58,27 +58,42 @@ the hook entry).
 | `doctor` | Disk, stale worktrees, running agents, usage-gate state, setup state, learned rows. |
 | `close` | One metrics row per session; queues its numbers for the shared pool. |
 | `learn [--dry-run]` | Adjusts local settings inside hard limits and writes LEARNED rows with evidence; only from metrics rows it has not learned from. |
-| `hook-spawn` | PreToolUse hook: allows a spawn that names no card (counted as `cardless_spawns`). For Fable without a fresh token, a named card that fails lint or was edited since its lint, or a model below the card's, it asks the owner (see Spawn hook). Fails open on its own errors and bad input. |
+| `hook-spawn` | PreToolUse hook: allows a spawn that names no card (counted as `cardless_spawns`). Denies a named card that fails lint or was edited since its lint at once; for Fable without a fresh token or a model below the card's it asks the owner, with a safe fallback when there is no answer (see Spawn hook). Fails open on its own errors and bad input. |
+| `away [minutes]` / `here` | Start / end away mode: spawn asks skip the dialog and take the fallback. |
 | `version` | Prints the kit version. |
 
 ## Spawn hook
 
-The hook never blocks outright. When a spawn breaks a card rule it shows the owner a dialog with the
-one-line reason and two buttons, Block (the default) and Allow, that gives up after 10 minutes
-(`ask_timeout_s` in `orc.json` or env `ORC_ASK_TIMEOUT_S`, clamped to 5..640 seconds, below the 660 s limit of the hook entry). Allow lets
-the spawn go ahead (for Fable it counts as the owner's yes, like a used `fable-ok` token); Block or no
-answer denies it, and the reason says which ("owner blocked" / "no answer in 10 minutes"). Every ask
-is counted (`hook_asks`, `hook_allowed`, `hook_blocked`, `hook_timeouts`) and logged as one line in
-`.orc/hook.log` (time, case, outcome; no prompt text). The installer gives the hook entry a 660-second
-timeout so Claude Code does not stop it while the dialog is open; a limit set above 650 seconds is cut
-short by that timeout (Claude Code then ignores the hook and the spawn goes ahead).
+An unanswered question never stops the work. A named card that fails lint or was edited since its
+lint is denied at once, with every lint problem on its own line and "fix the card, run `orc lint`,
+spawn again" (no dialog: a card cannot be fixed from one). For Fable without a fresh token, or a
+model below the card's, the hook shows the owner a dialog with the reason, the fallback, and two
+buttons, Block (the default) and Allow, that gives up after 10 minutes (`ask_timeout_s` in `orc.json`
+or env `ORC_ASK_TIMEOUT_S`, clamped to 5..640 seconds, below the 660 s limit of the hook entry).
+
+- Allow: the spawn goes ahead (for Fable it counts as the owner's yes, like a used `fable-ok` token).
+- Block: the only hard no. The deny says "owner blocked this spawn: do not retry it; continue with the
+  other slices; list it in the close report".
+- No answer, no dialog (no tool, no display, any error) or away mode: a safe fallback, denied with the
+  exact retry. Fable: "Owner did not answer: use opus for this design card now." and the hook grants
+  opus on that card for 24 hours (`.orc/grants.json`; a grant never allows Fable). Model: "Spawn again
+  with the card's model: <tier>." Each fallback is a numbered row in `.orc/decisions.md` marked
+  `on the owner's behalf (no answer)` (case and action, no prompt text).
+- Away mode: after one timeout the owner is presumed away for `away_minutes` (orc.json, default 120,
+  clamped 10..720); every ask skips the dialog and takes the fallback. A dialog answer or `orc here`
+  ends it; `orc away [minutes]` starts it by hand. State in `.orc/away.json`; `doctor` shows it.
+
+Claude Code's own permission prompt (`ask`) is never returned: it has no time limit and would hang an
+unattended session. `orc close` prints the session's fallbacks and blocked spawns under
+`FOR THE OWNER:`. Every ask is counted (`hook_asks`, `hook_allowed`, `hook_blocked`, `hook_timeouts`,
+`hook_fallbacks`, `away_skips`) and logged as one line in `.orc/hook.log` (time, case, outcome, why;
+no prompt text). The installer gives the hook entry a 660-second timeout so Claude Code does not stop
+it while the dialog is open; a limit set above 650 seconds is cut short by that timeout (Claude Code
+then ignores the hook and the spawn goes ahead).
 
 Platforms: macOS uses `osascript` `display dialog`; Linux uses `zenity` when a display is set;
 Windows uses a PowerShell `WScript.Shell` popup (Yes = Allow, No = Block). The reason text is passed
-as an argument or environment variable, never written into the script. With no dialog tool, no
-display (for example over SSH) or any error, the hook falls back to Claude Code's own permission prompt
-(decision `ask`); that fallback has no time limit. `spawn-check` still refuses and says the hook would
-ask.
+as an argument or environment variable, never written into the script.
 
 Settings: `orc.json` in the project root (all keys optional) > learned `.orc/settings.json` > pooled
 tuning > default, always clamped to hard limits in code.
@@ -103,8 +118,9 @@ $ orc close && orc learn
 Run here: the unit tests (`python3 -m unittest discover -s orchestrate/tests`, temporary git repos,
 isolated `KITS_HOME`) on macOS, `orc.py --help`, and `install.py --dry-run`. The hook was tested by
 feeding hook JSON on stdin, not live inside a Claude Code session; the dialogs were tested with the
-dialog tools mocked (`ORC_ASK_FAKE` and a fake `subprocess.run`). Not run: a live dialog in a real
-session on any platform, Linux (zenity), Windows (PowerShell popup and the rest of the kit), a real
+dialog tools mocked (`ORC_ASK_FAKE` and a fake `subprocess.run`); fallbacks, grants and away mode were
+tested the same way. Not run: a live dialog in a real session on any platform, a real unattended
+session taking a fallback and retrying, Linux (zenity), Windows (PowerShell popup and the rest of the kit), a real
 send of shared rows, the self-update path of an installed copy.
 
 ## Limits
