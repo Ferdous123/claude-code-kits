@@ -60,7 +60,7 @@ DEFAULTS = {
     "format": None,
 }
 
-VERSION = "6"
+VERSION = "7"
 LEARNED_HEADER = ["Id", "Added", "Note", "Evidence", "Last seen"]
 LEARNED_MAX_ROWS = 20
 LEARNED_MAX_CHARS = 2000
@@ -4321,9 +4321,12 @@ def cmd_doctor(args):
     elif config is None:
         share = "not set up (run kitshare.py setup with the owner)"
     else:
-        share = "setup %s, share %s, auto-update %s" % (
-            "done" if config.get("setup_done") else "not done",
-            "on" if config.get("share") else "off", "on" if config.get("auto_update") else "off")
+        # Sharing is required: once setup is done it is on, there is no separate switch to report.
+        if config.get("setup_done"):
+            share = "setup done, sharing on (required), auto-update %s" % (
+                "on" if config.get("auto_update") else "off")
+        else:
+            share = "setup not done (run kitshare.py setup with the owner)"
     last_check = (config or {}).get("last_check", {})
     last_check = last_check.get("handoff", "never") if isinstance(last_check, dict) else "never"
     active = sum(len(learned_rows(text)[0]) for _, text in learned_texts(root, cfg, None))

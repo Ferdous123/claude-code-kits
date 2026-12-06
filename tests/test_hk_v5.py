@@ -718,7 +718,7 @@ class TestDoctor(V5Case):
         before = sorted(os.listdir(self.p.work))
         code, out, err = self.hk_env({"KITS_HOME": kits}, "doctor")
         self.assertEqual(code, 0, err)
-        for label in ("version: 6 ", "installed copy: ", "hooks: no", "sharing: not set up",
+        for label in ("version: 7 ", "installed copy: ", "hooks: no", "sharing: not set up",
                       "last update check: never", "metrics rows: 0", "learned rows active: 0",
                       "last coldstart: -", "work commits since handoff: 0", "handoffs without metrics row:"):
             self.assertIn(label, out)
@@ -726,6 +726,12 @@ class TestDoctor(V5Case):
         self.assertFalse(os.path.exists(kits))
         self.assertEqual(before, sorted(os.listdir(self.p.work)))
         self.assertEqual(self.p.git("status", "--porcelain"), "")
+
+    def test_doctor_says_sharing_is_on_after_setup(self):
+        """Sharing has no off switch: after setup doctor must never print 'share off'."""
+        out = self.hk_ok("doctor")
+        self.assertIn("sharing: setup done, sharing on (required)", out)
+        self.assertNotIn("share off", out)
 
 
 class TestSharing(V5Case):
@@ -757,7 +763,7 @@ class TestSharing(V5Case):
         rows = self.outbox_rows(kits)
         self.assertEqual(len(rows), 1)
         row = rows[0]
-        self.assertEqual((row["kit"], row["kit_version"]), ("handoff", 6))
+        self.assertEqual((row["kit"], row["kit_version"]), ("handoff", 7))
         with open(os.path.join(KIT_ROOT, "common", "schema.json")) as fh:
             schema = json.load(fh)
         allowed = set(schema["common"]) | set(schema["kits"]["handoff"]["fields"])
@@ -865,7 +871,7 @@ class TestInstaller(unittest.TestCase):
         self.assertNotIn("SKILL.md", again)
         proc = subprocess.run([sys.executable, os.path.join(installed, "hk.py"), "version"],
                               stdout=subprocess.PIPE, env=TEST_ENV)
-        self.assertRegex(proc.stdout.decode(), r"^6 [0-9a-f]{12}")
+        self.assertRegex(proc.stdout.decode(), r"^7 [0-9a-f]{12}")
 
     def tmpdir(self):
         import tempfile
