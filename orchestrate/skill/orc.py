@@ -28,7 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 KIT = "orchestrate"
 HERE = Path(__file__).resolve().parent
 
@@ -51,6 +51,7 @@ DEFAULTS = {
     "checks": {"merge": []},
     "clean_globs": [],
     "worktree_dir": "",
+    "ask_timeout_s": 600,
 }
 
 # Hard limits: no config file, learned setting or pooled value can move a key outside these.
@@ -65,10 +66,11 @@ HARD_LIMITS = {
     "disk_warn_gb": (1, 1000),
     "similarity_threshold": (0.05, 0.95),
     "command_timeout_s": (10, 7200),
+    "ask_timeout_s": (5, 1800),
 }
 TUNED_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines")
 INT_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines",
-            "report_max_chars", "cache_minutes", "command_timeout_s")
+            "report_max_chars", "cache_minutes", "command_timeout_s", "ask_timeout_s")
 BURST_MAX = 8
 FABLE_TOKEN_MINUTES = 30
 READ_WHOLE_FILE_MAX_CHARS = 8000
@@ -1560,6 +1562,8 @@ def cmd_spawn_check(project, args):
     if problems:
         for problem in problems:
             print("REFUSE: {}".format(problem))
+        print("(the spawn hook would ask the owner about this; no answer in {} = blocked)".format(
+            wait_text(ask_timeout_s(project))))
         return 1
     model = normalize_model(args.model)
     if model == "fable":
@@ -2346,6 +2350,7 @@ METRIC_COLUMNS = (
     "min_free_gb", "tokens_haiku", "tokens_sonnet", "tokens_opus", "tokens_fable", "minutes",
     "fable_asks", "fable_ok", "backlog_adds", "decisions", "max_parallel", "slice_max_tasks",
     "reuse_limit_tokens", "report_max_lines", "cardless_spawns",
+    "hook_asks", "hook_allowed", "hook_blocked", "hook_timeouts",
 )
 MODELS = ("haiku", "sonnet", "opus", "fable")
 LESSON_TAGS = ("touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none")
@@ -2365,6 +2370,10 @@ def session_metrics(project, events):
     # Cards that were spawned (registered agents), not every card linted or written.
     row["cards"] = len({e["card"] for e in events if e.get("e") == "agent_start" and e.get("card")})
     row["cardless_spawns"] = _count(events, "cardless_spawn")
+    row["hook_asks"] = _count(events, "hook_ask")
+    row["hook_allowed"] = _count(events, "hook_ask", outcome="allow")
+    row["hook_blocked"] = _count(events, "hook_ask", outcome="block")
+    row["hook_timeouts"] = _count(events, "hook_ask", outcome="timeout")
     started = {}
     for e in events:
         if e.get("e") == "agent_start":
@@ -2631,36 +2640,159 @@ def prompt_cards(project, prompt):
     return found
 
 
-def hook_problems(project, prompt, model):
-    """Why a spawn must be blocked; empty when it may go ahead. A spawn that names no card is allowed
-    (lookups and read-only agents need none) and only counted. Blocked are: Fable without a fresh
-    owner's yes, a named card that fails lint or was edited since its lint, and a model below the
-    card's model."""
+def hook_problem(project, prompt, model):
+    """(case, reason, cards) when the owner must be asked about a spawn; None when it may go ahead.
+    A spawn that names no card is allowed (lookups and read-only agents need none) and only counted.
+    The cases: "fable" (Fable without a fresh owner's yes, or on a card that is not ui_design),
+    "lint" (a named card fails lint or was edited since its lint) and "model" (a model below the
+    card's model)."""
     wanted = normalize_model(model)
     cards = prompt_cards(project, prompt or "")
     if not cards:
         if wanted == "fable":
-            return ["Fable needs the owner's yes for one card: ask, `orc fable-ok <card>`, name the card"]
+            return ("fable", "Fable needs the owner's yes for one card: ask, `orc fable-ok <card>`, "
+                    "name the card", [])
         project.event("cardless_spawn", model=wanted if wanted in MODEL_RANK else "")
-        return []
+        return None
     for path in cards:
         lint, card, _text = lint_problems(project, path)
         if lint:
-            return ["card {} fails lint: {}".format(card_key(path), lint[0])]
+            return ("lint", "card {} fails lint: {}".format(card_key(path), lint[0]), cards)
         if not lint_is_fresh(project, path):
-            return [stale_lint_problem(path)]
+            return ("lint", stale_lint_problem(path), cards)
         if wanted in MODEL_RANK:
             found = model_problems(project, path, card, wanted)
             if found:
-                return found
+                return ("fable" if wanted == "fable" else "model", found[0], cards)
     if wanted == "fable":
         for path in cards:
             consume_fable_token(project, state_key(project, path))
-    return []
+    return None
+
+
+# ---------------------------------------------------------------- asking the owner
+
+ASK_OUTCOMES = ("allow", "block", "timeout", "unavailable")
+
+# The question and the time limit reach AppleScript as `argv`, never inside the script text.
+MACOS_ASK_SCRIPT = (
+    "on run argv",
+    'set answer to display dialog (item 1 of argv) with title "orchestrate" '
+    'buttons {"Block", "Allow"} default button "Block" giving up after ((item 2 of argv) as integer)',
+    'if gave up of answer then return "timeout"',
+    "return button returned of answer",
+    "end run",
+)
+
+# Yes/No buttons (4), question icon (32), No is the default (256), on top of other windows (4096).
+# The text and the time limit come from environment variables, never inside the script text.
+WINDOWS_ASK_SCRIPT = (
+    "$shell = New-Object -ComObject WScript.Shell; "
+    "$answer = $shell.Popup($env:ORC_ASK_TEXT, [int]$env:ORC_ASK_SECONDS, 'orchestrate', 4388); "
+    "Write-Output $answer"
+)
+
+
+def ask_timeout_s(project):
+    """Seconds the owner has to answer: ORC_ASK_TIMEOUT_S, else orc.json ask_timeout_s, else 600,
+    always clamped to 5..1800."""
+    value = os.environ.get("ORC_ASK_TIMEOUT_S", "").strip()
+    if value:
+        return clamp("ask_timeout_s", value)
+    return project.setting("ask_timeout_s")
+
+
+def wait_text(seconds):
+    if seconds % 60 == 0:
+        minutes = seconds // 60
+        return "{} minute{}".format(minutes, "" if minutes == 1 else "s")
+    return "{} seconds".format(seconds)
+
+
+def ask_owner(question, timeout_s):
+    """Show the owner a Block/Allow dialog (Block is the default) that gives up after `timeout_s`.
+    Returns "allow", "block", "timeout" or "unavailable" (no dialog tool, no display, any error).
+    ORC_ASK_FAKE=allow|block|timeout|unavailable replaces the dialog (for tests)."""
+    fake = os.environ.get("ORC_ASK_FAKE", "").strip().lower()
+    if fake:
+        return fake if fake in ASK_OUTCOMES else "unavailable"
+    try:
+        if sys.platform == "darwin":
+            return _ask_macos(question, timeout_s)
+        if os.name == "nt":
+            return _ask_windows(question, timeout_s)
+        return _ask_linux(question, timeout_s)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except Exception:
+        return "unavailable"
+
+
+def _run_dialog(argv, timeout_s, env=None):
+    # A little longer than the dialog's own limit, so the dialog gives up first.
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                          timeout=timeout_s + 15, env=env)
+
+
+def _ask_macos(question, timeout_s):
+    argv = ["osascript"]
+    for line in MACOS_ASK_SCRIPT:
+        argv += ["-e", line]
+    argv += [question, str(int(timeout_s))]
+    result = _run_dialog(argv, timeout_s)
+    if result.returncode != 0:
+        return "unavailable"
+    answer = result.stdout.strip()
+    return {"Allow": "allow", "Block": "block", "timeout": "timeout"}.get(answer, "unavailable")
+
+
+def _ask_linux(question, timeout_s):
+    zenity = shutil.which("zenity")
+    if not zenity or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return "unavailable"
+    argv = [zenity, "--question", "--title", "orchestrate", "--no-markup", "--text", question,
+            "--ok-label", "Allow", "--cancel-label", "Block", "--timeout", str(int(timeout_s))]
+    result = _run_dialog(argv, timeout_s)
+    # zenity: 0 = OK (Allow), 1 = Cancel or closed (Block), 5 = timed out.
+    return {0: "allow", 1: "block", 5: "timeout"}.get(result.returncode, "unavailable")
+
+
+def _ask_windows(question, timeout_s):
+    env = dict(os.environ)
+    env["ORC_ASK_TEXT"] = question + "  (Yes = Allow, No = Block)"
+    env["ORC_ASK_SECONDS"] = str(int(timeout_s))
+    argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ASK_SCRIPT]
+    result = _run_dialog(argv, timeout_s, env=env)
+    if result.returncode != 0:
+        return "unavailable"
+    # Popup: 6 = Yes (Allow), 7 = No (Block), -1 = timed out.
+    return {"6": "allow", "7": "block", "-1": "timeout"}.get(result.stdout.strip(), "unavailable")
+
+
+def record_hook_ask(project, case, outcome, cards):
+    """Count the ask in the metrics and log it in .orc/hook.log (time, case, outcome; no prompt text).
+    For Fable an Allow is the owner's yes: the same effect as a used `fable-ok` token."""
+    project.event("hook_ask", case=case, outcome=outcome)
+    append_line(project.path("hook.log"), "{}\t{}\t{}".format(iso(now()), case, outcome))
+    if case != "fable" or outcome == "unavailable":
+        return
+    keys = [state_key(project, path) for path in cards] or [""]
+    for key in keys:
+        project.event("fable", card=key, approved=outcome == "allow")
+        if outcome == "allow":
+            consume_fable_token(project, key)
+
+
+def hook_decision(decision, reason):
+    return json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": decision,
+        "permissionDecisionReason": "orc: " + reason}})
 
 
 def cmd_hook_spawn(project_unused, args):
-    """PreToolUse hook for Agent/Task. Fails OPEN: any error, or no .orc/, allows the spawn."""
+    """PreToolUse hook for Agent/Task. Never blocks outright: when a spawn breaks a rule it asks the
+    owner (Allow, Block, or no answer in the time limit = Block). Fails OPEN: any error, or no .orc/,
+    allows the spawn."""
     try:
         data = json.loads(sys.stdin.read() or "{}")
         if data.get("tool_name") not in ("Agent", "Task"):
@@ -2669,11 +2801,24 @@ def cmd_hook_spawn(project_unused, args):
         root = find_root(data.get("cwd") or os.getcwd())
         if not (root / ".orc").is_dir():
             return 0
-        problems = hook_problems(Project(root), tool_input.get("prompt", ""), tool_input.get("model", ""))
-        if problems:
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": "orc: " + problems[0]}}))
+        project = Project(root)
+        found = hook_problem(project, tool_input.get("prompt", ""), tool_input.get("model", ""))
+        if found is None:
+            return 0
+        case, reason, cards = found
+        timeout_s = ask_timeout_s(project)
+        outcome = ask_owner("Spawn breaks a card rule: {}. Allow it? (no answer in {} = Block)".format(
+            reason, wait_text(timeout_s)), timeout_s)
+        record_hook_ask(project, case, outcome, cards)
+        if outcome == "allow":
+            return 0
+        if outcome == "block":
+            print(hook_decision("deny", "{} (owner blocked)".format(reason)))
+        elif outcome == "timeout":
+            print(hook_decision("deny", "{} (no answer in {}; carry on with other work and do not retry "
+                                        "until the owner answers)".format(reason, wait_text(timeout_s))))
+        else:
+            print(hook_decision("ask", "{} (no dialog could be shown: your answer decides)".format(reason)))
         return 0
     except Exception:
         return 0

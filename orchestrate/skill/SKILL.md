@@ -33,7 +33,7 @@ Rules below are binding unless the owner says otherwise; an owner instruction al
 | building from a card, normal review | middle (Sonnet), or Opus when the card needs judgement |
 | lookups, renames, running checks, mechanical edits | smallest (Haiku) |
 | proof (red/green, scope, merge checks, bulk extraction) | script or local model, no tokens |
-- **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; the token is for that card and one spawn only, and without it the spawn is refused. Fable writes the design; Opus or Sonnet implement it from that design.
+- **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; the token is for that card and one spawn only. Without it the spawn hook asks the owner in a dialog (10-minute limit): Allow counts as the yes; Block or no answer means blocked. Fable writes the design; Opus or Sonnet implement it from that design.
 - Do not send judgement to a cheap model to save tokens: a wrong design costs more than it saved.
 - Two failed rounds on one model (`orc round <card> fail`): move one model up with the failing log. Never a third try on the same model. If asked "are you looping?", answer with the agent's commits and last activity.
 
@@ -48,6 +48,7 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 - **New work for an existing agent?** Ask `orc agent pick --card <card>`. It says `reuse <name>` only when the agent already holds this card's context (same slice), its context is under the reuse limit, and it was active within the cache window; otherwise `fresh`. Old unrelated context is a distractor and is paid for on every turn: unrelated task = fresh agent with a complete card.
 - Fixes: ONE consolidated list of confirmed findings, sent to the same builder while its cache is warm. After a long idle gap, prefer a fresh agent with the card plus the fix list.
 - Agents are silent between tool calls, read each file once, tail or grep long output, write anything long to `.orc/out/<agent>.md` and return a pointer. `orc report-check <file>` enforces the report size.
+- A spawn that breaks a card rule (Fable without a yes, a card failing or out of date with lint, a model below the card's) makes the hook ask the owner, 10 minutes at most. Denied (owner blocked, or no answer = blocked): carry on with other work and do not retry the same spawn until the owner answers.
 - The lead never reads transcripts, logs or data dumps: verdict lines first, the report second, the pointer file only when a decision needs it. A codebase question goes to a smallest-model agent: "answer in 15 lines with file:line".
 
 ## 6. Proof and review
