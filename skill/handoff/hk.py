@@ -78,7 +78,9 @@ METRICS_COLUMNS = ["time", "machine", "commit", "boot_chars", "handoff_chars", "
                    # v5 sharing: Next, Parked and Exists rows changed since the previous recorded handoff
                    "tasks_changed",
                    # v5 fix 2: how many refs were fetched (hk get or a hook-seen read); '-' means not measured
-                   "fetched_count"]
+                   "fetched_count",
+                   # lead rule: pass rows the last check of this handoff could not verify on this machine
+                   "unverifiable"]
 METRICS_V4_WIDTH = 12
 # Why the working session found the previous handoff lacking (hk miss). A closed list, so it can be pooled.
 MISS_TAGS = ("missing_state", "wrong_next", "stale_ref", "missing_rule", "wrong_fact", "had_to_ask_owner")
@@ -94,7 +96,7 @@ BUDGET_LIMITS = {"budget_boot": ("boot_budget_chars", 10000, 60000),
                  "budget_handoff": ("handoff_budget_chars", 6000, 20000)}
 LEARN_RETIRE_AFTER = 10  # records without confirmation before a learned row is retired
 CHECK_RUNS = ".hk/check_runs.tsv"
-CHECK_RUNS_COLUMNS = ["time", "tip", "failed", "verdict", "secs"]
+CHECK_RUNS_COLUMNS = ["time", "tip", "failed", "verdict", "secs", "unverifiable"]
 BOOTS_LOG = ".hk/boots.tsv"
 CHECK_MEANINGS = {
     "C1": "worktree has uncommitted or untracked changes",
@@ -1880,32 +1882,61 @@ def local_logs(ctx):
     return ctx["logs"]
 
 
-def pass_row_problem(ctx, row, label):
-    """Return why a valid pass row is not proof of the configured check, or '' if it is.
+def this_machine():
+    """Return the machine name ledger rows carry (HK_MACHINE, else the host name)."""
+    return clean_field(os.environ.get("HK_MACHINE") or socket.gethostname())
 
-    A row must have run the command hk.json configures for its label, and its log file must be
-    here and name the row's commit on its first line, whatever machine name the row carries
-    (a hand-written row has no such log)."""
+
+UNVERIFIABLE_OTHER = "unverifiable here: pass row made on another machine"
+UNVERIFIABLE_OLD = "pre-v5 pass row, re-run the check to prove it"
+
+
+def pass_row_problem(ctx, row, label):
+    """Return (kind, why) for a valid pass row: ('', '') when it is proof of the configured check,
+    ('fail', why) when it is not, ('warn', why) when it cannot be checked here for an honest reason.
+
+    The row must have run the command hk.json configures for its label. Its log must be in .hk/logs
+    and name the row's commit on its first line. A row from another machine whose log is not here, and
+    a row written before v5 (a log without that line, or older than the first v5 metrics row), WARN."""
     configured = ctx["cfg"]["checks"].get(label)
     if configured and row[8] != clean_field(configured):
-        return "ran '%s', not the configured command '%s'" % (row[8], configured)
+        return "fail", "ran '%s', not the configured command '%s'" % (row[8], configured)
+    if ctx.get("v5_since") and row[0] < ctx["v5_since"]:
+        return "warn", UNVERIFIABLE_OLD
     first = local_logs(ctx).get(row[7])
     if first is None:
-        return "has no log file with its hash %s in .hk/logs here" % row[7]
+        if row[1] != this_machine():
+            return "warn", UNVERIFIABLE_OTHER
+        return "fail", "has no log file with its hash %s in .hk/logs here" % row[7]
+    if "commit=" not in first:
+        return "warn", UNVERIFIABLE_OLD
     if "commit=%s" % row[2] not in first:
-        return "has a log %s that does not name commit %s" % (row[7], short(row[2]))
-    return ""
+        return "fail", "has a log %s that does not name commit %s" % (row[7], short(row[2]))
+    return "", ""
 
 
-def pass_proof_problem(ctx, rows, commit, label):
-    """Return '' if one of the rows is a proven pass row for the commit and label, else why not."""
+def pass_proof_problem(ctx, rows, commit, label, check_id):
+    """Return '' if one of the rows proves a pass for the commit and label, else why not.
+
+    A row that cannot be checked here (pass_row_problem 'warn') counts as proof but adds a WARN
+    line and is counted in ctx['unverifiable'], so it is never a silent pass."""
     candidates = [r for r in rows if is_pass_row(r, commit, label)]
     if not candidates:
         return "there is no pass row for %s label %s" % (short(commit), label)
-    problems = [pass_row_problem(ctx, r, label) for r in candidates]
-    if all(problems):
-        return "the pass row for %s %s" % (short(commit), problems[-1])
-    return ""
+    results = [(r, pass_row_problem(ctx, r, label)) for r in candidates]
+    if [r for r, (kind, _) in results if kind == ""]:
+        return ""
+    warned = [(r, why) for r, (kind, why) in results if kind == "warn"]
+    if warned:
+        note_unverifiable(ctx, check_id, warned[-1][0], warned[-1][1])
+        return ""
+    return "the pass row for %s %s" % (short(commit), results[-1][1][1])
+
+
+def note_unverifiable(ctx, check_id, row, why):
+    """Add a WARN line for a pass row that cannot be checked here and count the row once."""
+    ctx["warns"].append("WARN %s %s: %s %s label %s" % (check_id, why, row[1], short(row[2]), row[4]))
+    ctx.setdefault("unverifiable", set()).add(row[9])
 
 
 def check_c5(ctx):
@@ -1936,7 +1967,7 @@ def check_c5(ctx):
         extra = " (+%d more)" % (len(outside) - 1) if len(outside) > 1 else ""
         msgs.append("code changed since Main %s: %s%s" % (sha_text, outside[0], extra))
     if state == "pass":
-        problem = pass_proof_problem(ctx, ctx["ledger_rows"], full, cfg["main_check"])
+        problem = pass_proof_problem(ctx, ctx["ledger_rows"], full, cfg["main_check"], "C5")
         if problem:
             msgs.append("check:pass but %s in %s" % (problem, cfg["ledger"]))
     return msgs
@@ -2138,11 +2169,15 @@ def check_c9(ctx):
                         % (piece, match.group(2), cfg["remote"]))
             continue
         if match.group(1):
-            problem = pass_proof_problem(ctx, ctx["ledger_rows"], full, cfg["main_check"])
+            problem = pass_proof_problem(ctx, ctx["ledger_rows"], full, cfg["main_check"], "C9")
             if problem:
                 msgs.append("%s: check:%s: %s" % (piece, match.group(2), problem))
         deploys = [r for r in ctx["ledger_rows"] if is_pass_row(r, full) and DEPLOY_LABEL_RE.search(r[4])
-                   and not pass_row_problem(ctx, r, r[4])]
+                   and pass_row_problem(ctx, r, r[4])[0] != "fail"]
+        for row in deploys[-1:]:
+            kind, why = pass_row_problem(ctx, row, row[4])
+            if kind == "warn" and deploy_claim(status):
+                note_unverifiable(ctx, "C9", row, why)
         if deploy_claim(status) and not deploys:
             msgs.append("%s: status '%s' needs a deploy/live/release ledger row for %s"
                         % (piece, status, match.group(2)))
@@ -2199,7 +2234,7 @@ def check_c10(ctx):
             continue
         if PASS_CLAIM_RE.search(cells[2]):
             rows = ctx["ledger_rows"] + ledger_rows_at(root, cfg, remote_tip) + local_rows
-            problem = pass_proof_problem(ctx, rows, remote_tip, cfg["main_check"])
+            problem = pass_proof_problem(ctx, rows, remote_tip, cfg["main_check"], "C10")
             if problem:
                 msgs.append("parked %s Verified says '%s' but %s" % (name, cells[2], problem))
     listed = set(cells[0] for cells in parked)
@@ -2555,7 +2590,7 @@ def check_context(root, args):
             "rref": "%s/%s" % (remote, branch), "text": text,
             "sections": sections, "errors": errors, "boot": None, "warns": [],
             "config_errors": config_errors, "examined": {}, "zero_allowed": {},
-            "format": handoff_format(root, cfg, tip),
+            "format": handoff_format(root, cfg, tip), "v5_since": v5_since(root, cfg, tip),
             "ledger_text": ledger_text, "ledger_rows": parse_ledger(ledger_text)}
 
 
@@ -2570,6 +2605,16 @@ def handoff_format(root, cfg, tip):
     if rows and all(r["_width"] <= METRICS_V4_WIDTH for r in rows):
         return 4
     return 5
+
+
+def v5_since(root, cfg, tip):
+    """Return the time of the first v5 metrics row at the tip ('' when there is none); a ledger row
+    older than it was written before v5. With only v4 metrics rows every ledger row is pre-v5."""
+    rows = metrics_rows(root, cfg, tip)
+    v5_rows = [r for r in rows if r["_width"] > METRICS_V4_WIDTH]
+    if v5_rows:
+        return v5_rows[0]["time"]
+    return "9999" if rows else ""
 
 
 def format_rule(ctx, check_id, msg, msgs):
@@ -2655,19 +2700,20 @@ def cmd_check(args):
         out.append("HANDOFF FAIL %d%s" % (fails, suffix))
     else:
         verdict = "RED" if red else "OK"
-        out.append("HANDOFF OK%s %s@%s boot=%s%s" % (
-            " RED" if red else "", ctx["branch"], short(ctx["tip"]),
+        count = len(ctx.get("unverifiable", ()))
+        out.append("HANDOFF OK%s%s %s@%s boot=%s%s" % (
+            " RED" if red else "", " (%d unverifiable)" % count if count else "", ctx["branch"], short(ctx["tip"]),
             ctx["boot"] if ctx["boot"] is not None else "?", suffix))
-    append_check_run(root, tip, failed_ids, verdict, started)
+    append_check_run(root, tip, failed_ids, verdict, started, len(ctx.get("unverifiable", ())))
     emit("\n".join(out))
     return 1 if fails else 0
 
 
-def append_check_run(root, tip, failed_ids, verdict, started):
-    """Append one row to .hk/check_runs.tsv: time, tip, failed ids, verdict, seconds."""
+def append_check_run(root, tip, failed_ids, verdict, started, unverifiable=0):
+    """Append one row to .hk/check_runs.tsv: time, tip, failed ids, verdict, seconds, unverifiable rows."""
     try:
         append_tsv(root, CHECK_RUNS, None, [now_utc(), tip, ",".join(failed_ids), verdict,
-                                            "%.1f" % (time.time() - started)])
+                                            "%.1f" % (time.time() - started), str(unverifiable)])
     except OSError:
         pass  # a log that cannot be written must not hide the check's own result
 
@@ -2868,6 +2914,13 @@ def first_failures(runs):
     return join_cell(first, ",")
 
 
+def last_unverifiable(runs):
+    """Return how many pass rows the last check run could not verify here, '-' when unknown or no run."""
+    if not runs or len(runs[-1]) < 6 or as_int(runs[-1][5]) is None:
+        return "-"
+    return runs[-1][5]
+
+
 def last_verdict(runs):
     """Return the verdict of the last run (OK, RED, FAIL, ERROR), '-' for old rows, 'unrun' for none."""
     if not runs:
@@ -2979,7 +3032,7 @@ def cmd_record(args):
            str(tune.get("proposed", 0)), str(tune.get("applied", 0)),
            str(check_count), "%.1f" % check_secs, session_model_tier(), session_tokens(root),
            repo, hooks_present(root), str(tasks_changed(root, cfg, previous)),
-           str(len(fetched))]
+           str(len(fetched)), last_unverifiable(runs)]
     report = session_report(root, cfg, previous_rows)
     append_metrics_row(root, cfg, row)
     share_row(root, cfg, dict(zip(METRICS_COLUMNS, row)), {"handoffs_total": len(previous_rows) + 1})
@@ -4152,7 +4205,7 @@ def share_fields(row, extra):
     fields = {}
     for name in ("boot_chars", "handoff_chars", "budget_level", "unused_when", "misses", "coldstart_right",
                  "coldstart_asked", "learned_active", "learned_retired", "tune_proposed", "tune_applied",
-                 "check_runs", "session_tokens", "tasks_changed") + tuple("miss_" + tag for tag in MISS_TAGS):
+                 "check_runs", "session_tokens", "tasks_changed", "unverifiable") + tuple("miss_" + tag for tag in MISS_TAGS):
         value = as_int(row.get(name))
         if value is not None:
             fields[name] = value

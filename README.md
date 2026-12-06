@@ -92,7 +92,7 @@ Python 3.8 or newer (standard library only) and git.
 
 ### Status
 
-- Version 5. On macOS with Python 3.15: the 188 tests in `tests/test_hk.py`, 93 in `tests/test_hk_v5.py` and 70 in
+- Version 5. On macOS with Python 3.15: the 188 tests in `tests/test_hk.py`, 95 in `tests/test_hk_v5.py` and 70 in
   `tests/test_kitshare.py` pass (`python3 -m unittest discover -s tests`, about 10 minutes).
 - Fix 2 (a replay of 9 real handoffs): each finding is a test that failed before its fix. The fixes have not yet been
   run on a real project's next handoff.

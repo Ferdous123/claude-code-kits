@@ -1169,6 +1169,44 @@ class TestReplayFixes(V5Case):
         self.assertEqual([r["first_fails"] for r in rows], ["unknown"] * 3)
         self.assertIn("last first_fails: unknown", self.hk_ok("doctor"))
 
+    def rewrite_full_row(self, **changes):
+        """Rewrite the real full pass row (machine, log_sha by index) with a recomputed row_sha."""
+        ledger = self.p.read("docs/CHECKS.tsv")
+        good = [l for l in ledger.split("\n") if "\tfull\t" in l][0]
+        fields = good.split("\t")[:9]
+        for index, value in changes.items():
+            fields[int(index[1:])] = value
+        fields.append(hk.row_sha_of(fields))
+        self.p.write("docs/CHECKS.tsv", ledger.replace(good, "\t".join(fields)))
+
+    def test_lead_row_from_another_machine_without_log_warns_and_is_counted(self):
+        """Lead rule (b): another machine's pass row with no log here is a WARN, counted on the verdict and by record."""
+        shutil.rmtree(self.p.path(".hk/logs"))
+        self.rewrite_full_row(f1="otherbox")
+        self.p.commit_push("row from another machine")
+        out = self.assertOk()
+        self.assertIn("unverifiable here: pass row made on another machine", out)
+        self.assertRegex(out.strip().split("\n")[-1], r"^HANDOFF OK \(1 unverifiable\) ")
+        self.hk_ok("record")
+        self.assertEqual(self.metrics_rows()[-1]["unverifiable"], "1")
+        self.assertIn("unverifiable", hk.METRICS_COLUMNS)
+
+    def test_lead_pre_v5_rows_warn(self):
+        """Lead rule (c): a log without a commit= line, or a row older than the first v5 metrics row, is a WARN."""
+        folder = self.p.path(".hk/logs")
+        name = os.listdir(folder)[0]
+        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="") as fh:
+            fh.write("ok\n")
+        self.rewrite_full_row(f7=hk.sha12("ok\n"))
+        self.p.commit_push("old-style log")
+        out = self.assertOk()
+        self.assertIn("pre-v5 pass row, re-run the check to prove it", out)
+        shutil.rmtree(folder)
+        self.write_metrics([{"time": "2999-01-01T00:00:00Z"}])
+        self.p.commit_push("first v5 metrics row is newer than the pass row")
+        out = self.assertOk()
+        self.assertIn("pre-v5 pass row", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -364,12 +364,18 @@ false alarm, and `hk tune --apply` emptied a project's Read-when table.
 - **hk init.** `hk.json` gets `"format": 5`. A project that already has briefs gets no sample brief (row 1 asks for one
   with a TODO). C4 never takes a TODO Anchor value as its baseline. New C19 fails on any `TODO` in the handoff. While the
   handoff is the untouched skeleton, C9 and C13 with nothing to examine are `WARN … NOT RUN` lines with the fix hint;
-  C18 with no recorded or archived handoff yet (a first handoff) has nothing to compare and is silent.
+  C18 with no recorded or archived handoff yet (a first handoff) has nothing to compare and is silent (lead decision);
+  it is still NOT RUN when the recorded commit cannot be read and nothing is archived.
 - **Ledger proof.** `hk run` writes `hk run: label=… commit=<sha> dirty=…` as the log's first line; the row's
-  `log_sha` hashes the whole log. A pass row is proof only if a log with that hash is in `.hk/logs` here and names the
-  row's commit, whatever machine the row names. C5 (Main line), C9 (`check:<sha>`, label `main_check`; deploy rows with
-  their own label) and C10 (Parked Verified, label `main_check`) use the same test. A row made on another machine is
-  therefore no proof on this one: run the check here.
+  `log_sha` hashes the whole log. C5 (Main line), C9 (`check:<sha>`, label `main_check`; deploy rows with their own
+  label) and C10 (Parked Verified, label `main_check`) use one test (lead decision):
+  (a) the row names this machine and its log is missing or names another commit, or any log with its hash names
+  another commit: FAIL; (b) the row names another machine and no log with its hash is here: `WARN … unverifiable here:
+  pass row made on another machine`; (c) the row was written before v5 (its log has no `commit=` first line, or the row
+  is older than the first v5 metrics row; with only v4 metrics rows every row): `WARN … pre-v5 pass row, re-run the
+  check to prove it`. Warned rows still count as proof, never silently: the verdict line reads
+  `HANDOFF OK (N unverifiable)`, `.hk/check_runs.tsv` gets a 6th column with N, and `hk record` stores the last run's
+  N in the new metrics column `unverifiable` (`-` when no run), also shared (schema `handoff.unverifiable`, int).
 - **Row-1 brief branch.** C6 fails when the branch is an ancestor of the tip, is named by a merge commit on the tip
   (`Merge branch 'x'`, `… from user/x`), or was pushed (the local branch tracks a remote) and is gone from the remote.
   The quiz's truth for that branch is `merged` in the same cases.
@@ -387,7 +393,7 @@ false alarm, and `hk tune --apply` emptied a project's Read-when table.
   Questions and Findings tables present plus their rows; C18 counts archived and recorded versions, so both can be
   NOT RUN. C14 also catches bare `ghp_`, `github_pat_`, `sk-`, `xoxb-`/`xoxa-`/`xoxp-` tokens and AWS key ids.
 - **Migration from v4.** Without `"format": 5`, and with an `hk.json` from before v5 (or no `hk.json` and only v4
-  metrics rows), the v5 format-only rules (Brief in rows 2+, Model a tier, Blocks syntax) are WARN lines ending
+  metrics rows; a project with no `hk.json` and no v4-only metrics counts as format 5, lead decision), the v5 format-only rules (Brief in rows 2+, Model a tier, Blocks syntax) are WARN lines ending
   `run hk migrate`; every truth check still fails. `hk migrate` writes `"format": 5` and prints one `EDIT` line per
   thing to change in the current handoff. Metrics rows of v4 width read `first_fails` as `unknown`, never clean, in
   `tune`, `doctor` (`last first_fails`) and the shared row.

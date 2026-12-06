@@ -84,6 +84,7 @@
         "fetched": {"type": "int", "min": 0, "max": 1000},
         "unused_when": {"type": "int", "min": 0, "max": 1000},
         "tasks_changed": {"type": "int", "min": 0, "max": 1000},
+        "unverifiable": {"type": "int", "min": 0, "max": 1000},
         "handoffs_total": {"type": "int", "min": 0, "max": 100000},
         "misses": {"type": "int", "min": 0, "max": 1000},
         "miss_missing_state": {"type": "int", "min": 0, "max": 1000},
