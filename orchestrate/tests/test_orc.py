@@ -381,6 +381,39 @@ class LintTests(OrcCase):
         self.assertEqual(code, 1)
         self.assertIn("Stop conditions", out)
 
+    def test_generated_card_has_effort_by_kind_and_output_rules(self):
+        self.config({"tail_lines": 80})
+        for kind, effort in (("mechanical", "low"), ("build", "medium"), ("judgement", "high"),
+                             ("ui_design", "high")):
+            card = orc.parse_card(self.good_card(kind=kind).read_text())
+            self.assertEqual(card["sections"]["Effort"], effort, kind)
+            rules = card["sections"]["Output rules"]
+            self.assertIn("No preamble, narration or recap.", rules)
+            self.assertIn("tail -n 80", rules)
+            self.assertIn(".orc/out/<agent>.md", rules)
+
+    def test_tail_lines_defaults_to_100(self):
+        self.assertEqual(orc.Project(self.root).setting("tail_lines"), 100)
+        self.assertIn("tail -n 100", self.good_card().read_text())
+
+    def test_lint_needs_effort(self):
+        lines = self.mutate("## Effort\nmedium", "## Effortless\nmedium")
+        self.assertEqual(lines, ["FAIL t1: missing field: Effort"])
+        lines = self.mutate("## Effort\nmedium", "## Effort\nmax")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Effort max is not one of low|medium|high", lines[0])
+
+    def test_lint_needs_output_rules(self):
+        lines = self.mutate("## Output rules", "## Rules for output")
+        self.assertEqual(lines, ["FAIL t1: missing field: Output rules"])
+
+    def test_lint_refuses_high_effort_on_mechanical_card(self):
+        path = self.good_card(kind="mechanical")
+        path.write_text(path.read_text().replace("## Effort\nlow", "## Effort\nhigh"))
+        code, out = self.lint(path)
+        self.assertEqual(code, 1)
+        self.assertIn("Effort high on a mechanical card", out)
+
     def test_generated_card_touch_includes_tests_glob(self):
         self.config({"tests_glob": ["tests/**"]})
         path = self.good_card()
@@ -421,12 +454,17 @@ class AgentTests(OrcCase):
         self.register(state="running")
         self.assertIn("fresh: b1 is running", self.pick())
 
-    def test_fresh_when_tokens_over_limit_or_unknown(self):
+    def test_fresh_when_tokens_over_limit_and_unknown_tokens_use_card_count(self):
         self.register(tokens=130000)
         self.assertIn("reuse limit", self.pick())
         self.orc("agent", "start", "b2", "--card", "t1", "--model", "sonnet")
-        self.orc("agent", "done", "b2")
-        self.assertIn("fresh:", self.pick())
+        code, out = self.orc("agent", "done", "b2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("warning: tokens unknown", out)
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith("warning")]), 1)
+        self.assertIsNone(orc.Project(self.root).load("agents.json", {})["b2"]["tokens"])
+        # Unknown tokens: only the card count limits the agent.
+        self.assertTrue(self.pick().startswith("reuse b2:"))
 
     def test_fresh_when_cache_cold_and_fix_only_warns(self):
         self.register()
@@ -445,6 +483,70 @@ class AgentTests(OrcCase):
         self.register()
         code, out = self.orc("agent", "list")
         self.assertIn("b1  done  card t1  slice S1  sonnet  tokens 50000", out)
+
+    def copy_card(self, name):
+        """Another card of the same slice."""
+        target = self.root / ".orc" / "cards" / (name + ".md")
+        target.write_text(self.card.read_text())
+        return target
+
+    def test_pick_fresh_when_agent_took_its_card_limit(self):
+        self.config({"agent_max_tasks": 2})
+        self.copy_card("t2")
+        self.register(card="t1")
+        self.assertTrue(self.pick().startswith("reuse b1:"))
+        self.register(card="t2")
+        out = self.pick()
+        # t1 is one of its own cards: a fix round on it takes no new card.
+        self.assertTrue(out.startswith("reuse b1:"), out)
+        self.copy_card("t3")
+        out = self.orc("agent", "pick", "--card", "t3")[1]
+        self.assertIn("fresh: b1 took 2 cards = agent_max_tasks 2", out)
+
+    def test_default_card_limit_is_three_and_clamped(self):
+        project = orc.Project(self.root)
+        self.assertEqual(project.setting("agent_max_tasks"), 3)
+        self.config({"agent_max_tasks": 9})
+        self.assertEqual(orc.Project(self.root).setting("agent_max_tasks"), 6)
+        self.config({"agent_max_tasks": 0})
+        self.assertEqual(orc.Project(self.root).setting("agent_max_tasks"), 1)
+
+    def test_registry_counts_distinct_cards(self):
+        self.copy_card("t2")
+        self.register(card="t1")
+        self.register(card="t1")
+        self.register(card="t2")
+        entry = orc.Project(self.root).load("agents.json", {})["b1"]
+        self.assertEqual(len(entry["cards"]), 2)
+        code, out = self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.assertIn("card 2/3", out)
+
+    def test_retire_writes_handover_and_pick_points_to_it(self):
+        self.register()
+        code, out = self.orc("agent", "retire", "b1")
+        self.assertEqual(code, 0, out)
+        note = self.root / ".orc" / "out" / "b1.handover.md"
+        self.assertTrue(note.is_file())
+        self.assertIn(".orc/out/b1.handover.md", out)
+        self.assertLessEqual(len(note.read_text().splitlines()), 10)
+        for word in ("Done", "Branch", "Next", "Traps"):
+            self.assertIn(word, note.read_text())
+        self.assertEqual(orc.Project(self.root).load("agents.json", {})["b1"]["state"], "retired")
+        out = self.pick()
+        self.assertTrue(out.startswith("fresh: b1 is retired"), out)
+        self.assertIn("Read: .orc/out/b1.handover.md", out)
+        code, out = self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.assertEqual(code, 2)
+        self.assertIn("retired", out)
+
+    def test_retire_with_note_file_keeps_it(self):
+        self.register()
+        own = self.root / "my-note.md"
+        own.write_text("done: x\n")
+        code, out = self.orc("agent", "retire", "b1", "--note-file", str(own))
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.root / ".orc" / "out" / "b1.handover.md").exists())
+        self.assertIn("Read: my-note.md", self.pick())
 
 
 class RoundAndSpawnTests(OrcCase):

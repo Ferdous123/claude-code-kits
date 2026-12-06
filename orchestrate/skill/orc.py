@@ -53,6 +53,8 @@ DEFAULTS = {
     "worktree_dir": "",
     "ask_timeout_s": 600,
     "away_minutes": 120,
+    "agent_max_tasks": 3,
+    "tail_lines": 100,
 }
 
 # Hard limits: no config file, learned setting or pooled value can move a key outside these.
@@ -69,11 +71,14 @@ HARD_LIMITS = {
     "command_timeout_s": (10, 7200),
     "ask_timeout_s": (5, 640),
     "away_minutes": (10, 720),
+    "agent_max_tasks": (1, 6),
+    "tail_lines": (20, 400),
 }
-TUNED_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines")
+TUNED_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines",
+              "agent_max_tasks")
 INT_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines",
             "report_max_chars", "cache_minutes", "command_timeout_s", "ask_timeout_s",
-            "away_minutes")
+            "away_minutes", "agent_max_tasks", "tail_lines")
 BURST_MAX = 8
 FABLE_TOKEN_MINUTES = 30
 FALLBACK_GRANT_HOURS = 24
@@ -105,8 +110,22 @@ REVIEW_FOR_RISK = {
     "high": "strong diff review + proving reviewer",
 }
 
-CARD_FIELDS = ("Goal", "Model", "Branch/worktree", "Touch", "Read", "Procedure", "Done-when",
-               "Stop conditions", "Out of scope", "Report shape")
+CARD_FIELDS = ("Goal", "Model", "Effort", "Branch/worktree", "Touch", "Read", "Procedure", "Done-when",
+               "Stop conditions", "Out of scope", "Output rules", "Report shape")
+EFFORTS = ("low", "medium", "high")
+# Reasoning effort by card kind: thinking is billed as output, so only judgement work gets high.
+KIND_EFFORT = {"mechanical": "low", "build": "medium", "research": "medium", "judgement": "high",
+               "ui_design": "high"}
+# A handover note a retiring agent's successor reads (at most 10 lines).
+HANDOVER_TEMPLATE = (
+    "# Handover: {name} (retired after {cards} card(s): {card_list})",
+    "Done: TODO what is finished and merged or committed",
+    "Branch: TODO branch@sha, clean or dirty, tests green or red",
+    "Next: TODO the next card or step for the fresh agent",
+    "Traps: TODO what failed or misled, and what is ruled out",
+    "Files: TODO the few files that matter, with sections",
+    "Open questions: TODO or none",
+)
 SHELL_BUILTINS = {"cd", "test", "[", "true", "false", "echo", "exit", "export", "set", "source", "."}
 
 
@@ -1110,6 +1129,9 @@ def card_text(project, plan, ref, task_ids, slice_entry):
         "## Model",
         model,
         "",
+        "## Effort",
+        KIND_EFFORT[kind],
+        "",
         "## Branch/worktree",
         "- branch: orc/{}".format(slice_entry["id"]),
         "- base: {}".format(project.integration_branch()),
@@ -1142,12 +1164,22 @@ def card_text(project, plan, ref, task_ids, slice_entry):
         "- Generated files: the lead regenerates them at merge.",
         "- Any file outside Touch.",
         "",
+        "## Output rules",
+        output_rules_text(project.setting("tail_lines")),
+        "",
         "## Report shape",
         "At most {} lines: status (done|blocked) · branch@sha · what changed · tests run and count · "
         "deviations · open questions".format(project.setting("report_max_lines")),
         "",
     ]
     return "\n".join(lines)
+
+
+def output_rules_text(tail_lines):
+    """The card's Output rules block: an agent does not inherit the lead's output style."""
+    return ("No preamble, narration or recap. Silent between tool calls. Read each file once. "
+            "Test, build and log output through `tail -n {}` or `grep`. Anything long goes to "
+            "`.orc/out/<agent>.md`; return the path.".format(tail_lines))
 
 
 def _display(path, root):
@@ -1219,6 +1251,7 @@ def lint_problems(project, path):
             elif not command_runnable(command, project.root):
                 problems.append("Done-when command not runnable: {}".format(command[:60]))
     problems.extend(_model_problems(card))
+    problems.extend(_effort_problems(card))
     return problems, card, text
 
 
@@ -1271,6 +1304,17 @@ def _model_problems(card):
     return []
 
 
+def _effort_problems(card):
+    effort = card["sections"].get("Effort", "").strip().lower()
+    if not effort or "TODO" in effort.upper():
+        return []  # already reported as a missing field
+    if effort not in EFFORTS:
+        return ["Effort {} is not one of {}".format(effort[:20], "|".join(EFFORTS))]
+    if effort == "high" and card["meta"].get("kind", "") == "mechanical":
+        return ["Effort high on a mechanical card: use low (thinking is billed as output)"]
+    return []
+
+
 def cmd_lint(project, args):
     path = card_path(project, args.card)
     problems, _card, text = lint_problems(project, path)
@@ -1317,34 +1361,81 @@ def cmd_agent(project, args):
         raise OrcError("agent {} needs a name".format(action))
     stamp = iso(now())
     if action == "start":
-        if not args.card or not args.model:
-            raise OrcError("agent start needs --card and --model")
-        model = checked_model(args.model)
-        path, card = load_card(project, args.card)
-        entry = agents.get(args.name, {"tokens": None, "started": stamp})
-        entry.update({"name": args.name, "card": card_key(path), "card_ref": state_key(project, path),
-                      "slice": card["meta"].get("slice", ""), "model": model, "last_active": stamp,
-                      "state": "running"})
-        entry.setdefault("started", stamp)
-        agents[args.name] = entry
-        running = sum(1 for a in agents.values() if a.get("state") == "running")
-        project.save("agents.json", agents)
-        project.event("agent_start", agent=args.name, card=entry["card_ref"], model=entry["model"],
-                      running=running)
-        print("{} running on {} ({}); {} agent(s) running".format(args.name, card_key(path),
-                                                                  entry["model"], running))
-        return 0
+        return _agent_start(project, agents, args, stamp)
     if args.name not in agents:
         raise OrcError("no agent {} in the registry".format(args.name))
+    if action == "retire":
+        return _agent_retire(project, agents, args, stamp)
     entry = agents[args.name]
+    if entry.get("state") == "retired":
+        raise OrcError("{} is retired".format(args.name))
     entry["last_active"] = stamp
     entry["state"] = "done" if action == "done" else "held"
     if args.tokens is not None:
         entry["tokens"] = int(args.tokens)
+    else:
+        # The size is unknown, not unchanged: only the card count limits this agent from now on.
+        entry["tokens"] = None
     project.save("agents.json", agents)
-    project.event("agent_" + action, agent=args.name, card=entry.get("card", ""))
+    tokens = entry.get("tokens")
+    project.event("agent_" + action, agent=args.name, card=entry.get("card", ""),
+                  tokens=-1 if tokens is None else tokens)
     print("{} {}{}".format(args.name, entry["state"],
-                           "" if entry.get("tokens") is None else ", {} tokens".format(entry["tokens"])))
+                           "" if tokens is None else ", {} tokens".format(tokens)))
+    if tokens is None:
+        print("warning: tokens unknown (pass --tokens N); the card limit alone decides reuse")
+    return 0
+
+
+def agent_cards(entry):
+    """The distinct cards this agent has taken."""
+    return list(entry.get("cards") or ([entry["card_ref"]] if entry.get("card_ref") else []))
+
+
+def _agent_start(project, agents, args, stamp):
+    if not args.card or not args.model:
+        raise OrcError("agent start needs --card and --model")
+    model = checked_model(args.model)
+    if agents.get(args.name, {}).get("state") == "retired":
+        raise OrcError("{} is retired: start a fresh agent with a new name".format(args.name))
+    path, card = load_card(project, args.card)
+    entry = agents.get(args.name, {"tokens": None, "started": stamp})
+    cards = agent_cards(entry)
+    card_ref = state_key(project, path)
+    if card_ref not in cards:
+        cards.append(card_ref)
+    entry.update({"name": args.name, "card": card_key(path), "card_ref": card_ref, "cards": cards,
+                  "slice": card["meta"].get("slice", ""), "model": model, "last_active": stamp,
+                  "state": "running"})
+    entry.setdefault("started", stamp)
+    agents[args.name] = entry
+    running = sum(1 for a in agents.values() if a.get("state") == "running")
+    limit = project.setting("agent_max_tasks")
+    project.save("agents.json", agents)
+    project.event("agent_start", agent=args.name, card=card_ref, model=model, running=running,
+                  cards=len(cards), limit=limit)
+    print("{} running on {} ({}, card {}/{}); {} agent(s) running".format(
+        args.name, card_key(path), model, len(cards), limit, running))
+    return 0
+
+
+def _agent_retire(project, agents, args, stamp):
+    """Retire an agent for good; its successor reads the handover note."""
+    entry = agents[args.name]
+    if args.note_file:
+        note = Path(args.note_file).resolve()
+        if not note.is_file():
+            raise OrcError("no note file {}".format(args.note_file))
+    else:
+        note = project.path("out") / "{}.handover.md".format(args.name)
+        cards = agent_cards(entry)
+        names = ", ".join(card_key(ref) for ref in cards) or "-"
+        lines = [line.format(name=args.name, cards=len(cards), card_list=names) for line in HANDOVER_TEMPLATE]
+        write_text_atomic(note, "\n".join(lines) + "\n")
+    entry.update({"state": "retired", "last_active": stamp, "handover": _display(note, project.root)})
+    project.save("agents.json", agents)
+    project.event("agent_retire", agent=args.name, cards=len(agent_cards(entry)))
+    print("{} retired; handover note {} (fill it if it holds TODO)".format(args.name, entry["handover"]))
     return 0
 
 
@@ -1365,11 +1456,13 @@ def _agent_pick(project, agents, args):
     target_slice = card["meta"].get("slice", "")
     limit = project.setting("reuse_limit_tokens")
     window = project.setting("cache_minutes")
+    max_cards = project.setting("agent_max_tasks")
+    card_ref = state_key(project, path)
     candidates = [a for a in agents.values() if target_slice and a.get("slice") == target_slice]
     candidates.sort(key=lambda a: a.get("last_active", ""), reverse=True)
     verdict, reason, name, warning = "fresh", "no agent holds slice {}".format(target_slice or "?"), "", ""
     for agent in candidates:
-        refusal, cold = _reuse_refusal(agent, limit, window)
+        refusal, cold = _reuse_refusal(agent, limit, window, max_cards, card_ref)
         if refusal is None or (cold and args.fix):
             verdict, name = "reuse", agent["name"]
             reason = "same slice {}, {} tokens, idle {}".format(
@@ -1385,6 +1478,9 @@ def _agent_pick(project, agents, args):
             print(warning)
     else:
         print("fresh: {}".format(reason))
+        handovers = [a for a in candidates if a.get("state") == "retired" and a.get("handover")]
+        if handovers:
+            print("Read: {}".format(handovers[0]["handover"]))
     return 0
 
 
@@ -1400,14 +1496,17 @@ def _idle_text(agent):
     return "?" if minutes is None else "{:.0f} min".format(minutes)
 
 
-def _reuse_refusal(agent, limit, window):
-    """None when the agent may be reused; else (reason, cold) where cold means only the time rule failed."""
+def _reuse_refusal(agent, limit, window, max_cards, card_ref):
+    """None when the agent may be reused; else (reason, cold) where cold means only the time rule failed.
+    A card the agent already holds (a fix round) takes no new card; unknown tokens leave only the
+    card count as the limit."""
     if agent.get("state") not in ("done", "held"):
         return "{} is {}".format(agent["name"], agent.get("state")), False
+    cards = agent_cards(agent)
+    if card_ref not in cards and len(cards) >= max_cards:
+        return "{} took {} cards = agent_max_tasks {}".format(agent["name"], len(cards), max_cards), False
     tokens = agent.get("tokens")
-    if tokens is None:
-        return "{} context size unknown (agent done --tokens N)".format(agent["name"]), False
-    if tokens >= limit:
+    if tokens is not None and tokens >= limit:
         return "{} context {} >= reuse limit {}".format(agent["name"], tokens, limit), False
     idle = _idle_minutes(agent)
     if idle is None or idle > window:
@@ -3031,13 +3130,14 @@ def build_parser():
     card.add_argument("--force", action="store_true")
     lint = add("lint", "check a card has every field in usable form")
     lint.add_argument("card")
-    agent = add("agent", "agent registry: start|done|hold|list|pick")
-    agent.add_argument("action", choices=["start", "done", "hold", "list", "pick"])
+    agent = add("agent", "agent registry: start|done|hold|retire|list|pick")
+    agent.add_argument("action", choices=["start", "done", "hold", "retire", "list", "pick"])
     agent.add_argument("name", nargs="?")
     agent.add_argument("--card")
     agent.add_argument("--model")
     agent.add_argument("--tokens", type=int)
     agent.add_argument("--fix", action="store_true", help="pick for a fix round: a cold cache only warns")
+    agent.add_argument("--note-file", help="retire: the handover note to point the fresh agent to")
     rounds = add("round", "record a review round: pass|fail")
     rounds.add_argument("card")
     rounds.add_argument("result", choices=["pass", "fail"])
