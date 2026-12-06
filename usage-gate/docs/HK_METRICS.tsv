@@ -1,7 +1,8 @@
-time	machine	commit	boot_chars	handoff_chars	first_fails	offmap	fetched	unused_when	budget_level	coldstart	learned_ids
+time	machine	commit	boot_chars	handoff_chars	first_fails	offmap	fetched	unused_when	budget_level	coldstart	learned_ids	last_verdict	misses	miss_missing_state	miss_wrong_next	miss_stale_ref	miss_missing_rule	miss_wrong_fact	miss_had_to_ask_owner	coldstart_right	coldstart_asked	coldstart_model	learned_active	learned_retired	tune_proposed	tune_applied	check_runs	check_seconds	model	session_tokens	repo	hooks	tasks_changed	fetched_count	unverifiable
 2026-11-20T19:32:16Z	the-Mac	213e0a75cdae5bfa2a7a9661f12741c548c35ada	5229	3514	C6,C11	-	-	4	0	6/6	-
 2026-11-20T20:10:50Z	the-Mac	033c12f2f395254625da7212ea2e92424d8a2a57	6318	4664	-	-	-	4	0	6/6	-
 2026-11-20T21:15:53Z	the-Mac	bb8ff3784a31e073d7d16fc0e22518b205895863	7659	5984	-	-	-	4	0	6/6	-
 2026-11-21T03:51:55Z	the-Mac	03fb02cee7660568a80acec4db47afcf40722ebb	8839	6660	-	-	-	4	0	6/6	-
 2026-11-21T06:57:07Z	the-Mac	9da62224e097056f89f91543c7b66c7f9ad94617	8498	7051	-	-	-	4	0	6/6	-
 2026-11-21T11:05:30Z	the-Mac	e990f6c40c60cc6d4afd2629a2cd9bd79e7723b1	7439	7412	-	-	-	4	0	6/6	-
+2026-12-06T05:38:32Z	MacBookAir	dc19b5b867df57e7f28c41b5cff180f6636e9a44	9821	10915	-	-	docs/SHARE-SPEC.md#6. Automatic update	6	0	8/8	-	OK	0	0	0	0	0	0	0	8	8	smallest	0	0	4	0	3	5.5	-	-	6c35f98f	no	21	1	1
