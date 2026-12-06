@@ -18,16 +18,17 @@
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "d0b0104f7254f554cfe278338314642af237f6261ddaf758023c76a4e5bdfed1",
+        "sha256": "9137230b9f0d177d22151d9c802a40ecd65cdd94e499bdba265c33c2ca0f7300",
         "to": "hk.py"
       }
     },
     "history": [
       5,
-      6
+      6,
+      7
     ],
-    "notes": "questions are asked at the next session start, not in the handoff reply",
-    "version": 6
+    "notes": "doctor shows sharing correctly; questions asked at next session start",
+    "version": 7
   },
   "orchestrate": {
     "files": {
