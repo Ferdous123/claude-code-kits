@@ -60,7 +60,7 @@ DEFAULTS = {
     "format": None,
 }
 
-VERSION = "8"
+VERSION = "9"
 LEARNED_HEADER = ["Id", "Added", "Note", "Evidence", "Last seen"]
 LEARNED_MAX_ROWS = 20
 LEARNED_MAX_CHARS = 2000
