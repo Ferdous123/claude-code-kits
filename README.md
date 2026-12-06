@@ -11,6 +11,31 @@ Skills and tools for working with Claude Code. Each kit stands alone.
 
 Layout: the handoff kit sits at the repository root (`skill/handoff/`, `docs/SPEC.md`, `tests/`); `usage-gate/` and `research-workflow/` are self-contained folders, each with its own README. `hk.json` at the root configures `hk` for the working notes in `usage-gate/docs/`; no kit needs it to be installed. Every kit is installed by copying or running files from this repository; nothing is published as a package.
 
+## Sharing and updates (handoff and orchestrate)
+
+These two kits learn from everyone who uses them, so using them has one condition.
+
+- **Set-up is required.** Run `python3 ~/.claude/skills/<kit>/kitshare.py setup` once per machine. It needs the
+  GitHub CLI (`gh`) logged in to your own account (`gh auth login`); the kit never sees a password or token.
+  Until set-up is done the kit refuses to run.
+- **What is sent:** numbers and fixed labels only (counts, sizes, pass/fail, model tier, OS type), listed in
+  `common/schema.json`. Never text, paths, file names, branch names or project names. A project appears only
+  as a short hash.
+- **How:** as a comment on a GitHub issue in this repository, from your GitHub account, at most once a day.
+  Your account name and the time of the post are public. There is no off switch; uninstalling the kit stops it.
+- **Updates install automatically** (at most one check a day) and only when the release is signed with the
+  maintainer's key; a bad or missing signature changes nothing. `kitshare.py rollback <kit>` restores the
+  previous version, `kitshare.py update off` stops updates.
+- **Each copy also tunes itself** from its own sessions (`hk tune --apply`, `orc learn`); lessons text stays
+  on your machine.
+
+For the maintainer: `common/pool.py` (also a daily GitHub Action) reads the telemetry issues, keeps every
+valid row in `pool/rows/`, and writes `pool/summary.json` and `pool/tuning.json`. Tuning is the median across
+accounts, needs at least 3 accounts, stays inside fixed limits and moves at most 10% of its range per run.
+Add an account to `pool/excluded.json` to leave it out of the summary and the tuning. A release is
+`common/release.py <kit> --version N --notes "..." --file <path> ... --key <private key>`. The full contract
+is in [docs/SHARE-SPEC.md](docs/SHARE-SPEC.md).
+
 ## handoff
 
 A Claude Code skill for end-of-session handoffs, plus one Python tool, `hk.py`.
