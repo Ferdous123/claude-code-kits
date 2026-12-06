@@ -6,7 +6,7 @@
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "4bef022a9dd835367ba870424729e85240b48205257800c7198fefcc76e03834",
+        "sha256": "6756bba9b34590b364d3a8672321c6a624d21665329116927d1563893dbde2ab",
         "to": "schema.json"
       },
       "skill/handoff/FORMAT.md": {
@@ -18,17 +18,18 @@
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "9137230b9f0d177d22151d9c802a40ecd65cdd94e499bdba265c33c2ca0f7300",
+        "sha256": "121d5a08802abf018a101c309e822d96f9c29138c5ba02baf402e9e65d948891",
         "to": "hk.py"
       }
     },
     "history": [
       5,
       6,
-      7
+      7,
+      8
     ],
-    "notes": "doctor shows sharing correctly; questions asked at next session start",
-    "version": 7
+    "notes": "shared schema update",
+    "version": 8
   },
   "orchestrate": {
     "files": {
@@ -37,22 +38,23 @@
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "4bef022a9dd835367ba870424729e85240b48205257800c7198fefcc76e03834",
+        "sha256": "6756bba9b34590b364d3a8672321c6a624d21665329116927d1563893dbde2ab",
         "to": "schema.json"
       },
       "orchestrate/skill/SKILL.md": {
-        "sha256": "12c7eca2556364f1f57738401385ff93742c6a2cad7edab2f6fa933b2a46f9bb",
+        "sha256": "2eaab13d3b9e375fc88fcf4e8c72d41c6be09a242505b62691b6eb23a426777d",
         "to": "SKILL.md"
       },
       "orchestrate/skill/orc.py": {
-        "sha256": "b4115b3abcf8aca3df98b2ed908808790963454b04f7bf953003f3abedeca892",
+        "sha256": "4c0922371af0eb5d1eed0d550c655669b6e63a817919da0bd476a4fba25e64af",
         "to": "orc.py"
       }
     },
     "history": [
-      1
+      1,
+      2
     ],
-    "notes": "first release",
-    "version": 1
+    "notes": "spawn hook asks the owner; no answer in 10 minutes blocks",
+    "version": 2
   }
 }
