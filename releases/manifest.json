@@ -14,19 +14,20 @@
         "to": "FORMAT.md"
       },
       "skill/handoff/SKILL.md": {
-        "sha256": "925cdf8fc220aa2dfbfc6d6242e17ca5173b2bf053a10f4cd99d989adf135675",
+        "sha256": "0de9c98a177e46ad2d3b52dd2348c3825b5ccc0db97b5805275663b88f19b778",
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "83fb7b97dbc51ec91f44e9b13182f02199980fa0635de162c339c2f50acf5bdc",
+        "sha256": "d0b0104f7254f554cfe278338314642af237f6261ddaf758023c76a4e5bdfed1",
         "to": "hk.py"
       }
     },
     "history": [
-      5
+      5,
+      6
     ],
-    "notes": "v5: checker fixes, real measurements, quiz that can fail, self-tuning, required sharing",
-    "version": 5
+    "notes": "questions are asked at the next session start, not in the handoff reply",
+    "version": 6
   },
   "orchestrate": {
     "files": {
