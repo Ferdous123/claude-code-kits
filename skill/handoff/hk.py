@@ -1909,13 +1909,15 @@ def pass_row_problem(ctx, row, label):
 
     The row must have run the command hk.json configures for its label. Its log must be in .hk/logs
     and name the row's commit on its first line. A row from another machine whose log is not here, and
-    a row written before v5 (a log without that line, or older than the first v5 metrics row), WARN."""
+    a row written before v5 (a log without that line, or no log here and older than the first v5 metrics row), WARN."""
     configured = ctx["cfg"]["checks"].get(label)
     if configured and row[8] != clean_field(configured):
         return "fail", "ran '%s', not the configured command '%s'" % (row[8], configured)
+    first = local_logs(ctx).get(row[7])
+    if first is not None and "commit=%s" % row[2] in first:
+        return "", ""   # its own log here proves it, however old the row (a new project's first check runs before its first metrics row)
     if ctx.get("v5_since") and row[0] < ctx["v5_since"]:
         return "warn", UNVERIFIABLE_OLD
-    first = local_logs(ctx).get(row[7])
     if first is None:
         if row[1] != this_machine():
             return "warn", UNVERIFIABLE_OTHER

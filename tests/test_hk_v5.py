@@ -1226,6 +1226,14 @@ class TestReplayFixes(V5Case):
         out = self.assertOk()
         self.assertIn("pre-v5 pass row", out)
 
+    def test_first_pass_row_with_its_log_is_not_pre_v5(self):
+        """A new project runs its first check before its first metrics row: the row's own log here proves it, so it is no pre-v5 WARN."""
+        self.write_metrics([{"time": "2999-01-01T00:00:00Z"}])
+        self.p.commit_push("first v5 metrics row is newer than the pass row, log still here")
+        out = self.assertOk()
+        self.assertNotIn("pre-v5", out)
+        self.assertRegex(out.strip().split("\n")[-1], r"^HANDOFF OK main@")
+
 
 if __name__ == "__main__":
     unittest.main()
