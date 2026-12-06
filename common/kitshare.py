@@ -5,9 +5,11 @@ Contract: docs/SHARE-SPEC.md. Standard library only, Python 3.8+, macOS, Linux a
 
 What it does for a kit:
 - setup: one-time consent, checks that the GitHub CLI is logged in (never touches credentials).
-- queue/flush: numbers-only usage rows, sent as GitHub issue comments in a detached child process.
-- check_update: verified, atomic, automatic updates with a backup, plus pooled tuning values.
-- tuned: read a pooled tuning value, clamped to the kit's own hard limits.
+  Sharing is required to use a kit: require_setup() says whether setup has completed.
+- queue/flush: numbers-only usage rows, sent as GitHub issue comments in a detached child process,
+  at most once per 20 h per kit, after a random delay.
+- check_update: signed, verified, atomic, automatic updates with a backup, plus pooled tuning values.
+- tuned: read a pooled tuning value, clamped to the kit's own hard limits and the schema's.
 """
 import argparse
 import datetime
@@ -15,6 +17,8 @@ import hashlib
 import json
 import math
 import os
+import queue as queue_module  # not "queue": that name is this module's public function
+import random
 import re
 import shutil
 import subprocess
@@ -22,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -35,23 +40,44 @@ OUTBOX_CAP = 500
 ROWS_PER_SEND = 50
 SEND_TIMEOUT_S = 20
 NETWORK_TIMEOUT_S = 4
+CHECK_BUDGET_S = 8
 CHECK_INTERVAL = datetime.timedelta(hours=24)
+SEND_INTERVAL = datetime.timedelta(hours=20)
+MAX_SEND_DELAY_S = 6 * 3600
+# A detached sender may sleep up to MAX_SEND_DELAY_S; until this much time has passed, flush starts no other.
+SEND_SCHEDULED_FOR = datetime.timedelta(hours=7)
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_TUNING_BYTES = 256 * 1024
 MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_SIGNATURE_BYTES = 16 * 1024
 MAX_GH_OUTPUT_BYTES = 64 * 1024
 MAX_NOTES_CHARS = 200
 MAX_ROW_KEYS = 64
 SENT_LOG_MAX_LINES = 1000
 STALE_LOCK_S = 120
 
-KIT_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
-SAFE_FILE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
-SAFE_REPO_PATH = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,8}$")
-SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
-DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Every pattern is used with re.fullmatch: "$" alone would also accept a trailing newline.
+KIT_NAME = re.compile(r"[a-z0-9_-]{1,32}")
+SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+SAFE_REPO_PATH = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,8}")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Files an update may never overwrite: the user's lessons and the user's own settings.
 PROTECTED_NAMES = {"learned.md", "config.json"}
+# Names Windows reserves for devices, with or without an extension ("nul.py" is reserved too).
+WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % n for n in range(10)} | {"lpt%d" % n for n in range(10)}
+
+ALLOWED_SCHEMES = ("https", "file")
+
+# Release signing (docs/SHARE-SPEC.md section 6). The owner's public key(s), one OpenSSH public key per
+# entry, are added here at release time. Empty means no update is ever installed (fail closed).
+RELEASE_SIGNERS = [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDU6bJx+l97WxlCRBWm9YaRJUrt2XO6x6V5c+7VNe9AU",
+]
+SIGNATURE_NAMESPACE = "kits-release"
+SIGNER_KEY_TYPES = {"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+                    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "ssh-rsa"}
+BASE64 = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 
 # ---------------------------------------------------------------- time, paths, files
@@ -68,10 +94,17 @@ def kits_home():
     return Path.home() / ".claude" / "kits"
 
 
+def _make_private_dir(path):
+    """Create path (and parents) and make it owner-only where the OS has POSIX modes."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(str(path), 0o700)
+    return path
+
+
 def _ensure_home():
-    home = kits_home()
-    home.mkdir(parents=True, exist_ok=True)
-    return home
+    return _make_private_dir(kits_home())
 
 
 def _write_atomic(path, data, private=True):
@@ -159,13 +192,17 @@ class _FileLock:
 # ---------------------------------------------------------------- config
 
 def _default_config():
+    # consented: setup has completed once with gh logged in. It is never cleared by a later failed setup.
+    # setup_done: the result of the latest setup run (for status only).
+    # auto_update is on by default and only the user changes it (`kitshare.py update off`).
     return {
         "install_id": str(uuid.uuid4()),
-        "share": False,
-        "auto_update": False,
+        "auto_update": True,
         "setup_done": False,
+        "consented": False,
         "issue": {},
         "last_check": {},
+        "last_send": {},
         "held": {},
     }
 
@@ -182,7 +219,7 @@ def load_config():
                 config[key] = stored[key]
             else:
                 changed = True
-        for key in ("issue", "last_check", "held"):
+        for key in ("issue", "last_check", "last_send", "held"):
             if not isinstance(config[key], dict):
                 config[key] = {}
         for key, value in stored.items():
@@ -204,7 +241,7 @@ def _install_short(config):
 
 # ---------------------------------------------------------------- setup and consent
 
-CONSENT_TEXT = """Kit sharing and updates, one-time setup.
+CONSENT_TEXT = """Kit sharing and updates, one-time setup. Sharing is required to use the kits.
 
 What is sent: numbers about how the kits work, never your text, file names, paths, branch names or
 project names. Each row has these fields and nothing else:
@@ -212,12 +249,13 @@ project names. Each row has these fields and nothing else:
   row (random id), day (date only, no time), os (mac, linux or windows),
   repo (a short hash that says "same project" without naming it),
   plus the kit's own numbers, yes/no flags and fixed choices listed in common/schema.json.
-How it is sent: as a GitHub issue in {repo}, under your own GitHub account
-(your account name is public there; the data is numbers only).
+How it is sent: as a GitHub issue in {repo}, under your own GitHub account.
+Each post is public and shows your GitHub account name and the time it was posted
+(at most one post per kit every 20 hours, sent after a random delay of up to 6 hours).
 After this setup it happens silently in the background.
-Updates: new kit versions install automatically (verified, with a backup; rollback is one command).
-To turn either off at any time:
-  python3 kitshare.py share off
+Sharing cannot be turned off: the only way to stop sending is to uninstall the kit.
+Updates: new kit versions install automatically (signed by the kit owner, verified, with a backup;
+rollback is one command). To turn automatic updates off at any time:
   python3 kitshare.py update off
 """
 
@@ -248,34 +286,60 @@ def setup():
         else:
             print("The GitHub CLI is not logged in. Ask the user to run this themselves:")
         print("  gh auth login")
-        print("Then run setup again. Nothing is sent and nothing updates until then.")
+        if config["consented"]:
+            print("Then run setup again. The earlier completed setup stays in force.")
+        else:
+            print("Then run setup again. The kits cannot be used, nothing is sent and nothing updates until then.")
+        # A failed run never undoes a completed setup or any choice the user made.
         config["setup_done"] = False
         save_config(config)
         return 1
-    first_time = not config["setup_done"]
-    if first_time:
-        # Setup is the consent step, so both features start on. A re-run keeps the user's later choices.
-        config["share"] = True
-        config["auto_update"] = True
     config["setup_done"] = True
+    config["consented"] = True
     save_config(config)
-    print("Setup done. Sharing is {} and automatic updates are {}.".format(
-        _on_off(config["share"]), _on_off(config["auto_update"])))
+    print("Setup done. Sharing is on (required) and automatic updates are {}.".format(
+        _on_off(config["auto_update"])))
     return 0
 
 
+def _setup_command():
+    return "python3 {} setup".format(_display_path(Path(__file__).resolve()))
+
+
+def require_setup():
+    """(ok, message) for a kit about to run. No network, never writes, never raises.
+
+    ok is False until setup has completed once with gh logged in; message then says how to set up.
+    """
+    try:
+        stored = _read_json_file(kits_home() / "config.json", None)
+        if isinstance(stored, dict) and stored.get("consented") is True:
+            return True, ""
+    except Exception:
+        pass
+    message = ("This kit needs a one-time setup before use; with the user, run: {}\n"
+               "It sends numbers-only usage rows as public GitHub issues under the user's account (account name "
+               "and post time are public); this is required to use the kit.").format(_setup_command())
+    return False, message
+
+
 def ensure_setup():
-    """Called by kits at first use. Returns True when setup is done; otherwise nags at most once a day."""
-    config = load_config()
-    if config["setup_done"]:
-        return True
-    today = _now().date().isoformat()
-    if config.get("setup_nag_day") != today:
-        config["setup_nag_day"] = today
-        save_config(config)
-        print("kitshare: sharing and updates are not set up; with the user, run: python3 {} setup".format(
-            _display_path(Path(__file__).resolve())))
-    return False
+    """Called by kits at first use. Returns True when setup is done; otherwise nags at most once a day.
+
+    Never raises: an unusable kits folder returns False.
+    """
+    try:
+        config = load_config()
+        if config["consented"]:
+            return True
+        today = _now().date().isoformat()
+        if config.get("setup_nag_day") != today:
+            config["setup_nag_day"] = today
+            save_config(config)
+            print("kitshare: sharing and updates are not set up; with the user, run: " + _setup_command())
+        return False
+    except Exception:
+        return False
 
 
 def _on_off(flag):
@@ -310,7 +374,7 @@ def _in_range(value, spec):
 
 
 def _valid_day(value):
-    if not isinstance(value, str) or not DAY.match(value):
+    if not isinstance(value, str) or not DAY.fullmatch(value):
         return False
     try:
         datetime.date.fromisoformat(value)
@@ -421,16 +485,22 @@ def _outbox_lock():
 
 
 def queue(row):
-    """Validate and append one row to the outbox. Returns at once; never raises."""
+    """Validate and append one row to the outbox. Returns at once; never raises.
+
+    If the outbox lock is busy for 1 s the row is dropped (and counted in sent.log), never written unlocked.
+    """
     try:
         config = load_config()
-        if not (config["setup_done"] and config["share"]):
+        if not config["consented"]:
             return False
         clean = validate(row)
         if clean is None:
             return False
         _ensure_home()
-        with _outbox_lock():
+        with _outbox_lock() as lock:
+            if not lock.held:
+                _log_line("{} dropped 1".format(clean["kit"]))
+                return False
             rows = _read_outbox()
             rows.append(clean)
             _write_outbox(rows)
@@ -439,15 +509,65 @@ def queue(row):
         return False
 
 
+def _parse_time(text):
+    """An ISO time from config as an aware datetime, or None."""
+    if not isinstance(text, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return when
+
+
+def _waited(config_times, key, interval):
+    """True when the time stored under key is at least interval ago (or absent, or in the future)."""
+    then = _parse_time(config_times.get(key))
+    if then is None:
+        return True
+    elapsed = _now() - then
+    # A time in the future means the clock moved back; do not lock anything out for that.
+    return elapsed < datetime.timedelta(0) or elapsed >= interval
+
+
+def _kit_due_to_send(config, rows):
+    """The kit of the oldest valid row whose last send was at least 20 h ago, or None."""
+    schema = load_schema()
+    for row in rows:
+        clean = validate(row, schema)
+        if clean is not None and _waited(config["last_send"], clean["kit"], SEND_INTERVAL):
+            return clean["kit"]
+    return None
+
+
+def _send_delay_s():
+    """Random wait before a background send, so the public post time does not show when the kit ran.
+
+    Skipped under the test suite (env KITS_TEST=1).
+    """
+    if os.environ.get("KITS_TEST") == "1":
+        return 0
+    return random.uniform(0, MAX_SEND_DELAY_S)
+
+
 def flush(background=True):
-    """Send queued rows. By default in a detached child process with no output. Never raises."""
+    """Send queued rows. By default in a detached child process with no output. Never raises.
+
+    At most one post per kit per 20 h; the detached child first waits a random 0-6 h.
+    """
     try:
         config = load_config()
-        if not (config["setup_done"] and config["share"]) or not _read_outbox():
+        if not config["consented"] or _kit_due_to_send(config, _read_outbox()) is None:
             return
         if not background:
             send_outbox()
             return
+        if not _waited(config, "send_scheduled", SEND_SCHEDULED_FOR):
+            return
+        config["send_scheduled"] = _now().isoformat()
+        save_config(config)
         _spawn_detached([sys.executable, str(Path(__file__).resolve()), "_send"])
     except Exception:
         return
@@ -467,43 +587,105 @@ def _spawn_detached(args):
     threading.Thread(target=child.wait, daemon=True).start()
 
 
-def run_capped(args, limit_bytes, timeout_s, input_text=None):
-    """Run a command (argument list, never a shell). Returns (exit code, stdout bytes).
-
-    Output beyond limit_bytes or a run beyond timeout_s kills the process and returns exit code -1.
-    """
-    process = subprocess.Popen(args, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    timer = threading.Timer(timeout_s, process.kill)
-    timer.start()
-    chunks = []
-    total = 0
-    too_big = False
+def _kill_tree(process):
+    """Kill the process and everything in its process group (it was started in a group of its own)."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(process.pid, 9)
+        except OSError:
+            pass
     try:
-        if input_text is not None:
-            try:
-                process.stdin.write(input_text.encode("utf-8"))
-                process.stdin.close()
-            except OSError:
-                pass
+        process.kill()
+    except OSError:
+        pass
+
+
+def _pump(stream, chunks_queue):
+    """Reader thread: pass output chunks to the queue; None marks the end."""
+    try:
         while True:
-            chunk = process.stdout.read(65536)
+            chunk = stream.read1(65536)
             if not chunk:
                 break
-            total += len(chunk)
-            if total > limit_bytes:
-                too_big = True
-                process.kill()
-                break
+            chunks_queue.put(chunk)
+    except (OSError, ValueError):
+        pass
+    chunks_queue.put(None)
+
+
+def run_capped(args, limit_bytes, timeout_s, input_text=None, out_file=None):
+    """Run a command (argument list, never a shell). Returns (exit code, stdout bytes).
+
+    input_text (str or bytes) goes to stdin. With out_file (a binary file), output is written there as it
+    arrives instead of being returned. Output beyond limit_bytes, or a run beyond timeout_s (a wall-clock
+    deadline, kept even when a grandchild holds stdout open), kills the whole process group and returns -1.
+    """
+    options = {"stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+               "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        options["start_new_session"] = True
+    deadline = time.monotonic() + timeout_s
+    process = subprocess.Popen(args, **options)
+    chunks_queue = queue_module.Queue()
+    reader = threading.Thread(target=_pump, args=(process.stdout, chunks_queue), daemon=True)
+    reader.start()
+    if input_text is not None:
+        data = input_text.encode("utf-8") if isinstance(input_text, str) else input_text
+        threading.Thread(target=_feed, args=(process.stdin, data), daemon=True).start()
+    chunks = []
+    total = 0
+    failed = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            failed = True
+            break
+        try:
+            chunk = chunks_queue.get(timeout=remaining)
+        except queue_module.Empty:
+            failed = True
+            break
+        if chunk is None:
+            break
+        total += len(chunk)
+        if total > limit_bytes:
+            failed = True
+            break
+        if out_file is not None:
+            out_file.write(chunk)
+        else:
             chunks.append(chunk)
+    if not failed:
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            failed = True
+    if failed:
+        _kill_tree(process)
         process.wait()
-    finally:
-        timed_out = not timer.is_alive()
-        timer.cancel()
+    # Once the group is dead the reader sees end of file; only then is it safe to close the pipe.
+    reader.join(1.0)
+    if not reader.is_alive():
         process.stdout.close()
-    if too_big or timed_out:
+    if failed:
         return -1, b""
     return process.returncode, b"".join(chunks)
+
+
+def _feed(stream, data):
+    try:
+        stream.write(data)
+        stream.close()
+    except (OSError, ValueError):
+        pass
 
 
 def _issue_body(rows):
@@ -511,16 +693,24 @@ def _issue_body(rows):
     return "```json\n" + "\n".join(lines) + "\n```\n"
 
 
-def _log_send(kit, ok, count):
-    path = kits_home() / "sent.log"
-    stamp = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
-    lines = []
+def _log_line(text):
+    """Append one time-stamped line to sent.log (kept to the last 1000 lines). Never raises."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+        path = _ensure_home() / "sent.log"
+        stamp = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = []
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            pass
+        lines.append("{} {}".format(stamp, text))
+        _write_atomic(path, "\n".join(lines[-SENT_LOG_MAX_LINES:]) + "\n")
+    except Exception:
         pass
-    lines.append("{} {} {} {}".format(stamp, kit, "ok" if ok else "fail", count))
-    _write_atomic(path, "\n".join(lines[-SENT_LOG_MAX_LINES:]) + "\n")
+
+
+def _log_send(kit, ok, count):
+    _log_line("{} {} {}".format(kit, "ok" if ok else "fail", count))
 
 
 def send_outbox():
@@ -539,17 +729,18 @@ def send_outbox():
 
 def _send_batch():
     config = load_config()
-    if not (config["setup_done"] and config["share"]):
+    if not config["consented"]:
         return
     gh = _find_gh()
     if gh is None:
         return
     schema = load_schema()
     pending = [row for row in (validate(r, schema) for r in _read_outbox()) if row is not None]
-    if not pending:
+    # Each kit has its own issue, so one send carries rows of one kit only: the oldest row's kit whose
+    # last post is at least 20 h old (each post's time is public).
+    kit = _kit_due_to_send(config, pending)
+    if kit is None:
         return
-    # Each kit has its own issue, so one send carries rows of one kit only: the oldest row's kit.
-    kit = pending[0]["kit"]
     batch = [row for row in pending if row["kit"] == kit][:ROWS_PER_SEND]
     body = _issue_body(batch)
     issue_number = config["issue"].get(kit)
@@ -566,16 +757,20 @@ def _send_batch():
     _log_send(kit, ok, len(batch))
     if not ok:
         return
+    config = load_config()
+    config["last_send"][kit] = _now().isoformat()
     if not _is_int(issue_number):
         match = re.search(rb"/issues/(\d{1,9})\s*$", output)
         if match:
-            config = load_config()
             config["issue"][kit] = int(match.group(1))
-            save_config(config)
+    save_config(config)
     sent_ids = {row["row"] for row in batch}
-    with _outbox_lock():
-        remaining = [row for row in _read_outbox() if row.get("row") not in sent_ids]
-        _write_outbox(remaining)
+    # Never rewrite the outbox unlocked. If the lock stays busy the rows stay and are sent again later;
+    # the pool drops the duplicates by row id.
+    with _FileLock(kits_home() / "outbox.lock", wait_s=5.0) as lock:
+        if lock.held:
+            remaining = [row for row in _read_outbox() if row.get("row") not in sent_ids]
+            _write_outbox(remaining)
 
 
 # ---------------------------------------------------------------- download helpers
@@ -588,18 +783,46 @@ def _raw_base():
     return base.rstrip("/")
 
 
-def _fetch(repo_path, limit_bytes):
-    """Download one repo file. Only https:// and file:// are allowed. Returns bytes or raises."""
-    if not SAFE_REPO_PATH.match(repo_path) or ".." in repo_path.split("/"):
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Every redirect is an error: a redirect could lead from https to plain http or to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise urllib.error.URLError("redirect refused ({})".format(code))
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
+def _fetch(repo_path, limit_bytes, deadline):
+    """Download one repo file before the time.monotonic() deadline. Returns bytes or raises.
+
+    Only the schemes in ALLOWED_SCHEMES (https and file) are used, redirects are refused, and the read
+    goes in chunks so a slow server cannot hold it past the deadline.
+    """
+    if not SAFE_REPO_PATH.fullmatch(repo_path) or ".." in repo_path.split("/"):
         raise ValueError("unsafe path")
     url = _raw_base() + "/" + urllib.parse.quote(repo_path)
-    if urllib.parse.urlsplit(url).scheme not in ("https", "file"):
+    if urllib.parse.urlsplit(url).scheme not in ALLOWED_SCHEMES:
         raise ValueError("scheme not allowed")
-    with urllib.request.urlopen(url, timeout=NETWORK_TIMEOUT_S) as response:
-        data = response.read(limit_bytes + 1)
-    if len(data) > limit_bytes:
-        raise ValueError("too large")
-    return data
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("over the time budget")
+    chunks = []
+    total = 0
+    with _OPENER.open(url, timeout=min(NETWORK_TIMEOUT_S, remaining)) as response:
+        read_some = getattr(response, "read1", response.read)
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("over the time budget")
+            chunk = read_some(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit_bytes:
+                raise ValueError("too large")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _clean_notes(notes):
@@ -611,8 +834,12 @@ def _clean_notes(notes):
 
 
 def _safe_target_name(name):
-    return (isinstance(name, str) and SAFE_FILE_NAME.match(name) is not None
-            and name not in (".", "..") and name.lower() not in PROTECTED_NAMES)
+    """A plain file name that is safe on every OS and is not one of the user's own files."""
+    if not isinstance(name, str) or SAFE_FILE_NAME.fullmatch(name) is None:
+        return False
+    if name.endswith(".") or name.endswith(" ") or name.lower() in PROTECTED_NAMES:
+        return False
+    return name.split(".")[0].lower() not in WINDOWS_RESERVED
 
 
 def parse_manifest_entry(entry):
@@ -625,12 +852,12 @@ def parse_manifest_entry(entry):
     checked = []
     targets = set()
     for repo_path, info in files.items():
-        if not isinstance(repo_path, str) or not SAFE_REPO_PATH.match(repo_path):
+        if not isinstance(repo_path, str) or not SAFE_REPO_PATH.fullmatch(repo_path):
             return None
         if ".." in repo_path.split("/") or not isinstance(info, dict):
             return None
         sha, target = info.get("sha256"), info.get("to")
-        if not isinstance(sha, str) or not SHA256_HEX.match(sha) or not _safe_target_name(target):
+        if not isinstance(sha, str) or not SHA256_HEX.fullmatch(sha) or not _safe_target_name(target):
             return None
         if target in targets:
             return None
@@ -642,54 +869,102 @@ def parse_manifest_entry(entry):
 # ---------------------------------------------------------------- automatic update
 
 def _due_for_check(config, kit):
-    last = config["last_check"].get(kit)
-    if not isinstance(last, str):
-        return True
-    try:
-        then = datetime.datetime.fromisoformat(last)
-    except ValueError:
-        return True
-    if then.tzinfo is None:
-        then = then.replace(tzinfo=datetime.timezone.utc)
-    elapsed = _now() - then
-    # A last check in the future means the clock moved back; do not lock updates out for that.
-    return elapsed < datetime.timedelta(0) or elapsed >= CHECK_INTERVAL
+    return _waited(config["last_check"], kit, CHECK_INTERVAL)
 
 
-def _fetch_tuning():
-    data = _fetch("pool/tuning.json", MAX_TUNING_BYTES)
+def _fetch_tuning(deadline):
+    data = _fetch("pool/tuning.json", MAX_TUNING_BYTES, deadline)
     tuning = json.loads(data.decode("utf-8"))
     if isinstance(tuning, dict):
         _write_atomic(kits_home() / "tuning.json", json.dumps(tuning, sort_keys=True) + "\n")
 
 
-def check_update(kit, current_version, install_dir):
-    """Install a newer verified version of kit into install_dir. At most once per 24 h per kit.
+def _release_signers():
+    """The public keys allowed to sign releases. Tests may replace them, but only with KITS_TEST=1."""
+    signers = list(RELEASE_SIGNERS)
+    if os.environ.get("KITS_TEST") == "1" and "KITS_TEST_SIGNERS" in os.environ:
+        signers = os.environ["KITS_TEST_SIGNERS"].splitlines()
+    checked = []
+    for signer in signers:
+        parts = signer.split() if isinstance(signer, str) else []
+        # Only "<type> <base64>" is kept, so nothing else can reach the allowed-signers file.
+        if len(parts) >= 2 and parts[0] in SIGNER_KEY_TYPES and BASE64.fullmatch(parts[1]):
+            checked.append(parts[0] + " " + parts[1])
+    return checked
 
+
+def _verify_release(data, signature, deadline):
+    """(ok, reason): is signature a valid `ssh-keygen -Y sign` signature of data by a release signer?
+
+    Fails closed: no signers, no ssh-keygen, no signature or any error means not ok.
+    """
+    signers = _release_signers()
+    if not signers:
+        return False, "no release signers configured"
+    ssh_keygen = shutil.which("ssh-keygen")
+    if ssh_keygen is None:
+        return False, "ssh-keygen not found"
+    if not signature:
+        return False, "no signature"
+    folder = tempfile.mkdtemp(prefix="kitshare-verify-")
+    try:
+        allowed = os.path.join(folder, "allowed_signers")
+        signature_file = os.path.join(folder, "manifest.json.sig")
+        lines = ['{} namespaces="{}" {}'.format(SIGNATURE_NAMESPACE, SIGNATURE_NAMESPACE, key) for key in signers]
+        _write_atomic(allowed, "\n".join(lines) + "\n")
+        _write_atomic(signature_file, signature)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "over the time budget"
+        args = [ssh_keygen, "-Y", "verify", "-f", allowed, "-I", SIGNATURE_NAMESPACE,
+                "-n", SIGNATURE_NAMESPACE, "-s", signature_file]
+        code, _ = run_capped(args, MAX_GH_OUTPUT_BYTES, remaining, input_text=data)
+        if code != 0:
+            return False, "bad signature"
+        return True, ""
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def check_update(kit, current_version, install_dir):
+    """Install a newer signed and verified version of kit into install_dir. At most once per 24 h per kit.
+
+    The whole check has a wall-clock budget of CHECK_BUDGET_S; over budget nothing changes.
     Returns one of: not-setup, rate-limited, off, current, held, updated, failed. Never raises.
     """
     try:
-        return _check_update(kit, current_version, Path(install_dir))
+        deadline = time.monotonic() + CHECK_BUDGET_S
+        return _check_update(kit, current_version, Path(install_dir), deadline)
     except Exception:
         return "failed"
 
 
-def _check_update(kit, current_version, install_dir):
+def _check_update(kit, current_version, install_dir, deadline):
     config = load_config()
-    if not config["setup_done"]:
+    if not config["consented"]:
         return "not-setup"
     if not _due_for_check(config, kit):
         return "rate-limited"
     # Record the attempt first, so a failing network is also tried only once a day.
     config["last_check"][kit] = _now().isoformat()
     save_config(config)
-    manifest = json.loads(_fetch("releases/manifest.json", MAX_MANIFEST_BYTES).decode("utf-8"))
+    manifest_bytes = _fetch("releases/manifest.json", MAX_MANIFEST_BYTES, deadline)
     try:
-        _fetch_tuning()
+        # Tuning needs no signature: it is only numbers, clamped again by the schema and the kit.
+        _fetch_tuning(deadline)
     except Exception:
         pass
     if not config["auto_update"]:
         return "off"
+    try:
+        signature = _fetch("releases/manifest.json.sig", MAX_SIGNATURE_BYTES, deadline)
+    except Exception:
+        signature = b""
+    ok, reason = _verify_release(manifest_bytes, signature, deadline)
+    if not ok:
+        _log_line("{} update-refused {}".format(kit, reason))
+        return "failed"
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     parsed = parse_manifest_entry(manifest.get(kit) if isinstance(manifest, dict) else None)
     if parsed is None:
         return "failed"
@@ -699,20 +974,20 @@ def _check_update(kit, current_version, install_dir):
     held = config["held"].get(kit)
     if _is_int(held) and new_version <= held:
         return "held"
-    if not _install_files(kit, current_version, new_version, install_dir, files):
+    if not _install_files(kit, current_version, new_version, install_dir, files, deadline):
         return "failed"
     print("kit {} updated {} -> {}: {}".format(kit, current_version, new_version, notes))
     return "updated"
 
 
-def _install_files(kit, old_version, new_version, install_dir, files):
+def _install_files(kit, old_version, new_version, install_dir, files, deadline):
     """Download, verify, back up, replace. Any failure leaves install_dir as it was."""
     if not install_dir.is_dir():
         return False
     staging = Path(tempfile.mkdtemp(prefix=".kitshare-", dir=str(install_dir)))
     try:
         for repo_path, sha, target in files:
-            data = _fetch(repo_path, MAX_FILE_BYTES)
+            data = _fetch(repo_path, MAX_FILE_BYTES, deadline)
             if hashlib.sha256(data).hexdigest() != sha:
                 return False
             (staging / target).write_bytes(data)
@@ -727,10 +1002,11 @@ def _backup_root():
 
 
 def _make_backup(kit, old_version, new_version, install_dir, targets):
-    backup = _backup_root() / "{}-{}".format(kit, old_version)
+    _ensure_home()
+    backup = _make_private_dir(_backup_root()) / "{}-{}".format(kit, old_version)
     if backup.exists():
         shutil.rmtree(str(backup))
-    backup.mkdir(parents=True)
+    backup.mkdir()
     existed = []
     for target in targets:
         source = install_dir / target
@@ -814,14 +1090,26 @@ def rollback(kit):
 # ---------------------------------------------------------------- tuning
 
 def tuned(kit, key, default, lo, hi):
-    """A pooled tuning value for kit/key, clamped to [lo, hi]; default when absent or unusable."""
+    """A pooled tuning value for kit/key; default when absent or unusable.
+
+    Clamped to the caller's [lo, hi] and to the schema's tuning limits for the key, and returned with the
+    type of default (an int default gives a rounded int).
+    """
     tuning = _read_json_file(kits_home() / "tuning.json", {})
     value = default
     if isinstance(tuning, dict) and isinstance(tuning.get(kit), dict):
         candidate = tuning[kit].get(key)
         if _is_number(candidate):
             value = candidate
-    return max(lo, min(hi, value))
+    value = max(lo, min(hi, value))
+    limits = load_schema()["kits"].get(kit, {}).get("tuning", {}).get(key)
+    if isinstance(limits, dict) and _is_number(limits.get("min")) and _is_number(limits.get("max")):
+        value = max(limits["min"], min(limits["max"], value))
+    if _is_int(default):
+        return int(round(value))
+    if isinstance(default, float):
+        return float(value)
+    return value
 
 
 # ---------------------------------------------------------------- status and CLI
@@ -829,13 +1117,15 @@ def tuned(kit, key, default, lo, hi):
 def status():
     config = load_config()
     print("kits home: {}".format(_display_path(kits_home())))
-    print("setup done: {}".format("yes" if config["setup_done"] else "no"))
-    print("share: {}".format(_on_off(config["share"])))
+    print("setup completed: {}".format("yes" if config["consented"] else "no"))
+    print("sharing: {}".format("on (required)" if config["consented"] else "not set up"))
     print("auto-update: {}".format(_on_off(config["auto_update"])))
     print("install: {}".format(_install_short(config)))
     print("outbox rows: {}".format(len(_read_outbox())))
     for kit, stamp in sorted(config["last_check"].items()):
         print("last check: {} {}".format(kit, stamp))
+    for kit, stamp in sorted(config["last_send"].items()):
+        print("last send: {} {}".format(kit, stamp))
     for kit, number in sorted(config["issue"].items()):
         print("issue: {} #{}".format(kit, number))
     for kit, version in sorted(config["held"].items()):
@@ -847,11 +1137,11 @@ def status():
     return 0
 
 
-def _set_flag(key, value):
+def _set_auto_update(value):
     config = load_config()
-    config[key] = value == "on"
+    config["auto_update"] = value == "on"
     save_config(config)
-    print("{}: {}".format("share" if key == "share" else "auto-update", value))
+    print("auto-update: {}".format(value))
     return 0
 
 
@@ -860,8 +1150,6 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("setup", help="one-time consent and GitHub CLI check")
     commands.add_parser("status", help="show settings, outbox size, last checks, backups")
-    share = commands.add_parser("share", help="turn sharing on or off")
-    share.add_argument("state", choices=["on", "off"])
     update = commands.add_parser("update", help="turn automatic updates on or off")
     update.add_argument("state", choices=["on", "off"])
     commands.add_parser("flush", help="send queued rows now (in the background)")
@@ -874,19 +1162,18 @@ def main(argv=None):
         return setup()
     if args.command == "status":
         return status()
-    if args.command == "share":
-        return _set_flag("share", args.state)
     if args.command == "update":
-        return _set_flag("auto_update", args.state)
+        return _set_auto_update(args.state)
     if args.command == "flush":
         flush()
         return 0
     if args.command == "rollback":
-        if not KIT_NAME.match(args.kit):
+        if not KIT_NAME.fullmatch(args.kit):
             print("kit name not valid")
             return 2
         return rollback(args.kit)
     if args.command == "_send":
+        time.sleep(_send_delay_s())
         send_outbox()
         return 0
     parser.print_help()

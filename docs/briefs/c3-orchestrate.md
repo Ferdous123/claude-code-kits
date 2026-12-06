@@ -42,3 +42,6 @@ Work in three parts, commit after each, and keep `.orc-progress.md` in the workt
 
 ## Report (max 15 lines)
 status · branch@sha · parts A/B/C done or where stopped · test count · commands implemented/not · deviations from SKILL.md · open questions
+
+## Resuming
+Parts A and B are committed (see `.orc-progress.md`). An earlier builder was interrupted in Part C with uncommitted edits (orc.py, common/schema.json, orchestrate/install.py). First: `git diff --stat`, run the tests, keep what is right, commit a checkpoint, then finish Part C. Do not redo A or B.

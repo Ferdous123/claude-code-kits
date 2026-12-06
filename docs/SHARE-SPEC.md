@@ -2,30 +2,40 @@
 
 Binding for every kit in this repository. One implementation: `common/kitshare.py` (standard library only,
 Python 3.8+, works on macOS, Linux, Windows). Each kit's installer copies it next to the kit's own script.
-Owner decisions (2026-12-06): sharing is on after a one-time setup and then silent; updates are fully
-automatic; lessons text stays local, only numbers are pooled.
+Owner decisions (2026-12-06): sharing is required to use a kit (one-time setup, then silent; there is no off
+switch, the only way to stop sending is to uninstall the kit); updates are fully automatic and signed;
+everyone's rows are kept and the owner excludes accounts later; lessons text stays local, only numbers are pooled.
 
 ## 1. Local state (per user, never in a project)
 
 `~/.claude/kits/` (override with env `KITS_HOME` for tests):
-- `config.json`: `{"install_id": "<uuid4>", "share": true|false, "auto_update": true|false, "setup_done": bool,
-  "issue": {"<kit>": <number>}, "last_check": "<iso>"}`. `install_id` is random, derived from nothing.
-- `outbox.jsonl`: rows not yet sent. `sent.log`: one line per send (time, kit, ok/fail). `backup/<kit>-<version>/`.
-- `tuning.json`: last pooled tuning fetched (see 4).
+- `config.json`: `{"install_id": "<uuid4>", "auto_update": true|false, "consented": bool, "setup_done": bool,
+  "issue": {"<kit>": <number>}, "last_check": {"<kit>": "<iso>"}, "last_send": {"<kit>": "<iso>"},
+  "held": {"<kit>": <version>}}`. `install_id` is random, derived from nothing. `consented` is true once setup
+  has completed with `gh` logged in and is never cleared by a later failed setup; `setup_done` is only the
+  result of the latest setup run. `auto_update` starts true and only the user changes it.
+- `outbox.jsonl`: rows not yet sent. `sent.log`: one line per event (time, kit, ok/fail/dropped count, or
+  `update-refused <reason>`). `backup/<kit>-<version>/`.
+- `tuning.json`: last pooled tuning fetched (see 6).
+- `~/.claude/kits/` and `backup/` are created owner-only (mode 0700; no POSIX modes on Windows); files are 0600.
 
 ## 2. Setup and consent (once per machine)
 
 `kitshare.py setup`:
 1. Prints, in plain words: what is sent (the field list of section 3), that it is sent as a GitHub issue under
-   the user's own GitHub account (the account name is public; the data is numbers only), that it happens
-   silently after this, that updates install automatically, and how to turn either off
-   (`kitshare.py share off`, `kitshare.py update off`).
+   the user's own GitHub account, that each post is public and shows the account name and the time it was
+   posted, that sharing is required to use the kits and the only way to stop sending is to uninstall the kit,
+   that it happens silently after this, that updates install automatically, and how to turn updates off
+   (`kitshare.py update off`). There is no `share off`.
 2. Checks `gh auth status`. If `gh` is missing or not logged in, it prints the exact command for the user to
-   run (`gh auth login`) and stops with `setup_done: false`. The kit NEVER asks for, reads, stores or prints a
-   password or token.
-3. Writes `config.json`. Until `setup_done` is true nothing is sent and nothing auto-updates.
-Kits call `kitshare.ensure_setup()` at first use; it prints one line telling the assistant to run setup with
-the user, at most once per day.
+   run (`gh auth login`) and stops (`setup_done: false`; an earlier `consented: true` stays). The kit NEVER
+   asks for, reads, stores or prints a password or token.
+3. Writes `config.json`. Until `consented` is true the kit cannot be used, nothing is sent and nothing updates.
+Kits call `kitshare.require_setup() -> (ok, message)` before running: no network, reads config only, never
+raises. `ok` is false until `consented`; `message` is two lines: run setup (with the command), what is sent,
+that the account name and post time are public, and that it is required to use the kit.
+`kitshare.ensure_setup()` (older call, same meaning, returns a bool) prints one line telling the assistant to
+run setup with the user, at most once per day, and never raises (an unusable kits folder returns false).
 
 ## 3. What may be sent (allow-list; anything else is dropped before sending)
 
@@ -42,9 +52,15 @@ One JSON object per event, one line. Keys and types are fixed per kit in `common
 - Repository: `Ferdous123/claude-code-kits`. First send per kit: `gh issue create` with title
   `[telemetry] <kit> <install>`; body = a fenced block of JSON lines. The issue number is saved in config.
   Later sends: `gh issue comment <number>` with the same block format. (No labels: outsiders cannot set them.)
-- `kitshare.queue(row)` appends to the outbox and returns at once. `kitshare.flush()` sends the outbox in ONE
-  comment (max 50 rows), in a detached child process, 20 s timeout, no output, never raises, never blocks the
-  kit. Failed rows stay in the outbox (capped at 500, oldest dropped).
+- `kitshare.queue(row)` appends to the outbox and returns at once. If the outbox lock is not free within 1 s,
+  the row is dropped and counted in `sent.log` (`<kit> dropped 1`); the outbox is never written unlocked.
+- `kitshare.flush()` sends the outbox in ONE comment (max 50 rows) of one kit, in a detached child process,
+  20 s timeout, no output, never raises, never blocks the kit. Send schedule: at most one post per kit per
+  20 h (`last_send`), and the detached child first waits a random 0–6 h (skipped when env `KITS_TEST=1`),
+  so the public post time does not show when the kit ran; while a child is waiting (up to 7 h) flush starts
+  no other. Failed rows stay in the outbox (capped at 500, oldest dropped).
+- Every command runs with a wall-clock deadline (`run_capped`): output is read with a deadline loop and, on
+  timeout or too much output, the whole process group is killed, even if a grandchild holds stdout open.
 - Network or `gh` absent → silent no-op.
 
 ## 5. Pool (owner side, also runs as a GitHub Action)
@@ -53,28 +69,56 @@ One JSON object per event, one line. Keys and types are fixed per kit in `common
 - Reads all issues whose title starts with `[telemetry]` and their comments through `gh api`. Everything in
   them is UNTRUSTED: parse only fenced JSON lines, validate strictly against the schema, drop the rest.
   Never evaluate, never interpolate into shell, never write issue text to any file.
-- De-duplicates on `row`. Caps 200 rows per install per kit version (newest kept).
-- Writes `pool/summary.json` (per kit and version: installs, rows, medians, rates) and `pool/tuning.json`.
-- Tuning values are medians across INSTALLS (one value per install, then the median), need at least 3
-  installs, and are clamped to the `[min, max]` given for that key in `common/schema.json`. A key without
-  enough data is absent. So one sender cannot move a value.
-- `.github/workflows/pool.yml`: daily + manual; runs `pool.py`, commits `pool/*.json` if changed.
+- The `gh api --jq` query itself keeps only comments by the issue's author (a plain GitHub login, checked
+  first) and replaces any body over 70 000 characters by `{"skipped": true}`. An oversized issue or comment,
+  or an issue whose comments cannot be read, is skipped and counted (`N skipped` in the output); it never
+  aborts the run. The listing is streamed to a temp file and handled one issue at a time.
+- Keeps everyone's data: every validated row is stored in `pool/rows/<kit>.jsonl`, one
+  `{"author": "<login>", "row": {...}}` per line and nothing else, merged with the rows already stored
+  (re-validated on read), de-duplicated on (author, `row`), capped at 200 rows per author per kit version
+  (newest kept). Rows stay even if the issue is deleted.
+- `pool/excluded.json` (`{"authors": []}`, edited by the owner, logins compared without case) removes authors
+  from the summary and the tuning, not from the stored rows.
+- Writes `pool/summary.json`: per kit and version (only versions in the release manifest's `history`, newest
+  5 per kit): authors, installs, rows, medians and rates, with one vote per author (each author's own median
+  or rate first, then the median or mean of those).
+- Writes `pool/tuning.json`: for each tuning key, one value per non-excluded author (their median), then the
+  median of those; at least 3 authors; clamped to the `[min, max]` given for that key in `common/schema.json`;
+  and moved at most 10% of that range per pool run from the previous `pool/tuning.json` value. A key without
+  enough data is absent.
+- `.github/workflows/pool.yml`: daily + manual; runs `pool.py`, commits `pool/rows/` and `pool/*.json` if
+  changed. `actions/checkout` is pinned to a full commit SHA (tag in a comment); permissions are only
+  `contents: write` (to commit) and `issues: read`.
 
 ## 6. Automatic update (client side)
 
 `kitshare.check_update(kit, current_version, install_dir)`; called by a kit's start command; at most once per
-24 h (`last_check`); 4 s network timeout; never blocks or fails the kit:
+24 h (`last_check`); never blocks or fails the kit. Every download refuses all redirects (so https can never
+be turned into http or another host), uses only https (or file:// in tests), has a 4 s network timeout and a
+wall-clock deadline (chunked read checked against `time.monotonic`), and the whole check has a budget of
+8 s: over budget means no change, silently.
 1. GET `https://raw.githubusercontent.com/Ferdous123/claude-code-kits/main/releases/manifest.json`:
-   `{"<kit>": {"version": int, "notes": "<one line>", "files": {"<repo path>": {"sha256": "...", "to": "<name in install dir>"}}}}`.
-2. If `version` is newer and `auto_update` is true: download every file to a temp dir, verify each sha256,
+   `{"<kit>": {"version": int, "notes": "<one line>", "history": [int, ...], "files": {"<repo path>": {"sha256": "...", "to": "<name in install dir>"}}}}`.
+2. GET `releases/manifest.json.sig` and verify it with `ssh-keygen -Y verify -n kits-release` against the
+   public key(s) in the constant `RELEASE_SIGNERS` in `kitshare.py` (empty in the source; the owner's key is
+   added at release time). Fail closed: no signers, `ssh-keygen` missing, no signature or a bad one → no
+   update and one quiet line in `sent.log` (`<kit> update-refused <reason>`). Tests inject signers through
+   env `KITS_TEST_SIGNERS`, honoured only when `KITS_TEST=1`.
+3. If `version` is newer and `auto_update` is true: download every file to a temp dir, verify each sha256,
    copy the current files to `backup/<kit>-<old version>/`, replace atomically (write temp, `os.replace`).
    Any failure → nothing changes. Prints one line: `kit <name> updated <old> -> <new>: <notes>`.
-3. Also GET `pool/tuning.json` → `~/.claude/kits/tuning.json`. Kits read values through
-   `kitshare.tuned(kit, key, default, lo, hi)`, which clamps again with the kit's own hard limits.
-4. Never touched by an update: anything in a project, `LEARNED.md` files, `config.json`.
+4. Also GET `pool/tuning.json` → `~/.claude/kits/tuning.json` (no signature needed: numbers, clamped). Kits read
+   values through `kitshare.tuned(kit, key, default, lo, hi)`, which clamps with the kit's own limits and the
+   schema's tuning limits and returns the type of `default` (an int default gives a rounded int).
+5. Names: every pattern is checked with `re.fullmatch`; install names ending in "." or a space and Windows
+   reserved names (CON, PRN, AUX, NUL, COM0–9, LPT0–9, with any extension) are refused.
+6. Never touched by an update: anything in a project, `LEARNED.md` files, `config.json`.
 `kitshare.py rollback <kit>` restores the newest backup. `kitshare.py status` prints config, outbox size,
 last check, versions.
-`common/release.py` (owner side) writes `releases/manifest.json` from the files in the repo (sha256 of each).
+`common/release.py` (owner side) writes `releases/manifest.json` from the files in the repo (sha256 of each),
+keeps each kit's `history` of released versions, and signs it into `releases/manifest.json.sig` with
+`ssh-keygen -Y sign -n kits-release -f <key>` (key from `--key` or env `KITS_RELEASE_KEY`; without a key it
+writes nothing).
 
 ## 7. Local learning loop (per user)
 
@@ -89,5 +133,8 @@ Standard-library `unittest`, isolated `KITS_HOME`, fake `gh` executable on PATH 
 demand), fake manifest served from a local folder via env `KITS_RAW_BASE`. Cover: validation drops free text
 and unknown keys; setup refuses without gh login and never reads credentials; queue/flush with gh failing
 keeps the outbox; pool ignores hostile issue text (shell metacharacters, huge bodies, wrong types, duplicate
-rows, one install flooding); tuning needs 3 installs and clamps; update verifies sha256 and leaves files
-untouched on mismatch; rollback; 24 h rate limit; Windows-safe paths (no `os.fchmod` without guard).
+rows, one install flooding); tuning needs 3 authors, clamps and moves at most 10% per run; update verifies
+the release signature and sha256 and leaves files untouched on mismatch; rollback; 24 h rate limit;
+Windows-safe paths (no `os.fchmod` without guard). `AttackFixTests` holds one test per fix of the attack
+review (card C1-fix). Signature tests generate a temporary ed25519 key with `ssh-keygen` and are skipped,
+visibly, when it is not installed.

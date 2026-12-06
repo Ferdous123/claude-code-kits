@@ -25,6 +25,52 @@
         "steps": {"min": 1, "max": 50}
       }
     },
+    "orchestrate": {
+      "fields": {
+        "cards": {"type": "int", "min": 0, "max": 1000},
+        "agents_haiku": {"type": "int", "min": 0, "max": 1000},
+        "agents_sonnet": {"type": "int", "min": 0, "max": 1000},
+        "agents_opus": {"type": "int", "min": 0, "max": 1000},
+        "agents_fable": {"type": "int", "min": 0, "max": 1000},
+        "reused": {"type": "int", "min": 0, "max": 1000},
+        "fresh": {"type": "int", "min": 0, "max": 1000},
+        "fresh_same_slice": {"type": "int", "min": 0, "max": 1000},
+        "fix_rounds": {"type": "int", "min": 0, "max": 1000},
+        "escalations": {"type": "int", "min": 0, "max": 1000},
+        "lint_fails": {"type": "int", "min": 0, "max": 1000},
+        "scope_fails": {"type": "int", "min": 0, "max": 1000},
+        "rg_red": {"type": "int", "min": 0, "max": 10000},
+        "rg_stayed_green": {"type": "int", "min": 0, "max": 10000},
+        "rg_unknown": {"type": "int", "min": 0, "max": 10000},
+        "rg_head_fail": {"type": "int", "min": 0, "max": 10000},
+        "parallel_peak": {"type": "int", "min": 0, "max": 32},
+        "wt_made": {"type": "int", "min": 0, "max": 1000},
+        "wt_cleaned": {"type": "int", "min": 0, "max": 1000},
+        "min_free_gb": {"type": "float", "min": 0, "max": 100000},
+        "tokens_haiku": {"type": "int", "min": 0, "max": 100000000},
+        "tokens_sonnet": {"type": "int", "min": 0, "max": 100000000},
+        "tokens_opus": {"type": "int", "min": 0, "max": 100000000},
+        "tokens_fable": {"type": "int", "min": 0, "max": 100000000},
+        "minutes": {"type": "float", "min": 0, "max": 100000},
+        "fable_asks": {"type": "int", "min": 0, "max": 1000},
+        "fable_ok": {"type": "int", "min": 0, "max": 1000},
+        "backlog_adds": {"type": "int", "min": 0, "max": 1000},
+        "decisions": {"type": "int", "min": 0, "max": 1000},
+        "max_parallel": {"type": "int", "min": 1, "max": 8},
+        "slice_max_tasks": {"type": "int", "min": 1, "max": 8},
+        "reuse_limit_tokens": {"type": "int", "min": 0, "max": 1000000},
+        "report_max_lines": {"type": "int", "min": 1, "max": 100},
+        "cardless_spawns": {"type": "int", "min": 0, "max": 10000},
+        "lesson_tag": {"type": "enum", "values": ["touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none"]},
+        "lesson_count": {"type": "int", "min": 0, "max": 1000}
+      },
+      "tuning": {
+        "max_parallel": {"min": 1, "max": 4},
+        "slice_max_tasks": {"min": 1, "max": 4},
+        "reuse_limit_tokens": {"min": 40000, "max": 160000},
+        "report_max_lines": {"min": 8, "max": 25}
+      }
+    },
     "handoff": {
       "fields": {
         "boot_chars": {"type": "int", "min": 0, "max": 1000000},

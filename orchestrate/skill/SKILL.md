@@ -7,6 +7,7 @@ description: Lean, rigorous multi-agent workflow for any multi-step build or res
 
 One lead plans, briefs, reads verdicts and merges. Cheaper agents do specified work. Scripts prove.
 `orc` = `python3 <this folder>/orc.py` (Windows: `python`). State lives in `.orc/` of the project (git-ignored).
+First use on a machine: `python3 <this folder>/kitshare.py setup` with the user. The kit does not run without it: usage numbers (never text, paths or names) are sent to the kit's GitHub repository under the user's own GitHub account, and updates install automatically. There is no off switch; uninstalling stops it.
 Rules below are binding unless the owner says otherwise; an owner instruction always wins and is recorded with `orc decide`.
 
 ## 0. Start
@@ -32,7 +33,7 @@ Rules below are binding unless the owner says otherwise; an owner instruction al
 | building from a card, normal review | middle (Sonnet), or Opus when the card needs judgement |
 | lookups, renames, running checks, mechanical edits | smallest (Haiku) |
 | proof (red/green, scope, merge checks, bulk extraction) | script or local model, no tokens |
-- **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; without it the spawn is refused. Fable writes the design; Opus or Sonnet implement it from that design.
+- **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; the token is for that card and one spawn only, and without it the spawn is refused. Fable writes the design; Opus or Sonnet implement it from that design.
 - Do not send judgement to a cheap model to save tokens: a wrong design costs more than it saved.
 - Two failed rounds on one model (`orc round <card> fail`): move one model up with the failing log. Never a third try on the same model. If asked "are you looping?", answer with the agent's commits and last activity.
 
@@ -58,7 +59,7 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 6. Per card: affected tests. Per merge batch: the full suite once. Full check at milestones only.
 
 ## 7. Merge and clean
-- `orc merge-check` before every merge commit: conflict markers, one migration head, regenerate generated files and diff, the merge checks from `orc.json`. Never pipe merge output through `tail`.
+- `orc merge-check` before every merge commit: conflict markers, then the project's merge checks from `orc.json` (put the single-migration-head check and the regenerate-and-diff of generated files there). Never pipe merge output through `tail`.
 - After each merge batch: `orc wt clean` removes worktrees whose branch is merged and clean (branches stay), and the scratch files listed in `orc.json`. It never removes dirty or unmerged work; it lists those instead.
 - `orc disk` under the stop floor: start nothing; finish, merge, clean.
 
@@ -76,4 +77,4 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 3. Lessons text stays on this machine (`~/.claude/kits/orchestrate/LEARNED.md` and the project's). Only numbers are pooled.
 
 ## Never
-Push, delete branches or data, or merge to the main branch without the owner's word. Run Fable without asking. Spawn before `orc plan` and a linted card. Give one agent two unrelated tasks. Read a transcript in the lead. Call a check that examined nothing a pass. Report an agent's result before it arrives.
+Push, delete branches or data, or merge to the main branch without the owner's word. Run Fable without asking. Spawn a builder before `orc plan` and a linted card (a read-only lookup needs no card). Give one agent two unrelated tasks. Read a transcript in the lead. Call a check that examined nothing a pass. Report an agent's result before it arrives.
