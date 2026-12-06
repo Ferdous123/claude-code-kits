@@ -16,12 +16,13 @@ Standard library only, Python 3.8+. State lives in `.orc/` of the project (it ig
 python3 orchestrate/install.py --dry-run          # print the plan, change nothing
 python3 orchestrate/install.py                    # copy to ~/.claude/skills/orchestrate/
 python3 orchestrate/install.py --project <dir>    # or to <dir>/.claude/skills/orchestrate/
-python3 orchestrate/install.py --hook             # also add the PreToolUse spawn hook (idempotent)
+python3 orchestrate/install.py --hook             # also add the spawn and session hooks (idempotent)
 ```
 
-The installer copies `SKILL.md`, `orc.py`, `common/kitshare.py` and `common/schema.json`. With
-`--hook` it merges one `PreToolUse` entry for the `Agent|Task` tools into `settings.json`, keeping
-every other hook. Then, in a project: `python3 ~/.claude/skills/orchestrate/orc.py doctor`.
+The installer copies `SKILL.md`, `OUTPUT_RULES.md`, `orc.py`, `common/kitshare.py` and
+`common/schema.json`. With `--hook` it merges a `PreToolUse` entry for the `Agent|Task` tools and a
+`SessionStart` entry (matcher `startup|resume|clear|compact`, timeout 10 s) into `settings.json`,
+updating ours in place and keeping every other hook. Then, in a project: `python3 ~/.claude/skills/orchestrate/orc.py doctor`.
 
 ## Setup is required
 
@@ -44,8 +45,9 @@ the hook entry).
 |---|---|
 | `plan` | Groups `.orc/tasks.json` into slices (overlapping Touch globs or same area; text similarity only suggests), waves by dependency, model and review per slice, parallel limit (disk; 0 while the usage-gate soft limit is reached); writes `plan.json`. |
 | `card <task\|slice>` | Writes a task card with every field pre-filled from the plan. |
-| `lint <card>` | One line per problem: missing field, prose, braces, `..`, absolute path or a lone `**` in Touch, a large file named whole anywhere in Read, Done-when without a command or with a no-op (`echo`, `true`, `:`, a bare file name), empty Stop conditions, no Report shape, model not allowed. |
-| `agent start\|done\|hold\|list\|pick` | Agent registry; `pick --card X` says `reuse <name>` or `fresh` with the reason. |
+| `lint <card>` | One line per problem: missing field, prose, braces, `..`, absolute path or a lone `**` in Touch, a large file named whole anywhere in Read, Done-when without a command or with a no-op (`echo`, `true`, `:`, a bare file name), empty Stop conditions, no Report shape, model not allowed, Effort missing or not low\|medium\|high or `high` on a mechanical card, no Output rules. |
+| Card fields | `Effort` (pre-filled: mechanical low, build and research medium, judgement and ui_design high) and `Output rules` (no preamble or recap, silent between tool calls, output through `tail -n <tail_lines>` (default 100) or `grep`, long notes to `.orc/out/<agent>.md`). |
+| `agent start\|done\|hold\|retire\|list\|pick` | Agent registry; `pick --card X` says `reuse <name>` or `fresh` with the reason. Context cap: an agent takes at most `agent_max_tasks` cards (default 3, 1..6; a fix round on a card it holds takes no new one) and stays under `reuse_limit_tokens`; `done` without `--tokens` warns and leaves the card count as the only limit. `retire <name> [--note-file f]` ends an agent for good and writes `.orc/out/<name>.handover.md` (done, branch, next, traps); `pick` then prints `Read: <note>` for the fresh agent's card. |
 | `round <card> pass\|fail` | Counts rounds per card and model; second fail escalates, a third fail on one model is refused (not recorded). |
 | `fable-ok <card>` | Records the owner's yes for Fable on one card: one spawn, within 30 minutes. |
 | `spawn-check --card X --model M` | Refuses a spawn: no plan, card not linted since its edit, Fable without a token, model below the card, two fails on that model. A Fable pass uses up the token. |
@@ -55,12 +57,41 @@ the hook entry).
 | `wt new\|list\|clean`, `disk` | Worktrees under a disk floor; `clean` removes a worktree only when its branch has commits, is merged, the tree is clean (ignored files too, except `clean_globs` scratch) and no registered agent runs on it; every kept one is listed with the reason. `clean_globs` must be relative without `..`, and nothing is deleted through a symlink. |
 | `merge-check` | Conflict markers in tracked files, then the merge checks from `orc.json`. |
 | `report-check <file>` | Line and character limits of an agent report. |
-| `doctor` | Disk, stale worktrees, running agents, usage-gate state, setup state, learned rows. |
-| `close` | One metrics row per session; queues its numbers for the shared pool. |
+| `note "<text>"`, `goal "<text>"` | One journal line (100 characters at most, no newline); the goal line the board starts with (`.orc/goal.txt`). |
+| `status [--since HH:MM\|minutes]` | The board in 12 lines at most: goal, wave N of M, slices by state, running agents (tier, cards taken/limit), open rounds, decisions taken for the owner, blocked spawns, away mode, free disk. `--since` adds journal lines (20 at most, then `... N more`). |
+| `say-check` | Reads a reply on stdin; fails on more than 5 non-empty lines or 600 characters, a table row, a banned opener ("Sure", "Let me", ...) or closer ("let me know", ...); prints the one reason. |
+| `doctor` | Disk, stale worktrees, running agents, agents at their card limit not retired, project `CLAUDE.md` over 200 lines, journal size, usage-gate state, setup state, learned rows. |
+| `close` | One metrics row per session (now also `agents_retired`, `agent_cards_max`, `journal_lines`, `notes`); prints the status board and the journal path; queues the numbers for the shared pool. |
 | `learn [--dry-run]` | Adjusts local settings inside hard limits and writes LEARNED rows with evidence; only from metrics rows it has not learned from. |
+| `hook-session` | SessionStart hook: prints `OUTPUT_RULES.md` (see Always-on output rules). |
 | `hook-spawn` | PreToolUse hook: allows a spawn that names no card (counted as `cardless_spawns`). Denies a named card that fails lint or was edited since its lint at once; for Fable without a fresh token or a model below the card's it asks the owner, with a safe fallback when there is no answer (see Spawn hook). Fails open on its own errors and bad input. |
 | `away [minutes]` / `here` | Start / end away mode: spawn asks skip the dialog and take the fallback. |
 | `version` | Prints the kit version. |
+
+## Journal
+
+`.orc/journal.md` holds one line per event, `HH:MM  <kind>  <text>`, under a heading per day. Commands
+write their own lines: plan, agent start / done / retire, rounds and escalations, verify, redgreen and
+merge-check verdicts, `wt clean` (count, GB), decisions (number only), hook fallbacks and blocks, close.
+Only ids, tiers, verdicts and counts: never prompt or report text. `orc note` adds the lead's own line.
+
+## Reading a long session
+
+1. `orc status` first: goal, wave, what runs, what waits on the owner.
+2. `orc status --since 09:30` (or `--since 90`) adds what happened since then, 20 lines at most.
+3. The whole record is `.orc/journal.md`; decisions are in `.orc/decisions.md`.
+4. An agent's long output is in `.orc/out/<agent>.md`; a retired agent's handover in `.orc/out/<name>.handover.md`.
+5. Verify, merge-check and done-when log tails are in `.orc/logs/`; the chat is not the record.
+6. `orc close` prints the board once more and the journal path at the end of a session.
+
+## Always-on output rules
+
+`orc.py hook-session` runs on every session start, resume, clear and compaction (installed with
+`--hook`) and prints `OUTPUT_RULES.md` into the session context, in every project: result first, five
+lines at most, milestones only, one next action, no preamble or closer. In a project with `.orc/` it
+adds the goal and the status summary (6 lines at most). It never blocks a session: any error prints
+nothing. To turn it off, create the file `~/.claude/kits/output-rules-off` (under `KITS_HOME` when set).
+The rules are adapted from the i-have-adhd skill by Ayoub Ghriss (github.com/ayghri/i-have-adhd, MIT).
 
 ## Spawn hook
 

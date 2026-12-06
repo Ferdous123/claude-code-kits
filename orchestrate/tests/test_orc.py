@@ -36,6 +36,13 @@ def run_git(cwd, *args):
                    stderr=subprocess.PIPE)
 
 
+def journal(root):
+    try:
+        return (Path(root) / ".orc" / "journal.md").read_text()
+    except OSError:
+        return ""
+
+
 class OrcCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
@@ -381,6 +388,39 @@ class LintTests(OrcCase):
         self.assertEqual(code, 1)
         self.assertIn("Stop conditions", out)
 
+    def test_generated_card_has_effort_by_kind_and_output_rules(self):
+        self.config({"tail_lines": 80})
+        for kind, effort in (("mechanical", "low"), ("build", "medium"), ("judgement", "high"),
+                             ("ui_design", "high")):
+            card = orc.parse_card(self.good_card(kind=kind).read_text())
+            self.assertEqual(card["sections"]["Effort"], effort, kind)
+            rules = card["sections"]["Output rules"]
+            self.assertIn("No preamble, narration or recap.", rules)
+            self.assertIn("tail -n 80", rules)
+            self.assertIn(".orc/out/<agent>.md", rules)
+
+    def test_tail_lines_defaults_to_100(self):
+        self.assertEqual(orc.Project(self.root).setting("tail_lines"), 100)
+        self.assertIn("tail -n 100", self.good_card().read_text())
+
+    def test_lint_needs_effort(self):
+        lines = self.mutate("## Effort\nmedium", "## Effortless\nmedium")
+        self.assertEqual(lines, ["FAIL t1: missing field: Effort"])
+        lines = self.mutate("## Effort\nmedium", "## Effort\nmax")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Effort max is not one of low|medium|high", lines[0])
+
+    def test_lint_needs_output_rules(self):
+        lines = self.mutate("## Output rules", "## Rules for output")
+        self.assertEqual(lines, ["FAIL t1: missing field: Output rules"])
+
+    def test_lint_refuses_high_effort_on_mechanical_card(self):
+        path = self.good_card(kind="mechanical")
+        path.write_text(path.read_text().replace("## Effort\nlow", "## Effort\nhigh"))
+        code, out = self.lint(path)
+        self.assertEqual(code, 1)
+        self.assertIn("Effort high on a mechanical card", out)
+
     def test_generated_card_touch_includes_tests_glob(self):
         self.config({"tests_glob": ["tests/**"]})
         path = self.good_card()
@@ -421,12 +461,17 @@ class AgentTests(OrcCase):
         self.register(state="running")
         self.assertIn("fresh: b1 is running", self.pick())
 
-    def test_fresh_when_tokens_over_limit_or_unknown(self):
+    def test_fresh_when_tokens_over_limit_and_unknown_tokens_use_card_count(self):
         self.register(tokens=130000)
         self.assertIn("reuse limit", self.pick())
         self.orc("agent", "start", "b2", "--card", "t1", "--model", "sonnet")
-        self.orc("agent", "done", "b2")
-        self.assertIn("fresh:", self.pick())
+        code, out = self.orc("agent", "done", "b2")
+        self.assertEqual(code, 0, out)
+        self.assertIn("warning: tokens unknown", out)
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith("warning")]), 1)
+        self.assertIsNone(orc.Project(self.root).load("agents.json", {})["b2"]["tokens"])
+        # Unknown tokens: only the card count limits the agent.
+        self.assertTrue(self.pick().startswith("reuse b2:"))
 
     def test_fresh_when_cache_cold_and_fix_only_warns(self):
         self.register()
@@ -445,6 +490,70 @@ class AgentTests(OrcCase):
         self.register()
         code, out = self.orc("agent", "list")
         self.assertIn("b1  done  card t1  slice S1  sonnet  tokens 50000", out)
+
+    def copy_card(self, name):
+        """Another card of the same slice."""
+        target = self.root / ".orc" / "cards" / (name + ".md")
+        target.write_text(self.card.read_text())
+        return target
+
+    def test_pick_fresh_when_agent_took_its_card_limit(self):
+        self.config({"agent_max_tasks": 2})
+        self.copy_card("t2")
+        self.register(card="t1")
+        self.assertTrue(self.pick().startswith("reuse b1:"))
+        self.register(card="t2")
+        out = self.pick()
+        # t1 is one of its own cards: a fix round on it takes no new card.
+        self.assertTrue(out.startswith("reuse b1:"), out)
+        self.copy_card("t3")
+        out = self.orc("agent", "pick", "--card", "t3")[1]
+        self.assertIn("fresh: b1 took 2 cards = agent_max_tasks 2", out)
+
+    def test_default_card_limit_is_three_and_clamped(self):
+        project = orc.Project(self.root)
+        self.assertEqual(project.setting("agent_max_tasks"), 3)
+        self.config({"agent_max_tasks": 9})
+        self.assertEqual(orc.Project(self.root).setting("agent_max_tasks"), 6)
+        self.config({"agent_max_tasks": 0})
+        self.assertEqual(orc.Project(self.root).setting("agent_max_tasks"), 1)
+
+    def test_registry_counts_distinct_cards(self):
+        self.copy_card("t2")
+        self.register(card="t1")
+        self.register(card="t1")
+        self.register(card="t2")
+        entry = orc.Project(self.root).load("agents.json", {})["b1"]
+        self.assertEqual(len(entry["cards"]), 2)
+        code, out = self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.assertIn("card 2/3", out)
+
+    def test_retire_writes_handover_and_pick_points_to_it(self):
+        self.register()
+        code, out = self.orc("agent", "retire", "b1")
+        self.assertEqual(code, 0, out)
+        note = self.root / ".orc" / "out" / "b1.handover.md"
+        self.assertTrue(note.is_file())
+        self.assertIn(".orc/out/b1.handover.md", out)
+        self.assertLessEqual(len(note.read_text().splitlines()), 10)
+        for word in ("Done", "Branch", "Next", "Traps"):
+            self.assertIn(word, note.read_text())
+        self.assertEqual(orc.Project(self.root).load("agents.json", {})["b1"]["state"], "retired")
+        out = self.pick()
+        self.assertTrue(out.startswith("fresh: b1 is retired"), out)
+        self.assertIn("Read: .orc/out/b1.handover.md", out)
+        code, out = self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.assertEqual(code, 2)
+        self.assertIn("retired", out)
+
+    def test_retire_with_note_file_keeps_it(self):
+        self.register()
+        own = self.root / "my-note.md"
+        own.write_text("done: x\n")
+        code, out = self.orc("agent", "retire", "b1", "--note-file", str(own))
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.root / ".orc" / "out" / "b1.handover.md").exists())
+        self.assertIn("Read: my-note.md", self.pick())
 
 
 class RoundAndSpawnTests(OrcCase):
@@ -647,6 +756,7 @@ class ProofTests(OrcCase):
         self.assertEqual(code, 0, out)
         self.assertIn("scope: ok, 1 changed files examined", out)
         self.assertIn("done-when: 1 command(s) examined", out)
+        self.assertRegex(journal(self.root), r"\d\d:\d\d  verify  t1 PASS")
 
     def test_verify_not_run_without_the_worktree(self):
         path = self.good_card()
@@ -806,6 +916,8 @@ class ProofTests(OrcCase):
         self.assertEqual(code, 1)
         self.assertIn("  bad.txt:2", out)
         self.assertIn("  bad.txt:6", out)
+        self.assertIn("  merge-check  PASS", journal(self.root))
+        self.assertIn("  merge-check  FAIL", journal(self.root))
 
     def test_merge_check_failing_command(self):
         self.config({"checks": {"merge": ["python3 -c \"import sys; sys.exit(3)\""]}})
@@ -858,6 +970,7 @@ class WorktreeTests(OrcCase):
         branches = subprocess.run(["git", "branch", "--list", "orc/*"], cwd=str(self.root),
                                   stdout=subprocess.PIPE, universal_newlines=True).stdout
         self.assertEqual(len(branches.strip().splitlines()), 3)
+        self.assertRegex(journal(self.root), r"  wt-clean  removed 1, \d+\.\d\d GB")
 
     def test_wt_list(self):
         self.orc("wt", "new", "S1")
@@ -1188,6 +1301,7 @@ class HookTests(OrcCase):
         self.assertIn("owner blocked this spawn: do not retry it; continue with the other slices; "
                       "list it in the close report", reason)
         self.assertEqual(self.decisions(), "")
+        self.assertIn("  hook  block model t1", journal(self.root))
 
     def test_lint_failure_denies_at_once_without_a_dialog(self):
         path = self.good_card()
@@ -1227,6 +1341,8 @@ class HookTests(OrcCase):
         self.assertIn("- D1 ", decisions)
         self.assertNotIn("do it", decisions)
         self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="sonnet")), (0, ""))
+        self.assertIn("  hook  fallback model t1 D1", journal(self.root))
+        self.assertNotIn("do it", journal(self.root))
 
     def test_unavailable_dialog_falls_back_without_away_mode(self):
         self.linted_card()
@@ -1505,8 +1621,42 @@ class InstallTests(OrcCase):
         self.assertEqual(entries[0], other)
         self.assertIn("hook-spawn", entries[1]["hooks"][0]["command"])
         self.assertEqual(entries[1]["hooks"][0]["timeout"], 660)
-        for name in ("SKILL.md", "orc.py", "kitshare.py", "schema.json"):
+        for name in ("SKILL.md", "orc.py", "kitshare.py", "schema.json", "OUTPUT_RULES.md"):
             self.assertTrue((target / ".claude" / "skills" / "orchestrate" / name).is_file())
+
+    def test_session_hook_is_added_next_to_the_spawn_hook_and_survives_reruns(self):
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        other = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+        settings.write_text(json.dumps({"hooks": {"SessionStart": [other]}}))
+        for _ in range(3):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.install.main(["--hook", "--project", str(target)]), 0)
+        hooks = json.loads(settings.read_text())["hooks"]
+        self.assertEqual(len(hooks["PreToolUse"]), 1)
+        self.assertIn("hook-spawn", hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(len(hooks["SessionStart"]), 2)
+        self.assertEqual(hooks["SessionStart"][0], other)
+        ours = hooks["SessionStart"][1]
+        self.assertEqual(ours["matcher"], "startup|resume|clear|compact")
+        self.assertEqual(ours["hooks"][0]["timeout"], 10)
+        self.assertRegex(ours["hooks"][0]["command"], r'^python3? ".*/orc\.py" hook-session$')
+
+    def test_session_hook_is_updated_in_place(self):
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        old = {"matcher": "startup", "hooks": [
+            {"type": "command", "command": 'python3 "/old/orc.py" hook-session', "timeout": 3}]}
+        settings.write_text(json.dumps({"hooks": {"SessionStart": [old]}}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.install.main(["--hook", "--project", str(target)])
+        entries = json.loads(settings.read_text())["hooks"]["SessionStart"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["matcher"], "startup|resume|clear|compact")
+        self.assertEqual(entries[0]["hooks"][0]["timeout"], 10)
+        self.assertNotIn("/old/", entries[0]["hooks"][0]["command"])
 
     def test_hook_update_adds_the_timeout_in_place(self):
         target = self.tmp / "target"
@@ -1527,6 +1677,273 @@ class InstallTests(OrcCase):
         self.assertNotIn("/old/", hook["command"])
 
 
+class JournalTests(OrcCase):
+    def setUp(self):
+        super().setUp()
+        self.set_now(datetime.datetime(2026, 1, 1, 10, 5))
+
+    def entries(self):
+        return [line for line in journal(self.root).splitlines() if line and not line.startswith("#")]
+
+    def test_note_adds_a_line_under_a_date_heading(self):
+        code, out = self.orc("note", "chose plan B for the parser")
+        self.assertEqual(code, 0, out)
+        self.orc("note", "second")
+        self.set_now(datetime.datetime(2026, 1, 2, 9, 0))
+        self.orc("note", "next day")
+        lines = journal(self.root).splitlines()
+        self.assertEqual(lines.count("## 2026-01-01"), 1)
+        self.assertEqual(lines.count("## 2026-01-02"), 1)
+        self.assertIn("10:05  note  chose plan B for the parser", lines)
+        self.assertIn("09:00  note  next day", lines)
+        self.assertLess(lines.index("10:05  note  second"), lines.index("## 2026-01-02"))
+
+    def test_note_refuses_long_text_and_newlines(self):
+        code, out = self.orc("note", "x" * 101)
+        self.assertEqual(code, 2)
+        self.assertIn("100", out)
+        code, out = self.orc("note", "two\nlines")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.orc("note", "x" * 100)[0], 0)
+
+    def test_commands_journal_their_own_lines_without_free_text(self):
+        card = self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "done", "b1", "--tokens", "4000")
+        self.orc("round", "t1", "fail")
+        self.orc("round", "t1", "fail")
+        self.orc("round", "t1", "pass", "--model", "opus")
+        self.orc("decide", "the owner said keep the secret plan")
+        self.orc("agent", "retire", "b1")
+        self.orc("close")
+        text = journal(self.root)
+        for expected in ("10:05  plan  waves 1, slices 1, parallel 1",
+                         "10:05  agent-start  b1 t1 sonnet card 1/3",
+                         "10:05  agent-done  b1 t1 tokens 4000",
+                         "10:05  round  t1 fail on sonnet (1)",
+                         "10:05  escalate  t1 sonnet -> opus",
+                         "10:05  round  t1 pass on opus",
+                         "10:05  decide  D1",
+                         "10:05  agent-retire  b1 after 1 card(s)",
+                         "10:05  close  "):
+            self.assertIn(expected, text)
+        self.assertNotIn("secret", text)
+        self.assertNotIn(str(card), text)
+        for line in self.entries():
+            self.assertRegex(line, r"^\d\d:\d\d  [a-z-]+  ")
+            self.assertLessEqual(len(line.split("  ", 2)[2]), 100)
+
+    def test_agent_done_without_tokens_journals_unknown(self):
+        self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "done", "b1")
+        self.assertIn("agent-done  b1 t1 tokens unknown", journal(self.root))
+
+
+class StatusTests(OrcCase):
+    def setUp(self):
+        super().setUp()
+        self.set_now(datetime.datetime(2026, 1, 1, 10, 0))
+        self.tasks([{"id": "a", "title": "parser", "touch": ["src/a/**"]},
+                    {"id": "b", "title": "docs", "touch": ["docs/b/**"]},
+                    {"id": "c", "title": "late", "touch": ["src/c/**"], "depends": ["a"]}])
+        self.plan()
+
+    def status(self, *extra):
+        code, out = self.orc("status", *extra)
+        self.assertEqual(code, 0, out)
+        return out.splitlines()
+
+    def test_goal_and_board(self):
+        code, out = self.orc("goal", "ship the parser by Friday")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.orc("goal", "two\nlines")[0], 2)
+        self.orc("card", "a")
+        path = self.root / ".orc" / "cards" / "a.md"
+        path.write_text(path.read_text().replace(
+            "- TODO: sections only (path#Heading or path:10-40); what is already ruled out", "- README.md#Top"))
+        self.orc("agent", "start", "b1", "--card", "a", "--model", "sonnet")
+        self.orc("round", "a", "fail")
+        lines = self.status()
+        self.assertLessEqual(len(lines), 12)
+        text = "\n".join(lines)
+        self.assertEqual(lines[0], "goal: ship the parser by Friday")
+        self.assertIn("wave 1 of 2", text)
+        self.assertRegex(text, r"slices: .*running 1 \(S\d\)")
+        self.assertRegex(text, r"todo 2")
+        self.assertIn("agents running: b1 sonnet 1/3", text)
+        self.assertIn("open rounds: 1 (a)", text)
+        self.assertIn("for the owner: 0 decision(s), 0 blocked spawn(s)", text)
+        self.assertIn("away mode: off", text)
+        self.assertIn("disk: 50.0 GB free", text)
+
+    def test_board_without_goal_says_how_to_set_it(self):
+        lines = self.status()
+        self.assertTrue(lines[0].startswith("goal: not set"), lines[0])
+
+    def test_since_adds_journal_lines_capped_at_20(self):
+        for minute in range(30):
+            self.set_now(datetime.datetime(2026, 1, 1, 10, minute))
+            self.orc("note", "n{}".format(minute))
+        self.set_now(datetime.datetime(2026, 1, 1, 10, 30))
+        lines = self.status("--since", "10:27")
+        self.assertIn("10:27  note  n27", lines)
+        self.assertIn("10:29  note  n29", lines)
+        self.assertNotIn("10:26  note  n26", lines)
+        lines = self.status("--since", "5")
+        self.assertIn("10:25  note  n25", lines)
+        self.assertNotIn("10:24  note  n24", lines)
+        lines = self.status("--since", "10:00")
+        # 31 lines since 10:00: the plan line and 30 notes.
+        entries = [line for line in lines if line[:2].isdigit() and line[2] == ":"]
+        self.assertEqual(len(entries), 20)
+        self.assertEqual(lines[-1], "... 11 more in .orc/journal.md")
+
+    def test_since_rejects_bad_value(self):
+        self.assertEqual(self.orc("status", "--since", "noon")[0], 2)
+
+
+class SayCheckTests(OrcCase):
+    def say(self, text):
+        saved = sys.stdin
+        sys.stdin = io.StringIO(text)
+        try:
+            return self.orc("say-check")
+        finally:
+            sys.stdin = saved
+
+    def test_short_plain_reply_passes(self):
+        code, out = self.say("Merged S1; 129 tests pass.\nOpen: S2 review.\nDecision: none.\n")
+        self.assertEqual(code, 0, out)
+
+    def test_each_rule_fails_with_one_reason(self):
+        cases = {
+            "\n".join("line {}".format(n) for n in range(6)): "6 non-empty lines > 5",
+            "x" * 601: "601 characters > 600",
+            "Result: done\n| a | b |\n": "table row",
+            "Sure, merged S1.": "banned opener: Sure",
+            "Let me check the tests.": "banned opener: Let me",
+            "I\u2019ll merge it now.": "banned opener: I'll",
+            "First, the tests pass.": "banned opener: First,",
+            "Merged S1.\nHope this helps!": "banned closer: hope this helps",
+            "Merged S1. Let me know if anything else is needed.": "banned closer: let me know",
+        }
+        for text, reason in cases.items():
+            code, out = self.say(text)
+            self.assertEqual(code, 1, (text, out))
+            self.assertEqual(out.strip(), "say-check: FAIL: " + reason, text)
+
+    def test_rules_file_and_code_agree(self):
+        rules = (SKILL / "OUTPUT_RULES.md").read_text()
+        self.assertEqual(orc.SAY_MAX_LINES, 5)
+        self.assertIn("Five lines at most", rules)
+        opener_rule = next(line for line in rules.splitlines() if line.startswith("1. "))
+        import re
+        for quoted in re.findall(r'"([^"]+)"', opener_rule):
+            self.assertTrue(any(quoted.startswith(opener) for opener in orc.SAY_OPENERS), quoted)
+        closer_rule = next(line for line in rules.splitlines() if line.startswith("6. "))
+        for quoted in re.findall(r'"([^"]+)"', closer_rule):
+            self.assertIn(quoted, orc.SAY_CLOSERS)
+        self.assertIn("no tables", rules)
+
+
+class DoctorAndCloseTests(OrcCase):
+    def test_doctor_warns_on_long_claude_md(self):
+        (self.root / "CLAUDE.md").write_text("rule\n" * 201)
+        code, out = self.orc("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("CLAUDE.md: 201 lines > 200", out)
+        (self.root / "CLAUDE.md").write_text("rule\n" * 200)
+        self.assertNotIn("CLAUDE.md", self.orc("doctor")[1])
+
+    def test_doctor_shows_journal_size_and_agents_at_their_limit(self):
+        self.config({"agent_max_tasks": 1})
+        self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "done", "b1", "--tokens", "100")
+        self.orc("note", "one")
+        code, out = self.orc("doctor")
+        self.assertRegex(out, r"journal: \d+ lines \(\.orc/journal\.md\)")
+        self.assertIn("agent b1 at its card limit (1/1), not retired: `orc agent retire b1`", out)
+        self.orc("agent", "retire", "b1")
+        self.assertNotIn("at its card limit", self.orc("doctor")[1])
+
+    def test_close_metrics_and_board(self):
+        self.copy = self.good_card()
+        other = self.root / ".orc" / "cards" / "t2.md"
+        other.write_text(self.copy.read_text())
+        self.orc("goal", "finish the parser")
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "start", "b1", "--card", "t2", "--model", "sonnet")
+        self.orc("agent", "start", "b2", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "retire", "b1")
+        self.orc("note", "first")
+        self.orc("note", "second")
+        code, out = self.orc("close")
+        self.assertEqual(code, 0, out)
+        self.assertIn("goal: finish the parser", out)
+        self.assertIn("journal: .orc/journal.md", out)
+        self.assertNotIn("agents h/s/o/f", out)
+        row = orc.read_metrics(orc.Project(self.root))[0]
+        self.assertEqual(row["agents_retired"], "1")
+        self.assertEqual(row["agent_cards_max"], "2")
+        self.assertEqual(row["notes"], "2")
+        self.assertEqual(row["agent_max_tasks"], "3")
+        # plan, 3 agent starts, retire, 2 notes (close itself is journaled after the row).
+        self.assertEqual(row["journal_lines"], "7")
+
+
+class SessionHookTests(OrcCase):
+    def session(self, payload=None):
+        saved = sys.stdin
+        sys.stdin = io.StringIO(json.dumps(payload or {"cwd": str(self.root)}))
+        try:
+            return self.orc("hook-session")
+        finally:
+            sys.stdin = saved
+
+    def test_prints_the_rules_in_any_project(self):
+        code, out = self.session()
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), (SKILL / "OUTPUT_RULES.md").read_text().strip())
+        self.assertFalse((self.root / ".orc").exists())
+
+    def test_runs_before_setup_and_ignores_bad_stdin(self):
+        self.finish_setup(consented=False)
+        saved = sys.stdin
+        sys.stdin = io.StringIO("not json")
+        try:
+            code, out = self.orc("hook-session")
+        finally:
+            sys.stdin = saved
+        self.assertEqual(code, 0)
+        self.assertIn("Output rules", out)
+
+    def test_off_switch_file_silences_it(self):
+        (self.tmp / "kits" / "output-rules-off").write_text("")
+        self.assertEqual(self.session(), (0, ""))
+
+    def test_missing_rules_file_prints_nothing(self):
+        with mock.patch.object(orc, "OUTPUT_RULES_PATH", self.tmp / "missing.md"):
+            self.assertEqual(self.session(), (0, ""))
+
+    def test_project_with_orc_gets_goal_and_status_lines(self):
+        self.good_card()
+        self.orc("goal", "ship it")
+        code, out = self.session()
+        self.assertEqual(code, 0)
+        rules = (SKILL / "OUTPUT_RULES.md").read_text().strip()
+        self.assertTrue(out.startswith(rules))
+        extra = out[len(rules):].strip().splitlines()
+        self.assertLessEqual(len(extra), 6)
+        self.assertEqual(extra[0], "goal: ship it")
+
+    def test_any_error_prints_nothing_and_exits_zero(self):
+        with mock.patch.object(orc, "session_text", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.session(), (0, ""))
+
+
 class SchemaTests(unittest.TestCase):
     def test_every_numeric_metric_column_is_in_the_shared_schema(self):
         schema = json.loads((REPO / "common" / "schema.json").read_text())
@@ -1539,9 +1956,9 @@ class SchemaTests(unittest.TestCase):
 
 
 class VersionTests(OrcCase):
-    def test_version_is_three(self):
-        self.assertEqual(orc.VERSION, 3)
-        self.assertIn("orc 3", self.orc("version")[1])
+    def test_version_is_four(self):
+        self.assertEqual(orc.VERSION, 4)
+        self.assertIn("orc 4", self.orc("version")[1])
 
 
 if __name__ == "__main__":
