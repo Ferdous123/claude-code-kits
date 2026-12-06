@@ -18,7 +18,7 @@
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "558a114f1bbaec2bc6e9d3f807e33d1328dea6d14728cd48513b3d56aa94fb46",
+        "sha256": "3f2e6658333a08c74eb63277dd35cb283651e6898e64b2e0a42e63a5b46b402e",
         "to": "hk.py"
       }
     },
@@ -28,11 +28,12 @@
       7,
       8,
       9,
-      10
+      10,
+      11
     ],
     "notes": "update",
-    "ref": "304d6971b6609a48ae39fcc48ba76be3b3fe302e",
-    "version": 10
+    "ref": "552e37d6dfd737630874b113a407f2be672d0920",
+    "version": 11
   },
   "orchestrate": {
     "files": {
