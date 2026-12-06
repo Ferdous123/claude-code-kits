@@ -40,25 +40,30 @@
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "82987c90176bffa49799e07b2d40934482e10efdfe6012bd60d08b5b39f42e9a",
+        "sha256": "798751fa031ab54d0ad9a1b38945777df65a5425cd99bb2b8ce08d519e03d19a",
         "to": "schema.json"
       },
+      "orchestrate/skill/OUTPUT_RULES.md": {
+        "sha256": "5d8306d9461818545d97235645ab0c5dcbd14a2d6d3b9767192092de3e619777",
+        "to": "OUTPUT_RULES.md"
+      },
       "orchestrate/skill/SKILL.md": {
-        "sha256": "4a424d41abb8f856c94407713b135027efda797363f9c72019d9b71c9f3e4e8e",
+        "sha256": "3c19261b1fbed08248735878bc93be1878cd45bbcb6c257b3c13def355866b50",
         "to": "SKILL.md"
       },
       "orchestrate/skill/orc.py": {
-        "sha256": "03a0cc9ee069c240b6d73dae4d19db913409ef9e90964c88130f3eeff36dc1e5",
+        "sha256": "38db03bac9df7a2ce3daf1cfad33a97eb4416c00295f0d1d7ac7c83b4ffc0d32",
         "to": "orc.py"
       }
     },
     "history": [
       1,
       2,
-      3
+      3,
+      4
     ],
-    "notes": "no answer never stops work: automatic fallback, away mode",
-    "ref": "c6673ee1153321dbcdf4e8fa0d8f4f0d021743ea",
-    "version": 3
+    "notes": "always-on output rules, agent card limit, journal and status board",
+    "ref": "e58f9f34a6c23be7fdf1024b314dc080bc62296b",
+    "version": 4
   }
 }
