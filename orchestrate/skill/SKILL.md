@@ -69,12 +69,11 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 - `orc disk` under the stop floor: start nothing; finish, merge, clean.
 
 ## 8. Lean lead, lean chat (a person must be able to scan 5 hours of it in minutes)
-Output tokens cost 5 times input, and thinking is billed as output: every unneeded line is paid for and then re-read on every later turn.
-- **Speak only at milestones:** plan ready, wave started, merge done, blocked, finished. Never per tool call, never per agent.
-- **Every message is at most 5 lines** in this shape: what is now true · what is open · the one decision needed (or "none"). No preamble, no recap of earlier messages, no method, no tables unless asked. Details live in files; give the path.
-- **The record is the journal, not the chat.** `orc note "<one line>"` adds a line to `.orc/journal.md`; agent starts and reports, rounds, verifies, merges and decisions are journaled by their own commands. `orc status` prints the board (12 lines at most): wave, slices, running agents, open questions, decisions taken for the owner. Point the owner there instead of retelling.
-- No text between tool calls. Re-read the goal line before each step and after each merge.
-- Keep fixed overhead small: project `CLAUDE.md` under 200 lines (detail goes into skills), unused MCP servers off, `/output-style concise` for the lead when the owner agrees. `orc doctor` warns about the first.
+- **How every reply is shaped is in `OUTPUT_RULES.md` (next to this file).** It is always on: a session-start hook loads it into every session, with or without this skill being called. Result or next action first, five lines at most, milestones only, numbered steps, where we are, one next action, no preamble or recap.
+- **The record is the journal, not the chat.** `orc note "<one line>"` adds a line to `.orc/journal.md`; agent starts and reports, rounds, verifies, merges and decisions are journaled by their own commands. `orc status` prints the board (12 lines at most): goal, wave, slices, running agents, open questions, decisions taken for the owner. Point the owner there instead of retelling.
+- Output tokens cost 5 times input and thinking is billed as output: keep effort low for mechanical agents and replies short everywhere.
+- Re-read the goal line before each step and after each merge.
+- Keep fixed overhead small: project `CLAUDE.md` under 200 lines (detail goes into skills), unused MCP servers off. `orc doctor` warns about the first.
 - Record every owner answer at once (`orc decide "<text>"`), then fold it into the affected cards.
 - Never wait on the owner for more than one ask: take the safe fallback, record it, continue; collect open questions for the end.
 - New ideas go through `orc backlog add` with a size; they start when the plan says so.
