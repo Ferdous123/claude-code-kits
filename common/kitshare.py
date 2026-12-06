@@ -49,6 +49,12 @@ SEND_SCHEDULED_FOR = datetime.timedelta(hours=7)
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_TUNING_BYTES = 256 * 1024
 MAX_FILE_BYTES = 4 * 1024 * 1024
+# Per kit: at most this many files and bytes in one release; install paths have at most this many
+# folder levels and characters.
+MAX_KIT_FILES = 300
+MAX_KIT_BYTES = 20 * 1024 * 1024
+MAX_TARGET_SEGMENTS = 6
+MAX_TARGET_CHARS = 200
 MAX_SIGNATURE_BYTES = 16 * 1024
 MAX_GH_OUTPUT_BYTES = 64 * 1024
 MAX_NOTES_CHARS = 200
@@ -889,6 +895,33 @@ def _safe_target_name(name):
     return name.split(".")[0].lower() not in WINDOWS_RESERVED
 
 
+def _safe_target_path(path):
+    """A relative POSIX install path (`scripts/agree.py`): every segment is a safe bare name, at most
+    MAX_TARGET_SEGMENTS segments and MAX_TARGET_CHARS characters. Backslashes, drive letters, absolute
+    paths, empty segments, `.` and `..` all fail the bare-name rule."""
+    if not isinstance(path, str) or not path or len(path) > MAX_TARGET_CHARS:
+        return False
+    segments = path.split("/")
+    if len(segments) > MAX_TARGET_SEGMENTS:
+        return False
+    return all(_safe_target_name(segment) for segment in segments)
+
+
+def _targets_collide(targets):
+    """True when two targets differ only in case, or one target is a folder of another."""
+    files = set()
+    folders = set()
+    for target in targets:
+        lowered = target.lower()
+        if lowered in files:
+            return True
+        files.add(lowered)
+        segments = lowered.split("/")
+        for depth in range(1, len(segments)):
+            folders.add("/".join(segments[:depth]))
+    return bool(files & folders)
+
+
 def parse_manifest_entry(entry):
     """Check one kit's manifest entry. Returns (version, notes, [(repo_path, sha256, target)]) or None.
     An entry may pin its files to a commit with "ref" (see entry_ref); a "ref" that is not exactly 40
@@ -898,7 +931,7 @@ def parse_manifest_entry(entry):
     if "ref" in entry and entry_ref(entry) is None:
         return None
     files = entry.get("files")
-    if not isinstance(files, dict) or not files:
+    if not isinstance(files, dict) or not files or len(files) > MAX_KIT_FILES:
         return None
     checked = []
     targets = set()
@@ -908,12 +941,12 @@ def parse_manifest_entry(entry):
         if ".." in repo_path.split("/") or not isinstance(info, dict):
             return None
         sha, target = info.get("sha256"), info.get("to")
-        if not isinstance(sha, str) or not SHA256_HEX.fullmatch(sha) or not _safe_target_name(target):
-            return None
-        if target in targets:
+        if not isinstance(sha, str) or not SHA256_HEX.fullmatch(sha) or not _safe_target_path(target):
             return None
         targets.add(target)
         checked.append((repo_path, sha, target))
+    if len(targets) != len(checked) or _targets_collide(targets):
+        return None
     return entry["version"], _clean_notes(entry.get("notes", "")), checked
 
 
@@ -986,6 +1019,72 @@ def _verify_release(data, signature, deadline):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _installed_path():
+    return kits_home() / "installed.json"
+
+
+def load_installed():
+    """installed.json as {kit: {"version": int, "dir": str, "ref": str}}; malformed rows are left out."""
+    stored = _read_json_file(_installed_path(), {})
+    rows = {}
+    if not isinstance(stored, dict):
+        return rows
+    for kit, row in stored.items():
+        if not isinstance(kit, str) or not KIT_NAME.fullmatch(kit) or not isinstance(row, dict):
+            continue
+        version, folder, ref = row.get("version"), row.get("dir"), row.get("ref", "")
+        if not _is_int(version) or version < 0 or not isinstance(folder, str) or not os.path.isabs(folder):
+            continue
+        if not isinstance(ref, str) or not GIT_REF.fullmatch(ref):
+            ref = ""
+        rows[kit] = {"version": version, "dir": folder, "ref": ref}
+    return rows
+
+
+def record_install(kit, version, install_dir, ref=""):
+    """Record in installed.json that `kit` at `version` (released from commit `ref`, or "") is installed
+    in install_dir. Written atomically. Raises ValueError on a bad kit name, version, folder or ref."""
+    if not isinstance(kit, str) or not KIT_NAME.fullmatch(kit):
+        raise ValueError("kit name not valid")
+    if not _is_int(version) or version < 0:
+        raise ValueError("version must be a whole number, 0 or more")
+    if not isinstance(install_dir, (str, Path)) or not os.path.isabs(str(install_dir)):
+        raise ValueError("install folder must be an absolute path")
+    if not isinstance(ref, str) or (ref and not GIT_REF.fullmatch(ref)):
+        raise ValueError("ref must be a 40-hex commit or empty")
+    rows = load_installed()
+    rows[kit] = {"version": version, "dir": os.path.realpath(str(install_dir)), "ref": ref}
+    _ensure_home()
+    _write_atomic(_installed_path(), json.dumps(rows, indent=2, sort_keys=True) + "\n")
+
+
+def _known_version(kit, current_version, install_dir):
+    """The larger of the kit's own version and the one installed.json records for this same folder."""
+    row = load_installed().get(kit)
+    if row and row["dir"] == os.path.realpath(str(install_dir)):
+        return max(current_version, row["version"])
+    return current_version
+
+
+def update_all():
+    """Run the signed update (check_update) for every kit in installed.json whose folder still exists.
+    Returns {kit: result}; a kit whose folder is gone is "missing". Never raises."""
+    results = {}
+    try:
+        installed = load_installed()
+    except Exception:
+        return results
+    for kit, row in sorted(installed.items()):
+        try:
+            if not os.path.isdir(row["dir"]):
+                results[kit] = "missing"
+                continue
+            results[kit] = check_update(kit, row["version"], row["dir"])
+        except Exception:
+            results[kit] = "failed"
+    return results
+
+
 def check_update(kit, current_version, install_dir):
     """Install a newer signed and verified version of kit into install_dir. At most once per 24 h per kit.
 
@@ -1003,6 +1102,7 @@ def _check_update(kit, current_version, install_dir, deadline):
     config = load_config()
     if not config["consented"]:
         return "not-setup"
+    current_version = _known_version(kit, current_version, install_dir)
     if not _due_for_check(config, kit):
         return "rate-limited"
     # Record the attempt first, so a failing network is also tried only once a day.
@@ -1038,24 +1138,55 @@ def _check_update(kit, current_version, install_dir, deadline):
         return "held"
     if not _install_files(kit, current_version, new_version, install_dir, files, deadline, ref):
         return "failed"
+    record_install(kit, new_version, str(install_dir), ref or "")
     print("kit {} updated {} -> {}: {}".format(kit, current_version, new_version, notes))
     return "updated"
 
 
+def _target_location(install_dir, target):
+    """The path of target inside install_dir, or None when it would leave the folder, pass through a
+    symlink (any existing parent inside the folder, or the file itself) or meet a file where a folder
+    belongs."""
+    root = Path(os.path.realpath(str(install_dir)))
+    if not _safe_target_path(target):
+        return None
+    current = root
+    segments = target.split("/")
+    for segment in segments[:-1]:
+        current = current / segment
+        if os.path.islink(str(current)) or (os.path.lexists(str(current)) and not current.is_dir()):
+            return None
+    destination = current / segments[-1]
+    if os.path.islink(str(destination)) or destination.is_dir():
+        return None
+    real = Path(os.path.realpath(str(destination)))
+    if root not in real.parents:
+        return None
+    return destination
+
+
 def _install_files(kit, old_version, new_version, install_dir, files, deadline, ref=None):
     """Download (at commit `ref` when given), verify, back up, replace. Any failure leaves install_dir
-    as it was."""
+    as it was. Targets may have sub-folders; every target is checked before anything is downloaded."""
     if not install_dir.is_dir():
+        return False
+    install_dir = Path(os.path.realpath(str(install_dir)))
+    targets = [target for _, _, target in files]
+    if any(_target_location(install_dir, target) is None for target in targets):
         return False
     staging = Path(tempfile.mkdtemp(prefix=".kitshare-", dir=str(install_dir)))
     try:
+        total = 0
         for repo_path, sha, target in files:
             data = _fetch(repo_path, MAX_FILE_BYTES, deadline, ref)
-            if hashlib.sha256(data).hexdigest() != sha:
+            total += len(data)
+            if total > MAX_KIT_BYTES or hashlib.sha256(data).hexdigest() != sha:
                 return False
-            (staging / target).write_bytes(data)
-        backup = _make_backup(kit, old_version, new_version, install_dir, [t for _, _, t in files])
-        return _replace_all(install_dir, staging, backup, [t for _, _, t in files])
+            staged = staging / target
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(data)
+        backup = _make_backup(kit, old_version, new_version, install_dir, targets)
+        return _replace_all(install_dir, staging, backup, targets)
     finally:
         shutil.rmtree(str(staging), ignore_errors=True)
 
@@ -1073,14 +1204,17 @@ def _make_backup(kit, old_version, new_version, install_dir, targets):
     existed = []
     for target in targets:
         source = install_dir / target
-        if source.is_file():
+        if source.is_file() and not source.is_symlink():
+            (backup / target).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(source), str(backup / target))
             existed.append(target)
+    previous = load_installed().get(kit, {})
     meta = {
         "kit": kit,
         "version": old_version,
         "replaced_by": new_version,
         "install_dir": str(install_dir.resolve()),
+        "ref": previous.get("ref", "") if previous.get("dir") == str(install_dir.resolve()) else "",
         "files": existed,
         "added": [t for t in targets if t not in existed],
         "time": _now().isoformat(),
@@ -1094,7 +1228,13 @@ def _replace_all(install_dir, staging, backup, targets):
     done = []
     try:
         for target in targets:
-            destination = install_dir / target
+            destination = _target_location(install_dir, target)
+            if destination is None:
+                raise OSError("unsafe install path: " + target)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Checked again after creating folders: nothing is ever written through a symlink.
+            if _target_location(install_dir, target) is None:
+                raise OSError("unsafe install path: " + target)
             if (backup / target).exists():
                 shutil.copymode(str(backup / target), str(staging / target))
             os.replace(str(staging / target), str(destination))
@@ -1108,10 +1248,13 @@ def _replace_all(install_dir, staging, backup, targets):
 
 def _restore(install_dir, backup, targets):
     for target in targets:
+        destination = _target_location(install_dir, target)
+        if destination is None:
+            continue
         saved = backup / target
-        destination = install_dir / target
-        if saved.exists():
-            temp = install_dir / ("." + target + ".restore")
+        if saved.is_file():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temp = destination.parent / ("." + destination.name + ".restore")
             shutil.copy2(str(saved), str(temp))
             os.replace(str(temp), str(destination))
         else:
@@ -1133,12 +1276,15 @@ def rollback(kit):
     backups.sort(key=lambda item: item[0])
     _, folder, meta = backups[-1]
     install_dir = Path(str(meta.get("install_dir", "")))
-    names = [n for n in meta.get("files", []) if _safe_target_name(n)]
-    added = [n for n in meta.get("added", []) if _safe_target_name(n)]
+    names = [n for n in meta.get("files", []) if _safe_target_path(n)]
+    added = [n for n in meta.get("added", []) if _safe_target_path(n)]
     if not install_dir.is_dir():
         print("kit {}: install folder is gone, nothing restored".format(kit))
         return 1
     _restore(install_dir, folder, names + added)
+    if _is_int(meta.get("version")) and meta["version"] >= 0:
+        ref = meta.get("ref") if isinstance(meta.get("ref"), str) and GIT_REF.fullmatch(meta["ref"]) else ""
+        record_install(kit, meta["version"], str(install_dir), ref)
     config = load_config()
     if _is_int(meta.get("replaced_by")):
         # Without a hold, the next daily check would reinstall the version just rolled back.
@@ -1191,6 +1337,8 @@ def status():
         print("last send: {} {}".format(kit, stamp))
     for kit, number in sorted(config["issue"].items()):
         print("issue: {} #{}".format(kit, number))
+    for kit, row in sorted(load_installed().items()):
+        print("installed: {} version {} in {}".format(kit, row["version"], _display_path(row["dir"])))
     for kit, version in sorted(config["held"].items()):
         print("held back: {} version {}".format(kit, version))
     root = _backup_root()
@@ -1215,6 +1363,7 @@ def main(argv=None):
     commands.add_parser("status", help="show settings, outbox size, last checks, backups")
     update = commands.add_parser("update", help="turn automatic updates on or off")
     update.add_argument("state", choices=["on", "off"])
+    commands.add_parser("update-all", help="update every installed kit (signed, at most once a day each)")
     commands.add_parser("flush", help="send queued rows now (in the background)")
     back = commands.add_parser("rollback", help="restore the newest backup of a kit")
     back.add_argument("kit")
@@ -1227,6 +1376,9 @@ def main(argv=None):
         return status()
     if args.command == "update":
         return _set_auto_update(args.state)
+    if args.command == "update-all":
+        update_all()
+        return 0
     if args.command == "flush":
         flush()
         return 0

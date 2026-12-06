@@ -686,7 +686,7 @@ class UpdateTests(KitTestCase):
         self.assertFalse((self.home / "backup").exists())
 
     def test_unsafe_target_names_are_refused(self):
-        targets = ("../escape.py", "LEARNED.md", "config.json", "/abs.py", "a/b.py", "..")
+        targets = ("../escape.py", "LEARNED.md", "config.json", "/abs.py", "a/../b.py", "a\\b.py", "..")
         for index, target in enumerate(targets):
             self.publish(4, "new", to=target)
             result, _ = self.check(hours=index * 25)
@@ -1285,6 +1285,208 @@ class AttackFixTests(PoolBase):
         for words in ("pool/excluded.json", "pool/rows/", "manifest.json.sig", "redirect", "20 h",
                       "RELEASE_SIGNERS", "consented", "require_setup", "8 s", "10%", "uninstall"):
             self.assertIn(words, text)
+
+
+class SubfolderUpdateTests(KitTestCase):
+    """Manifest targets with sub-folders (scripts/agree.py), installed.json and update-all."""
+
+    def setUp(self):
+        super().setUp()
+        self.do_setup()
+        self.install_dir = self.tmp / "installed"
+        (self.install_dir / "scripts").mkdir(parents=True)
+        (self.install_dir / "tool.py").write_text("old")
+        (self.install_dir / "scripts" / "agree.py").write_text("old agree")
+        (self.install_dir / "scripts" / "retired.py").write_text("no longer released")
+        self.now = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc)
+
+    def entry(self, version, files):
+        """A manifest entry for {repo path: (content, to)}; the files are written to the fake raw base."""
+        listed = {}
+        for repo_path, (content, to) in files.items():
+            (self.raw / repo_path).parent.mkdir(parents=True, exist_ok=True)
+            (self.raw / repo_path).write_text(content)
+            listed[repo_path] = {"sha256": sha256_text(content), "to": to}
+        return {"version": version, "notes": "n", "files": listed}
+
+    def publish(self, entries):
+        (self.raw / "releases").mkdir(exist_ok=True)
+        data = json.dumps(entries).encode()
+        (self.raw / "releases" / "manifest.json").write_bytes(data)
+        (self.raw / "releases" / "manifest.json.sig").write_bytes(sign_bytes(data))
+
+    def at(self, hours):
+        return mock.patch.object(kitshare, "_now", return_value=self.now + datetime.timedelta(hours=hours))
+
+    def check(self, version=3, hours=0, kit="example", install_dir=None):
+        with self.at(hours):
+            return self.quiet(kitshare.check_update, kit, version, str(install_dir or self.install_dir))
+
+    def read(self, rel):
+        return (self.install_dir / rel).read_text()
+
+    def test_target_path_rules(self):
+        good = ["scripts/agree.py", "a/b/c/d/e/f.py", "templates/examples/card.example.json", "tool.py"]
+        bad = ["../x.py", "a/../x.py", "a/./x.py", "./x.py", "/abs.py", "a\\b.py", "C:/x.py", "c:x.py",
+               "a//b.py", "a/", "a/b/c/d/e/f/g.py", "a/LEARNED.md", "config.json/x.py", "a/learned.md/x.py",
+               "a/CON/x.py", "a/nul.txt", "a./x.py", "a /x.py", "a/" + "b" * 199, "a\nb/x.py", ""]
+        for path in good:
+            self.assertTrue(kitshare._safe_target_path(path), path)
+        for path in bad:
+            self.assertFalse(kitshare._safe_target_path(path), repr(path))
+            entry = {"version": 4, "files": {"common/tool.py": {"sha256": "0" * 64, "to": path}}}
+            self.assertIsNone(kitshare.parse_manifest_entry(entry), repr(path))
+        # A name that is both a file and a folder of another file, or differs only in case, is refused.
+        for pair in (("scripts", "scripts/a.py"), ("Tool.py", "tool.py")):
+            files = {"r/%d" % i: {"sha256": "0" * 64, "to": to} for i, to in enumerate(pair)}
+            self.assertIsNone(kitshare.parse_manifest_entry({"version": 4, "files": files}), pair)
+
+    def test_bad_paths_are_refused_end_to_end(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        cases = ["scripts/../../outside/x.py", "scripts/LEARNED.md", "scripts/config.json"]
+        for index, target in enumerate(cases):
+            self.publish({"example": self.entry(4, {"common/x.py": ("evil", target)})})
+            result, _ = self.check(hours=index * 25)
+            self.assertEqual(result, "failed", target)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.install_dir / "scripts" / "LEARNED.md").exists())
+        self.assertEqual(self.read("scripts/agree.py"), "old agree")
+
+    def test_symlinked_parent_inside_the_install_folder_is_refused(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        os.symlink(str(outside), str(self.install_dir / "linked"))
+        self.publish({"example": self.entry(4, {"common/tool.py": ("new", "tool.py"),
+                                                "rw/agree.py": ("evil", "linked/agree.py")})})
+        result, _ = self.check()
+        self.assertEqual(result, "failed")
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.read("tool.py"), "old")
+        self.assertFalse((self.home / "backup").exists())
+
+    def test_file_count_and_size_limits(self):
+        def files(count):
+            return {"r/%d.py" % i: {"sha256": "0" * 64, "to": "f/%d.py" % i} for i in range(count)}
+        self.assertIsNotNone(kitshare.parse_manifest_entry({"version": 4, "files": files(300)}))
+        self.assertIsNone(kitshare.parse_manifest_entry({"version": 4, "files": files(301)}))
+        self.assertEqual(kitshare.MAX_KIT_BYTES, 20 * 1024 * 1024)
+        self.publish({"example": self.entry(4, {"common/tool.py": ("123456", "tool.py"),
+                                                "rw/agree.py": ("abcdef", "scripts/agree.py")})})
+        with mock.patch.object(kitshare, "MAX_KIT_BYTES", 10):
+            result, _ = self.check()
+        self.assertEqual(result, "failed")
+        self.assertEqual(self.read("tool.py"), "old")
+        self.assertEqual(self.read("scripts/agree.py"), "old agree")
+
+    def test_subfolder_update_and_rollback_round_trip(self):
+        self.publish({"example": self.entry(4, {
+            "common/tool.py": ("new", "tool.py"),
+            "rw/scripts/agree.py": ("new agree", "scripts/agree.py"),
+            "rw/scripts/data/rules.json": ("{}", "scripts/data/rules.json")})})
+        result, out = self.check()
+        self.assertEqual(result, "updated", out)
+        self.assertEqual(self.read("tool.py"), "new")
+        self.assertEqual(self.read("scripts/agree.py"), "new agree")
+        self.assertEqual(self.read("scripts/data/rules.json"), "{}")
+        # A file the new list no longer names is left alone, never deleted.
+        self.assertEqual(self.read("scripts/retired.py"), "no longer released")
+        backup = self.home / "backup" / "example-3"
+        self.assertEqual((backup / "scripts" / "agree.py").read_text(), "old agree")
+        self.assertEqual(sorted(p.name for p in self.install_dir.iterdir()), ["scripts", "tool.py"])
+        code, out = self.quiet(kitshare.main, ["rollback", "example"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read("tool.py"), "old")
+        self.assertEqual(self.read("scripts/agree.py"), "old agree")
+        self.assertFalse((self.install_dir / "scripts" / "data" / "rules.json").exists())
+        self.assertEqual(self.read("scripts/retired.py"), "no longer released")
+        self.assertEqual(kitshare.load_installed()["example"]["version"], 3)
+
+    def test_installed_json_stops_the_daily_redownload(self):
+        self.publish({"example": dict(self.entry(4, {"common/tool.py": ("new", "tool.py")}),
+                                      ref="0123456789abcdef0123456789abcdef01234567")})
+        # A plain folder ignores the ref (see RefTests), so the update installs from the folder.
+        result, _ = self.check()
+        self.assertEqual(result, "updated")
+        row = kitshare.load_installed()["example"]
+        self.assertEqual(row, {"version": 4, "dir": str(self.install_dir.resolve()),
+                               "ref": "0123456789abcdef0123456789abcdef01234567"})
+        (self.install_dir / "tool.py").write_text("edited locally")
+        # The kit's own constant still says 3; installed.json says 4, so nothing is downloaded again.
+        self.assertEqual(self.check(version=3, hours=25)[0], "current")
+        self.assertEqual(self.read("tool.py"), "edited locally")
+        # A version recorded for another folder does not count for this one.
+        kitshare.record_install("example", 9, str(self.tmp / "elsewhere"))
+        self.assertEqual(self.check(version=3, hours=50)[0], "updated")
+
+    def test_record_install_validates_and_writes_atomically(self):
+        kitshare.record_install("example", 2, str(self.install_dir), ref="a" * 40)
+        kitshare.record_install("other", 0, str(self.tmp / "other"))
+        rows = kitshare.load_installed()
+        self.assertEqual(rows["example"], {"version": 2, "dir": str(self.install_dir.resolve()), "ref": "a" * 40})
+        self.assertEqual(rows["other"]["ref"], "")
+        for args in (("Bad Kit", 1, str(self.install_dir)), ("example", -1, str(self.install_dir)),
+                     ("example", "2", str(self.install_dir)), ("example", 1, "relative/dir"),
+                     ("example", 1, str(self.install_dir), "main")):
+            with self.assertRaises(ValueError, msg=repr(args)):
+                kitshare.record_install(*args)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir() if p.name.startswith(".installed")), [])
+        (self.home / "installed.json").write_text(json.dumps({"x y": {}, "ok": {"version": 1, "dir": "rel"},
+                                                              "example": {"version": 5, "dir": "/abs"}}))
+        self.assertEqual(list(kitshare.load_installed()), ["example"])
+
+    def test_update_all_updates_two_kits_and_survives_a_bad_signature(self):
+        other_dir = self.tmp / "other"
+        other_dir.mkdir()
+        (other_dir / "o.py").write_text("old other")
+        gone = self.tmp / "gone"
+        self.publish({"example": self.entry(4, {"common/tool.py": ("new", "tool.py")}),
+                      "other": self.entry(2, {"other/o.py": ("new other", "o.py")}),
+                      "third": self.entry(9, {"third/t.py": ("t", "t.py")})})
+        kitshare.record_install("example", 3, str(self.install_dir))
+        kitshare.record_install("other", 1, str(other_dir))
+        kitshare.record_install("third", 1, str(gone))
+        with self.at(0):
+            results, out = self.quiet(kitshare.update_all)
+        self.assertEqual(results, {"example": "updated", "other": "updated", "third": "missing"}, out)
+        self.assertEqual(self.read("tool.py"), "new")
+        self.assertEqual((other_dir / "o.py").read_text(), "new other")
+        self.assertFalse(gone.exists())
+        # Next day a new release: the first kit's check sees a bad signature, the second still updates.
+        self.publish({"example": self.entry(5, {"common/tool.py": ("newer", "tool.py")}),
+                      "other": self.entry(3, {"other/o.py": ("newer other", "o.py")})})
+        real = kitshare._verify_release
+        calls = []
+
+        def flaky(*args):
+            calls.append(1)
+            return (False, "bad signature") if len(calls) == 1 else real(*args)
+        with self.at(25), mock.patch.object(kitshare, "_verify_release", side_effect=flaky):
+            results, _ = self.quiet(kitshare.update_all)
+        self.assertEqual(results["example"], "failed")
+        self.assertEqual(results["other"], "updated")
+        self.assertEqual(self.read("tool.py"), "new")
+        self.assertEqual((other_dir / "o.py").read_text(), "newer other")
+        # Rate limit per kit: the same day nothing is tried again.
+        with self.at(26):
+            results, _ = self.quiet(kitshare.update_all)
+        self.assertEqual(results["example"], "rate-limited")
+        # Never raises, even on a broken installed.json or a crash inside one kit's check.
+        with mock.patch.object(kitshare, "check_update", side_effect=RuntimeError("boom")):
+            self.assertEqual(sorted(self.quiet(kitshare.update_all)[0].values()), ["failed", "failed", "missing"])
+        (self.home / "installed.json").write_text("not json")
+        self.assertEqual(self.quiet(kitshare.update_all)[0], {})
+
+    def test_cli_update_all_and_status_list_installed_kits(self):
+        kitshare.record_install("example", 3, str(self.install_dir))
+        self.publish({"example": self.entry(3, {"common/tool.py": ("same", "tool.py")})})
+        with self.at(0):
+            code, _ = self.quiet(kitshare.main, ["update-all"])
+        self.assertEqual(code, 0)
+        code, out = self.quiet(kitshare.main, ["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("installed: example version 3", out)
+
 
 if __name__ == "__main__":
     unittest.main()

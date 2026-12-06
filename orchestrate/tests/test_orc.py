@@ -1945,6 +1945,49 @@ class SessionHookTests(OrcCase):
         with mock.patch.object(orc, "session_text", side_effect=RuntimeError("boom")):
             self.assertEqual(self.session(), (0, ""))
 
+    def test_repo_checkout_starts_no_update(self):
+        # Only an installed copy (kitshare.py beside orc.py) starts update-all; a checkout never does.
+        real_popen = subprocess.Popen
+        with mock.patch.object(orc.subprocess, "Popen", side_effect=real_popen) as popen:
+            self.assertEqual(self.session()[0], 0)
+        self.assertFalse([c for c in popen.call_args_list if "update-all" in c[0][0]])
+
+    def test_installed_copy_starts_update_all_in_the_background_and_returns_fast(self):
+        installed = self.tmp / "home" / "skills" / "orchestrate"
+        installed.mkdir(parents=True)
+        for name in ("orc.py", "OUTPUT_RULES.md"):
+            shutil.copy2(str(SKILL / name), str(installed / name))
+        mark = self.tmp / "child.txt"
+        # A fake, slow kitshare.py: it records its arguments, then keeps running for 3 seconds.
+        (installed / "kitshare.py").write_text(
+            "import os, sys, time\n"
+            "if __name__ == '__main__':\n"
+            "    open(os.environ['FAKE_CHILD_MARK'], 'w').write(' '.join(sys.argv[1:]))\n"
+            "    time.sleep(3)\n")
+        env = dict(os.environ, FAKE_CHILD_MARK=str(mark))
+        started = datetime.datetime.now()
+        done = subprocess.run([sys.executable, str(installed / "orc.py"), "hook-session"], input="{}",
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                              env=env, cwd=str(self.root), timeout=20)
+        elapsed = (datetime.datetime.now() - started).total_seconds()
+        self.assertEqual(done.returncode, 0)
+        self.assertLess(elapsed, 2.0)
+        self.assertIn("Output rules", done.stdout)
+        self.assertEqual(done.stderr, "")
+        for _ in range(50):
+            if mark.exists() and mark.read_text():
+                break
+            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.1)"])
+        self.assertEqual(mark.read_text(), "update-all")
+
+    def test_a_failing_spawn_is_ignored(self):
+        with mock.patch.object(orc, "HERE", self.tmp), \
+                mock.patch.object(orc.subprocess, "Popen", side_effect=OSError("no python")):
+            (self.tmp / "kitshare.py").write_text("")
+            code, out = self.session()
+        self.assertEqual(code, 0)
+        self.assertIn("Output rules", out)
+
 
 class SchemaTests(unittest.TestCase):
     def test_every_numeric_metric_column_is_in_the_shared_schema(self):
