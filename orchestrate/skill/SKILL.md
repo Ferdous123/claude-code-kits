@@ -33,7 +33,7 @@ Rules below are binding unless the owner says otherwise; an owner instruction al
 | building from a card, normal review | middle (Sonnet), or Opus when the card needs judgement |
 | lookups, renames, running checks, mechanical edits | smallest (Haiku) |
 | proof (red/green, scope, merge checks, bulk extraction) | script or local model, no tokens |
-- **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; the token is for that card and one spawn only. Without it the spawn hook asks the owner in a dialog (10-minute limit): Allow counts as the yes; Block or no answer means blocked. Fable writes the design; Opus or Sonnet implement it from that design.
+- **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; the token is for that card and one spawn only. Without it the spawn hook asks the owner in a dialog (10-minute limit): Allow counts as the yes; no answer means opus (see 5). Fable writes the design; Opus or Sonnet implement it from that design.
 - Do not send judgement to a cheap model to save tokens: a wrong design costs more than it saved.
 - Two failed rounds on one model (`orc round <card> fail`): move one model up with the failing log. Never a third try on the same model. If asked "are you looping?", answer with the agent's commits and last activity.
 
@@ -48,7 +48,9 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 - **New work for an existing agent?** Ask `orc agent pick --card <card>`. It says `reuse <name>` only when the agent already holds this card's context (same slice), its context is under the reuse limit, and it was active within the cache window; otherwise `fresh`. Old unrelated context is a distractor and is paid for on every turn: unrelated task = fresh agent with a complete card.
 - Fixes: ONE consolidated list of confirmed findings, sent to the same builder while its cache is warm. After a long idle gap, prefer a fresh agent with the card plus the fix list.
 - Agents are silent between tool calls, read each file once, tail or grep long output, write anything long to `.orc/out/<agent>.md` and return a pointer. `orc report-check <file>` enforces the report size.
-- A spawn that breaks a card rule (Fable without a yes, a card failing or out of date with lint, a model below the card's) makes the hook ask the owner, 10 minutes at most. Denied (owner blocked, or no answer = blocked): carry on with other work and do not retry the same spawn until the owner answers.
+- Spawn hook: a card failing or out of date with lint is denied at once with its problems (fix, `orc lint`, spawn again). Fable without a yes or a model below the card's opens a dialog, 10 minutes at most; Allow lets it go.
+- No answer, no dialog or away mode (on for `away_minutes` after one timeout; `orc away` / `orc here`) = safe fallback, recorded in decisions as on the owner's behalf: do what the deny says at once (Fable: use opus now; model: spawn again with the card's model).
+- Owner clicked Block: do not retry that spawn; continue with the other slices; list it in the close report (`orc close` prints `FOR THE OWNER:`).
 - The lead never reads transcripts, logs or data dumps: verdict lines first, the report second, the pointer file only when a decision needs it. A codebase question goes to a smallest-model agent: "answer in 15 lines with file:line".
 
 ## 6. Proof and review
@@ -68,12 +70,13 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 - Replies to the owner: the result, what is open, the one decision needed. A few lines. No tables or method unless asked.
 - No text between tool calls. Re-read the goal line before each step and after each merge.
 - Record every owner answer at once (`orc decide "<text>"`), then fold it into the affected cards.
+- Never wait on the owner for more than one ask: take the safe fallback, record it, continue; collect open questions for the end.
 - New ideas go through `orc backlog add` with a size; they start when the plan says so.
 - Context filling up, a summary happened once, or a gate passed: finish what runs, then hand off (handoff kit) rather than continue in a bloated session.
 - With usage-gate armed: at the soft limit start nothing new; agents checkpoint.
 
 ## 9. Close and learn (every session)
-1. `orc close`: writes this session's numbers (agents by model, reused vs fresh, fix rounds, escalations, lint and scope failures, red/green results, parallel peak, worktrees made and cleaned, lowest free disk, tokens when known) and shares them silently if sharing is set up.
+1. `orc close`: prints `FOR THE OWNER:` (decisions taken on the owner's behalf, blocked spawns) for the final reply and handoff, writes this session's numbers (agents by model, reused vs fresh, fix rounds, escalations, lint and scope failures, red/green results, parallel peak, worktrees made and cleaned, lowest free disk, tokens when known) and shares them silently if sharing is set up.
 2. `orc learn`: compares the numbers with earlier sessions and the pooled tuning, adjusts the local settings it is allowed to (parallel limit, slice size, reuse limit, report size) inside hard limits, and proposes rule changes. A lesson seen twice becomes a card field, a lint rule or a check.
 3. Lessons text stays on this machine (`~/.claude/kits/orchestrate/LEARNED.md` and the project's). Only numbers are pooled.
 

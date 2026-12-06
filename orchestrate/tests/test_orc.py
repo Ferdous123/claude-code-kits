@@ -1159,63 +1159,187 @@ class HookTests(OrcCase):
         absolute = str(self.root / ".orc" / "cards" / "t1.md")
         self.assertEqual(self.hook(self.payload("Card: " + absolute)), (0, ""))
 
-    def test_owner_allow_lets_a_blocked_spawn_through(self):
-        path = self.good_card()
-        path.write_text(path.read_text().replace("- `python3 -c pass`", "- it works"))
+    MODEL_SPAWN = "Read .orc/cards/t1.md and do it"
+
+    def linted_card(self, kind="build"):
+        if kind == "ui_design":
+            self.good_card(kind="ui_design", touch=["ui/a.css"])
+        else:
+            self.good_card()
+        self.orc("lint", "t1")
+
+    def decisions(self):
+        path = self.root / ".orc" / "decisions.md"
+        return path.read_text() if path.exists() else ""
+
+    def test_owner_allow_lets_a_spawn_through_and_logs_without_prompt_text(self):
+        self.linted_card()
         os.environ["ORC_ASK_FAKE"] = "allow"
-        self.assertEqual(self.hook(self.payload("Read .orc/cards/t1.md and do it")), (0, ""))
+        self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="haiku")), (0, ""))
         log = (self.root / ".orc" / "hook.log").read_text()
-        self.assertIn("lint", log)
+        self.assertIn("model", log)
         self.assertIn("allow", log)
         self.assertNotIn("do it", log)
 
-    def test_owner_block_and_timeout_deny_with_the_reason(self):
-        self.good_card()
-        self.orc("lint", "t1")
-        prompt = self.payload("Read .orc/cards/t1.md and do it", model="haiku")
-        reason = self.deny_reason(self.hook(prompt)[1])
+    def test_owner_block_is_a_hard_no_that_does_not_stall_other_work(self):
+        self.linted_card()
+        reason = self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))[1])
         self.assertIn("below the card's model", reason)
-        self.assertIn("owner blocked", reason)
-        os.environ["ORC_ASK_FAKE"] = "timeout"
-        self.assertIn("no answer in 10 minutes", self.deny_reason(self.hook(prompt)[1]))
-        lines = (self.root / ".orc" / "hook.log").read_text().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertIn("model", lines[0])
-        self.assertIn("block", lines[0])
-        self.assertIn("timeout", lines[1])
+        self.assertIn("owner blocked this spawn: do not retry it; continue with the other slices; "
+                      "list it in the close report", reason)
+        self.assertEqual(self.decisions(), "")
 
-    def test_timeout_reason_follows_the_configured_limit(self):
-        self.config({"ask_timeout_s": 120})
-        (self.root / ".orc").mkdir(exist_ok=True)
-        os.environ["ORC_ASK_FAKE"] = "timeout"
-        reason = self.deny_reason(self.hook(self.payload("design a screen", model="fable"))[1])
-        self.assertIn("no answer in 2 minutes", reason)
+    def test_lint_failure_denies_at_once_without_a_dialog(self):
+        path = self.good_card()
+        text = path.read_text().replace("- `python3 -c pass`", "- it works")
+        path.write_text(text.replace("- README.md#Top", "- TODO: sections only"))
+        os.environ["ORC_ASK_FAKE"] = "allow"  # even an owner who would click Allow is never asked
+        reason = self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN))[1])
+        self.assertIn("fails lint", reason)
+        self.assertIn("fix the card, run `orc lint`, spawn again", reason)
+        lint, _card, _text = orc.lint_problems(orc.Project(self.root), path)
+        self.assertGreaterEqual(len(lint), 2)
+        for problem in lint:
+            self.assertIn("\n" + problem, reason)
+        self.assertFalse((self.root / ".orc" / "hook.log").exists())
+        self.assertFalse((self.root / ".orc" / "away.json").exists())
 
-    def test_no_dialog_falls_back_to_claude_code_ask(self):
-        (self.root / ".orc").mkdir()
+    def test_no_permission_ask_decision_is_ever_returned(self):
+        self.linted_card(kind="ui_design")
+        for answer in ("allow", "block", "timeout", "unavailable"):
+            os.environ["ORC_ASK_FAKE"] = answer
+            self.orc("here")
+            for model in ("fable", "haiku"):
+                out = self.hook(self.payload(self.MODEL_SPAWN, model=model))[1]
+                if out:
+                    self.assertNotEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertNotIn("\"ask\"", Path(orc.__file__).read_text())
+
+    def test_timeout_on_model_falls_back_to_the_cards_model_and_records_it(self):
+        self.linted_card()
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        reason = self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))[1])
+        self.assertIn("Owner did not answer", reason)
+        self.assertIn("Spawn again with the card's model: sonnet.", reason)
+        decisions = self.decisions()
+        self.assertIn("on the owner's behalf (no answer)", decisions)
+        self.assertIn("model", decisions)
+        self.assertIn("- D1 ", decisions)
+        self.assertNotIn("do it", decisions)
+        self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="sonnet")), (0, ""))
+
+    def test_unavailable_dialog_falls_back_without_away_mode(self):
+        self.linted_card()
         os.environ["ORC_ASK_FAKE"] = "unavailable"
-        code, out = self.hook(self.payload("design a screen", model="fable"))
-        decision = json.loads(out)["hookSpecificOutput"]
-        self.assertEqual(decision["permissionDecision"], "ask")
-        self.assertIn("Fable", decision["permissionDecisionReason"])
+        reason = self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))[1])
+        self.assertIn("Spawn again with the card's model: sonnet.", reason)
+        self.assertFalse((self.root / ".orc" / "away.json").exists())
+
+    def test_fable_fallback_grants_opus_for_24_hours_never_fable(self):
+        self.linted_card(kind="ui_design")
+        self.set_now(datetime.datetime(2026, 3, 1, 9, 0))
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        reason = self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="fable"))[1])
+        self.assertIn("Owner did not answer: use opus for this design card now.", reason)
+        grants = json.loads((self.root / ".orc" / "grants.json").read_text())
+        self.assertEqual(len(grants), 1)
+        grant = list(grants.values())[0]
+        self.assertEqual(grant["model"], "opus")
+        self.assertEqual(grant["expires"][:16], "2026-03-02T09:00")
+        project = orc.Project(self.root)
+        key = orc.state_key(project, self.root / ".orc" / "cards" / "t1.md")
+        self.assertTrue(orc.fallback_grant_allows(project, key, "opus"))
+        self.assertFalse(orc.fallback_grant_allows(project, key, "fable"))
+        self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="opus")), (0, ""))
+        self.assertEqual(self.orc("spawn-check", "--card", "t1", "--model", "opus")[0], 0)
+        # Fable itself stays refused: the retry in away mode falls back to opus again.
+        self.assertIn("use opus", self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="fable"))[1]))
+        self.set_now(datetime.datetime(2026, 3, 2, 9, 1))
+        self.assertFalse(orc.fallback_grant_allows(orc.Project(self.root), key, "opus"))
+
+    def test_one_timeout_starts_away_mode_that_skips_the_dialog(self):
+        self.linted_card()
+        self.set_now(datetime.datetime(2026, 3, 1, 9, 0))
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))
+        away = json.loads((self.root / ".orc" / "away.json").read_text())
+        self.assertEqual(away["until"][:16], "2026-03-01T11:00")
+        os.environ["ORC_ASK_FAKE"] = "allow"  # a dialog would allow; away mode never shows it
+        reason = self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))[1])
+        self.assertIn("Spawn again with the card's model: sonnet.", reason)
+        self.assertEqual(len((self.root / ".orc" / "hook.log").read_text().splitlines()), 2)
+        self.assertIn("away", (self.root / ".orc" / "hook.log").read_text().splitlines()[1])
+        self.set_now(datetime.datetime(2026, 3, 1, 11, 1))
+        self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="haiku")), (0, ""))
+        self.assertFalse((self.root / ".orc" / "away.json").exists())
+
+    def test_away_and_here_commands_and_the_clamped_setting(self):
+        self.linted_card()
+        self.set_now(datetime.datetime(2026, 3, 1, 9, 0))
+        code, out = self.orc("away")
+        self.assertEqual(code, 0, out)
+        self.assertIn("11:00", out)
+        self.assertIn("away mode: on", self.orc("doctor")[1])
+        os.environ["ORC_ASK_FAKE"] = "allow"
+        self.deny_reason(self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))[1])
+        code, out = self.orc("here")
+        self.assertEqual(code, 0, out)
+        self.assertIn("away mode: off", self.orc("doctor")[1])
+        self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="haiku")), (0, ""))
+        self.orc("away", "3")
+        self.assertEqual(json.loads((self.root / ".orc" / "away.json").read_text())["until"][:16],
+                         "2026-03-01T09:10")
+        self.orc("away", "9999")
+        self.assertEqual(json.loads((self.root / ".orc" / "away.json").read_text())["until"][:16],
+                         "2026-03-01T21:00")
+        self.orc("here")
+        self.config({"away_minutes": 30})
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))
+        self.assertEqual(json.loads((self.root / ".orc" / "away.json").read_text())["until"][:16],
+                         "2026-03-01T09:30")
+        self.assertEqual(orc.clamp("away_minutes", 1), 10)
+        self.assertEqual(orc.clamp("away_minutes", 5000), 720)
+
+    def test_dialog_answer_clears_away_state(self):
+        self.linted_card()
+        self.set_now(datetime.datetime(2026, 3, 1, 9, 0))
+        (self.root / ".orc" / "away.json").write_text(json.dumps({"until": "2026-03-01T08:00:00"}))
+        os.environ["ORC_ASK_FAKE"] = "block"
+        self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))
+        self.assertFalse((self.root / ".orc" / "away.json").exists())
+
+    def test_close_lists_owner_decisions_and_blocks_and_counts_them(self):
+        self.linted_card()
+        self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))  # block
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))  # fallback, away starts
+        self.hook(self.payload(self.MODEL_SPAWN, model="haiku"))  # away skip
+        code, out = self.orc("close")
+        self.assertEqual(code, 0, out)
+        after = out.split("FOR THE OWNER:", 1)[1]
+        self.assertIn("D1", after)
+        self.assertIn("D2", after)
+        self.assertIn("on the owner's behalf (no answer)", after)
+        self.assertIn("blocked", after)
+        self.assertIn("spawn on t1", after)
+        self.assertNotIn("do it", after)
+        row = orc.read_metrics(orc.Project(self.root))[0]
+        self.assertEqual((row["hook_asks"], row["hook_blocked"], row["hook_timeouts"], row["hook_fallbacks"],
+                          row["away_skips"]), ("3", "1", "1", "2", "1"))
+        # The next session starts clean.
+        self.assertNotIn("FOR THE OWNER:", self.orc("close")[1])
 
     def test_owner_allow_for_fable_counts_as_the_yes(self):
-        self.good_card(kind="ui_design", touch=["ui/a.css"])
-        self.orc("lint", "t1")
+        self.linted_card(kind="ui_design")
         os.environ["ORC_ASK_FAKE"] = "allow"
-        self.assertEqual(self.hook(self.payload("Read .orc/cards/t1.md and do it", model="fable")), (0, ""))
+        self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="fable")), (0, ""))
         os.environ["ORC_ASK_FAKE"] = "block"
-        self.hook(self.payload("Read .orc/cards/t1.md and do it", model="fable"))
-        os.environ["ORC_ASK_FAKE"] = "timeout"
-        self.hook(self.payload("Read .orc/cards/t1.md and do it", model="haiku"))
-        os.environ["ORC_ASK_FAKE"] = "unavailable"
-        self.hook(self.payload("Read .orc/cards/t1.md and do it", model="haiku"))
+        self.hook(self.payload(self.MODEL_SPAWN, model="fable"))
         self.orc("close")
         row = orc.read_metrics(orc.Project(self.root))[0]
         self.assertEqual((row["fable_asks"], row["fable_ok"]), ("2", "1"))
-        self.assertEqual((row["hook_asks"], row["hook_allowed"], row["hook_blocked"], row["hook_timeouts"]),
-                         ("4", "1", "1", "1"))
-
+        self.assertEqual((row["hook_asks"], row["hook_allowed"], row["hook_blocked"]), ("2", "1", "1"))
 
 
 class AskOwnerTests(OrcCase):
@@ -1403,10 +1527,21 @@ class InstallTests(OrcCase):
         self.assertNotIn("/old/", hook["command"])
 
 
+class SchemaTests(unittest.TestCase):
+    def test_every_numeric_metric_column_is_in_the_shared_schema(self):
+        schema = json.loads((REPO / "common" / "schema.json").read_text())
+        fields = schema["kits"]["orchestrate"]["fields"]
+        for column in orc.METRIC_COLUMNS:
+            if column != "day":
+                self.assertIn(column, fields)
+        for column in ("hook_fallbacks", "away_skips"):
+            self.assertEqual(fields[column]["type"], "int")
+
+
 class VersionTests(OrcCase):
-    def test_version_is_two(self):
-        self.assertEqual(orc.VERSION, 2)
-        self.assertIn("orc 2", self.orc("version")[1])
+    def test_version_is_three(self):
+        self.assertEqual(orc.VERSION, 3)
+        self.assertIn("orc 3", self.orc("version")[1])
 
 
 if __name__ == "__main__":
