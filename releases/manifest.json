@@ -65,5 +65,408 @@
     "notes": "always-on output rules, agent card limit, journal and status board",
     "ref": "e58f9f34a6c23be7fdf1024b314dc080bc62296b",
     "version": 4
+  },
+  "research-workflow": {
+    "dirs": {
+      "research-workflow/skill": "."
+    },
+    "files": {
+      "research-workflow/skill/SKILL.md": {
+        "sha256": "0a7a84923f72fd0ae2b46a56366f620586f35ad5574bf386e7be3f6c96e29bdc",
+        "to": "SKILL.md"
+      },
+      "research-workflow/skill/candidates.json": {
+        "sha256": "c27dac06e611aeb73974d806677fbcae9a7f0f0f166c56b7978dbae937b35b3b",
+        "to": "candidates.json"
+      },
+      "research-workflow/skill/scripts/agree.py": {
+        "sha256": "b2a65ba1bd812c853e86a34251f564c12e4568b08720be67e2a86a1c13ac93d2",
+        "to": "scripts/agree.py"
+      },
+      "research-workflow/skill/scripts/bakeoff.py": {
+        "sha256": "0770f0ab91541d2b211506ec1cb524af6455ccf7b001a849e7dce3590670975e",
+        "to": "scripts/bakeoff.py"
+      },
+      "research-workflow/skill/scripts/batch.py": {
+        "sha256": "0d6f7ad2b53cd9fe185782d7cd6434bbd02c14054ab4818d4e5144e3622d1c01",
+        "to": "scripts/batch.py"
+      },
+      "research-workflow/skill/scripts/cards.py": {
+        "sha256": "12152123af2dc3edd74f58d44ba8c9a2deccffc350328d2ac34924f30da169ac",
+        "to": "scripts/cards.py"
+      },
+      "research-workflow/skill/scripts/check_cards.py": {
+        "sha256": "e91670fc211cb7d4540939b952e1a4c4e25e82bf1c42ddc6192728a529d10615",
+        "to": "scripts/check_cards.py"
+      },
+      "research-workflow/skill/scripts/cite_check.py": {
+        "sha256": "627f6ba64d53f20c723e2add6ce1266eb78782d669ba7426589985c414ec290d",
+        "to": "scripts/cite_check.py"
+      },
+      "research-workflow/skill/scripts/data/forbidden_wording.json": {
+        "sha256": "b47c9874a7dc6d3167fcb1dab9107a4f3ffdb34211eee40c4572b39aed3e99a6",
+        "to": "scripts/data/forbidden_wording.json"
+      },
+      "research-workflow/skill/scripts/data/zone_rules.json": {
+        "sha256": "c4fc1146e4170cc0f48df8071f0881e3ba2e0d146c5416f98c68a2df49f5e7d4",
+        "to": "scripts/data/zone_rules.json"
+      },
+      "research-workflow/skill/scripts/detect_machine.py": {
+        "sha256": "55b1bd732de435270d943253c90e0d07cdde9692191c01a2c57fddda7ad38578",
+        "to": "scripts/detect_machine.py"
+      },
+      "research-workflow/skill/scripts/extract_pages.py": {
+        "sha256": "bf207aee0d08220db0911e829f570bae82d7cb1d6c439ef578ac89e6ca685261",
+        "to": "scripts/extract_pages.py"
+      },
+      "research-workflow/skill/scripts/lint_wording.py": {
+        "sha256": "ff007790d2e07f65c91084cb657115e63e82064960c3741c0646068191fc557e",
+        "to": "scripts/lint_wording.py"
+      },
+      "research-workflow/skill/scripts/local_run.py": {
+        "sha256": "8a73e7630d6ace8fc60c5d41700a32f4d177006e5396d509b5aa6cf3602527a1",
+        "to": "scripts/local_run.py"
+      },
+      "research-workflow/skill/scripts/make_plan.py": {
+        "sha256": "98a3a0799614b3bc719aeffaceb47b29de6a852aab22a3788cc0544f8ca6a300",
+        "to": "scripts/make_plan.py"
+      },
+      "research-workflow/skill/scripts/metrics.py": {
+        "sha256": "0a547049ae15389b645bac11e3bf0f7f3bbc591f53c5a6282a1da32d9d04d73c",
+        "to": "scripts/metrics.py"
+      },
+      "research-workflow/skill/scripts/ollama_api.py": {
+        "sha256": "a47cde9fbda490ac31295c785290ab548022c39b28e5dc398365d172276f4e10",
+        "to": "scripts/ollama_api.py"
+      },
+      "research-workflow/skill/scripts/register.py": {
+        "sha256": "a290b5145a69fb7e719141c32ad749bb2577dc678bcbe887b80a56b3e2acff1c",
+        "to": "scripts/register.py"
+      },
+      "research-workflow/skill/scripts/rw_init.py": {
+        "sha256": "6ed1d70e1a119947ec65f09b59d685e823f2d63d1556dd14ca5d1b782536cf54",
+        "to": "scripts/rw_init.py"
+      },
+      "research-workflow/skill/scripts/rwlib.py": {
+        "sha256": "8e8fb5da1a82c89cee31e5defdfc14e84c26c169cfdfd6e80f9d5d765cecc095",
+        "to": "scripts/rwlib.py"
+      },
+      "research-workflow/skill/scripts/search.py": {
+        "sha256": "239ab867c2c41fe13982ef1e88253b3fe28591a8036ac5b3ae0c9863340b41ed",
+        "to": "scripts/search.py"
+      },
+      "research-workflow/skill/scripts/selftest_data/facts_example_i5_gtx1660.json": {
+        "sha256": "53e4d3e850b7ee2158c292779205834b13336cb364da77715371664b9a69dd1c",
+        "to": "scripts/selftest_data/facts_example_i5_gtx1660.json"
+      },
+      "research-workflow/skill/scripts/setup_env.py": {
+        "sha256": "bb77598ecd744166128f7fe0bcdaf869a51445c52f9479f488b2a1fb9ba66b0b",
+        "to": "scripts/setup_env.py"
+      },
+      "research-workflow/skill/scripts/show.py": {
+        "sha256": "b7092bdc905c669ef3ddfee4be3c61a3d75f82e6dc2a4f171cf233e26358f0eb",
+        "to": "scripts/show.py"
+      },
+      "research-workflow/skill/scripts/status_check.py": {
+        "sha256": "11f3861f7ee84b1e7e455e610a9ff519eb93651d51c24d1a3dad046515a1c34c",
+        "to": "scripts/status_check.py"
+      },
+      "research-workflow/skill/scripts/validate.py": {
+        "sha256": "4824691b83f2269ff6370f5db70a147622e60b2fb100f8ab54a4db8962ce6b9e",
+        "to": "scripts/validate.py"
+      },
+      "research-workflow/skill/templates/examples/candidate.example.json": {
+        "sha256": "e7059b0c54db9eafa3646055fac449551065f4e09c3250ce8d9b5411e806da73",
+        "to": "templates/examples/candidate.example.json"
+      },
+      "research-workflow/skill/templates/examples/card.example.json": {
+        "sha256": "8e9f279798463d7ec184fbaa027f24fe4412080dc2d3633ef86ff1af53bd8800",
+        "to": "templates/examples/card.example.json"
+      },
+      "research-workflow/skill/templates/examples/check.example.json": {
+        "sha256": "b80e3cdb813c0311de4cbe23cb64404179d1d6d75f661a7eb44ac82b3e9fea97",
+        "to": "templates/examples/check.example.json"
+      },
+      "research-workflow/skill/templates/examples/conjecture.example.json": {
+        "sha256": "de8ac5f61897261034892dd22a163adddc0cb25638692120b7f713a04965db04",
+        "to": "templates/examples/conjecture.example.json"
+      },
+      "research-workflow/skill/templates/examples/correction.example.json": {
+        "sha256": "6f783d0ff78da3554154bee79b3264b6f8bdaa923c075cddd730bef66cdf0a77",
+        "to": "templates/examples/correction.example.json"
+      },
+      "research-workflow/skill/templates/examples/coverage_cell.example.json": {
+        "sha256": "2f44fee1543e34d8ec288d154dc4f641f84d267b04aa475491d59eb173e27c5d",
+        "to": "templates/examples/coverage_cell.example.json"
+      },
+      "research-workflow/skill/templates/examples/dossier.example.json": {
+        "sha256": "4317398f4978816c684975475293a247978172e8bc777ebc5452163cda3af2ee",
+        "to": "templates/examples/dossier.example.json"
+      },
+      "research-workflow/skill/templates/examples/eval_result.example.json": {
+        "sha256": "bd1f6cb94e9ee23d458a77d3656ee22c930d318a674f36c18a7f5ff34f906607",
+        "to": "templates/examples/eval_result.example.json"
+      },
+      "research-workflow/skill/templates/examples/exemplar.example.json": {
+        "sha256": "40350d349fbaa8f41c0162ebe2b2f5fb80ce492e291db5fb920a6887c4dd7157",
+        "to": "templates/examples/exemplar.example.json"
+      },
+      "research-workflow/skill/templates/examples/gap.example.json": {
+        "sha256": "8dee9641a7087ebb4dbfc7e3798119a835d29e69ac7bab56fce273ada05f3aeb",
+        "to": "templates/examples/gap.example.json"
+      },
+      "research-workflow/skill/templates/examples/ledger.example.json": {
+        "sha256": "3ad227e4eea2610d4c3b21dd126d96dad4ef1dc21d921efb2d1d1c80e7bac274",
+        "to": "templates/examples/ledger.example.json"
+      },
+      "research-workflow/skill/templates/examples/model_call.example.json": {
+        "sha256": "406f7773229c7802e9185ed765134cb43e1fea27e4a5c813cc9bc9f496aa70ba",
+        "to": "templates/examples/model_call.example.json"
+      },
+      "research-workflow/skill/templates/examples/mosaic.example.json": {
+        "sha256": "3c758068e84133a4b90a0eeb962a94f07c0f80e206eff028fde556f19244ceba",
+        "to": "templates/examples/mosaic.example.json"
+      },
+      "research-workflow/skill/templates/examples/pack_gold.example.json": {
+        "sha256": "cfa7c20d8c50bec2e825e1e886d5c88dcd5012e716ebb21af23aa6b80822fe9d",
+        "to": "templates/examples/pack_gold.example.json"
+      },
+      "research-workflow/skill/templates/examples/pack_item.example.json": {
+        "sha256": "0c61be2ae028332b0dc99dc8e044616960a6e4867e4bac33e9abd37f069d58a1",
+        "to": "templates/examples/pack_item.example.json"
+      },
+      "research-workflow/skill/templates/examples/pack_manifest.example.json": {
+        "sha256": "287cc052b32237ec75030c116f2237cd6c05742d502fdcc4dfd7ad237f67d74c",
+        "to": "templates/examples/pack_manifest.example.json"
+      },
+      "research-workflow/skill/templates/examples/page.example.json": {
+        "sha256": "7e26527c05d2b1799191d7247fc823864c0f66b801e2649b065c9c6db6f7625f",
+        "to": "templates/examples/page.example.json"
+      },
+      "research-workflow/skill/templates/examples/paper_meta.example.json": {
+        "sha256": "f679b712e1489f01ae49e7e6aee4389315a25d2ed8898af0509fce46ecc2a0eb",
+        "to": "templates/examples/paper_meta.example.json"
+      },
+      "research-workflow/skill/templates/examples/project.example.json": {
+        "sha256": "deaeeda6911bf0ffaa1eff68372007079b704150492ac59f15af93b305cba752",
+        "to": "templates/examples/project.example.json"
+      },
+      "research-workflow/skill/templates/examples/register.example.json": {
+        "sha256": "43ee2c1ba55c8945397d9e223abc0d01f81cf2708aa0a6a388147a4968b085ef",
+        "to": "templates/examples/register.example.json"
+      },
+      "research-workflow/skill/templates/examples/regression_case.example.json": {
+        "sha256": "e4c27aaaee59db784d4e92ee5b9173d5d34a76b2846a3b44cad322a6b01221d7",
+        "to": "templates/examples/regression_case.example.json"
+      },
+      "research-workflow/skill/templates/examples/review_decision.example.json": {
+        "sha256": "3388aa6cd7956358fd6cd29a3d072d12f0354175a81d0d1732c446d32fd56024",
+        "to": "templates/examples/review_decision.example.json"
+      },
+      "research-workflow/skill/templates/examples/review_item.example.json": {
+        "sha256": "8f9cb195cc7436771113e170152d09689a3cbcb9050dc7e5c240a3766a48addc",
+        "to": "templates/examples/review_item.example.json"
+      },
+      "research-workflow/skill/templates/examples/roles.example.json": {
+        "sha256": "c5cdc4bdd7f6916a425c6fb7b31228310df69bba5b325c7a6888d4ba272e9f70",
+        "to": "templates/examples/roles.example.json"
+      },
+      "research-workflow/skill/templates/examples/search_log.example.json": {
+        "sha256": "da6d77946f447929036db39f326fa90d41eeef17d698bc698b474bf8ad330882",
+        "to": "templates/examples/search_log.example.json"
+      },
+      "research-workflow/skill/templates/examples/sentence.example.json": {
+        "sha256": "cf25bb94e324aef1800f291dd15ace518e5d21f5f9711b25d5d937a1d8bf69c7",
+        "to": "templates/examples/sentence.example.json"
+      },
+      "research-workflow/skill/templates/examples/snapshot.example.json": {
+        "sha256": "276638f03733451757e3d89cde0f7df561203fba8e78e14273d991d4596732a5",
+        "to": "templates/examples/snapshot.example.json"
+      },
+      "research-workflow/skill/templates/examples/status.example.json": {
+        "sha256": "bd7e4c251079422f64b7029803f5a449a795ad211b51d5eb58c74d55a4e50707",
+        "to": "templates/examples/status.example.json"
+      },
+      "research-workflow/skill/templates/examples/vocab_term.example.json": {
+        "sha256": "d7802a4e06b6e66d89453052f5025352b08ebbd44455f3601ed467d7400a1626",
+        "to": "templates/examples/vocab_term.example.json"
+      },
+      "research-workflow/skill/templates/project/CLAUDE.md.block": {
+        "sha256": "7b16f7c5260fd384527a732f8700faf34af09610993bbc6a7afac184fe48b52f",
+        "to": "templates/project/CLAUDE.md.block"
+      },
+      "research-workflow/skill/templates/project/DECISIONS.md": {
+        "sha256": "f39065e727aa809c682bd4702d55b9243fd14a039a0f50b5cc686310649d6ae9",
+        "to": "templates/project/DECISIONS.md"
+      },
+      "research-workflow/skill/templates/project/HANDOFF.md": {
+        "sha256": "f5bf4aaac85628b5b8e79a9d3049b46d1c691ad796fe93354e55804a1ed432a7",
+        "to": "templates/project/HANDOFF.md"
+      },
+      "research-workflow/skill/templates/project/LESSONS.md": {
+        "sha256": "cceea1fdd4629be68ac3db0696657693bd4f347678fd69cc2960102c4ab34185",
+        "to": "templates/project/LESSONS.md"
+      },
+      "research-workflow/skill/templates/project/SESSION_LOG.md": {
+        "sha256": "7c6777ea410e40010df895f458aece9a8b8f7e5266e5073dc5daee194e85b845",
+        "to": "templates/project/SESSION_LOG.md"
+      },
+      "research-workflow/skill/templates/project/protocol.md": {
+        "sha256": "e436cbd0528c136c4dd0ea2295fdc62d4bfae70974c757a697b3f9cdbc581fb7",
+        "to": "templates/project/protocol.md"
+      },
+      "research-workflow/skill/templates/prompts/extract_a.md": {
+        "sha256": "bf39718bf4c7e0538eac228a423b9d2a879f0fd9b7e12c359100a83f3e83ea43",
+        "to": "templates/prompts/extract_a.md"
+      },
+      "research-workflow/skill/templates/prompts/extract_b.md": {
+        "sha256": "fd08fecafe7404dcfc16e3ef23ea0869e9510113fe9060741b73ca361bf3445e",
+        "to": "templates/prompts/extract_b.md"
+      },
+      "research-workflow/skill/templates/prompts/navsum.md": {
+        "sha256": "30deac9faa090015b085a396b92b92cee45fcbb6c5efa3a58cbc5e0028a61b91",
+        "to": "templates/prompts/navsum.md"
+      },
+      "research-workflow/skill/templates/prompts/support.md": {
+        "sha256": "0be5f8e503beaad134889b747a585ab03566f17be2fd9e083b6c889232c037a6",
+        "to": "templates/prompts/support.md"
+      },
+      "research-workflow/skill/templates/schemas/candidate.schema.json": {
+        "sha256": "2b2fa83ae748b193cc8e5858fd97e6b39ead277723a5fc6de4083d78fb38a72f",
+        "to": "templates/schemas/candidate.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/card.schema.json": {
+        "sha256": "15683a0164f003e41a498510aafc105ddfe5d113d31b664e38c94604874e1879",
+        "to": "templates/schemas/card.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/check.schema.json": {
+        "sha256": "0c08d735e5708b249585e1af4f39da68054dba6d4ab489bdb75b83c126b04db2",
+        "to": "templates/schemas/check.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/conjecture.schema.json": {
+        "sha256": "2bd9d77e7d49c7e12d86203593327673c9c936db8f586832301bd7611b68b696",
+        "to": "templates/schemas/conjecture.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/correction.schema.json": {
+        "sha256": "ac38246ecab4747dc9196a1efad1e1125f63206a776710ba72b182ac8fd45523",
+        "to": "templates/schemas/correction.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/coverage_cell.schema.json": {
+        "sha256": "8c59bea77a902690eb3cff840cb9beef2252c84eb1653fe74e9e3a610c30bec2",
+        "to": "templates/schemas/coverage_cell.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/dossier.schema.json": {
+        "sha256": "85fcd49e5da4fa760b1ab8bcfd56e7570be2697d78c69965a181d2ccdee6b9b3",
+        "to": "templates/schemas/dossier.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/eval_result.schema.json": {
+        "sha256": "d2f52e7ebdeb65c625087244aa873c72ae301c645a08c50c5200cbfc817b95e9",
+        "to": "templates/schemas/eval_result.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/exemplar.schema.json": {
+        "sha256": "d20bd431b2e608fe0a93a8a226db6f4a08ac8e85f2893b9e6875bc3f7a76e0ef",
+        "to": "templates/schemas/exemplar.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/gap.schema.json": {
+        "sha256": "7d2ef9d8363036fdf5ae98bbcfa15923eaf7eee059004f33e70872964a891a5e",
+        "to": "templates/schemas/gap.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/ledger.schema.json": {
+        "sha256": "4ba44992e6a4486ba76568ef0ce246061dc1bfb794d8d8d8b564862293bab419",
+        "to": "templates/schemas/ledger.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/model_call.schema.json": {
+        "sha256": "260d6f077b150838b6da2c057c4356a0ba8e649f098180d38df33c00e461c930",
+        "to": "templates/schemas/model_call.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/mosaic.schema.json": {
+        "sha256": "19bd6a52542d1b277f507eda17ec7008a96f751260c4dcaaf803b7969e65f52e",
+        "to": "templates/schemas/mosaic.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/pack_gold.schema.json": {
+        "sha256": "39d0c033248fe6cbc52fb917552f0851e100e0bc305603056403d2d528d7e92c",
+        "to": "templates/schemas/pack_gold.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/pack_item.schema.json": {
+        "sha256": "41b41d704464401b7d93a1476e5ff223b4a706d608e1fae76eea7b5622acc167",
+        "to": "templates/schemas/pack_item.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/pack_manifest.schema.json": {
+        "sha256": "d582c9102d8910feb447831c1bca119a23dc06b8d0530e9a0587ab3436e97041",
+        "to": "templates/schemas/pack_manifest.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/page.schema.json": {
+        "sha256": "051f373d0dd837292d15c406d201fee83dc0e96981797b9208750c39f1d63285",
+        "to": "templates/schemas/page.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/paper_meta.schema.json": {
+        "sha256": "1e74daf00115cc7ed08cc7b90f5d738f8775bed0ca91011e283cdfff0579e532",
+        "to": "templates/schemas/paper_meta.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/project.schema.json": {
+        "sha256": "f9387f30b74de84205a1c41fea7b4a978b61563c1ef0145e7340511a8dc30d8c",
+        "to": "templates/schemas/project.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/register.schema.json": {
+        "sha256": "2c12b333b4f1f92b656e312c92d515326209205ce71551711e9987d6d182ecab",
+        "to": "templates/schemas/register.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/regression_case.schema.json": {
+        "sha256": "f2cf7602639d67c2f8beffc4ddff913f1d7aff4418629c63024a30869dc26c67",
+        "to": "templates/schemas/regression_case.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/review_decision.schema.json": {
+        "sha256": "66c4ed019fb9fef597a56d56df4c812c52af5a85739c60cb9fbb999192feb0a2",
+        "to": "templates/schemas/review_decision.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/review_item.schema.json": {
+        "sha256": "62ed3818de37721e41c7e3d7a78a8c1a01c76a76291f092db4ff6e48bd0b4f76",
+        "to": "templates/schemas/review_item.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/roles.schema.json": {
+        "sha256": "fbaed73516c9bf28aae2424862fcd1f1763c3d300230fe6374073560f402b474",
+        "to": "templates/schemas/roles.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/search_log.schema.json": {
+        "sha256": "6d4e728a06d882a89f1eb58d344d5ef1fd14d7e52da480dc81bce487ad69d3d8",
+        "to": "templates/schemas/search_log.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/sentence.schema.json": {
+        "sha256": "7b0b536177ae05d7dd1deb9d6912b79bc4b1499a574c4b007fb95bb47543adf3",
+        "to": "templates/schemas/sentence.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/snapshot.schema.json": {
+        "sha256": "367363475cccc9eb117f71e26f928b5a2a40c57eca68619993c9cd5533b9a013",
+        "to": "templates/schemas/snapshot.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/status.schema.json": {
+        "sha256": "214d78b58c38a17bb1dea57e7d19e3cc8c339bcf28f7490fe86d67074a34f684",
+        "to": "templates/schemas/status.schema.json"
+      },
+      "research-workflow/skill/templates/schemas/vocab_term.schema.json": {
+        "sha256": "3c9df3dea3d15c6194003ea01606157b8707038b6ad4159b5e6132b1af1f00d5",
+        "to": "templates/schemas/vocab_term.schema.json"
+      }
+    },
+    "history": [
+      1
+    ],
+    "notes": "first signed release",
+    "ref": "2f909a7390342cb317fb9122732146da1e0d0282",
+    "version": 1
+  },
+  "usage-gate": {
+    "files": {
+      "usage-gate/gate.py": {
+        "sha256": "38b07d63105f61d60d078300bae573794fa91349d7155c8f9af0e288020457b2",
+        "to": "gate.py"
+      }
+    },
+    "history": [
+      1
+    ],
+    "notes": "first signed release",
+    "ref": "2f909a7390342cb317fb9122732146da1e0d0282",
+    "version": 1
   }
 }
