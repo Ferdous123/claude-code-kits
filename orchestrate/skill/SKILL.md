@@ -39,13 +39,15 @@ Rules below are binding unless the owner says otherwise; an owner instruction al
 
 ## 4. Task cards
 `orc card <task>` writes the card; `orc lint <card>` must pass before any spawn. A card has:
-Goal (one outcome) · Model · Branch/worktree · Touch (globs only, as wide as the design needs) · Read (sections, never whole large files; what is already ruled out) · Procedure (red test first, never weaken a test, no guessing, plain readable code) · Done-when (real commands, including the reviewer's probes) · Stop conditions (when to stop and report `blocked` instead of guessing; disk and usage floors) · Out of scope (generated files: the lead regenerates at merge) · Report shape (15 lines at most).
+Goal (one outcome) · Model · Effort (low for mechanical, medium for building, high only for judgement and review) · Branch/worktree · Touch (globs only, as wide as the design needs) · Read (sections, never whole large files; what is already ruled out) · Procedure (red test first, never weaken a test, no guessing, plain readable code) · Done-when (real commands, including the reviewer's probes) · Stop conditions (when to stop and report `blocked` instead of guessing; disk and usage floors) · Out of scope (generated files: the lead regenerates at merge) · Output rules (no preamble, no narration, no recap; test and build output through `tail`) · Report shape (15 lines at most).
+An agent does not inherit the lead's output style: the Output rules must be in the card itself.
 The spawn prompt is three lines: read the card, do it, reply in its report shape. Never retell the card in the prompt.
 
 ## 5. Running agents
 - One writer per worktree: `orc wt new <slice>` (refuses when free disk is under the floor). Read-only agents may share a checkout.
 - Register every agent: `orc agent start <name> --card <card> --model <tier>`, and `orc agent done <name> --tokens <n>` when its report arrives. Stop an agent once its report is in.
 - **New work for an existing agent?** Ask `orc agent pick --card <card>`. It says `reuse <name>` only when the agent already holds this card's context (same slice), its context is under the reuse limit, and it was active within the cache window; otherwise `fresh`. Old unrelated context is a distractor and is paid for on every turn: unrelated task = fresh agent with a complete card.
+- **An agent has a context window too.** One agent takes at most `agent_max_tasks` cards (default 3) and stays under the reuse limit; then `orc agent retire <name>` (it writes a 10-line handover note to `.orc/out/`) and the next card of that slice goes to a fresh agent that reads the note. `pick` enforces both limits. Never keep feeding one agent "one more similar task".
 - Fixes: ONE consolidated list of confirmed findings, sent to the same builder while its cache is warm. After a long idle gap, prefer a fresh agent with the card plus the fix list.
 - Agents are silent between tool calls, read each file once, tail or grep long output, write anything long to `.orc/out/<agent>.md` and return a pointer. `orc report-check <file>` enforces the report size.
 - Spawn hook: a card failing or out of date with lint is denied at once with its problems (fix, `orc lint`, spawn again). Fable without a yes or a model below the card's opens a dialog, 10 minutes at most; Allow lets it go.
@@ -66,13 +68,17 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 - After each merge batch: `orc wt clean` removes worktrees whose branch is merged and clean (branches stay), and the scratch files listed in `orc.json`. It never removes dirty or unmerged work; it lists those instead.
 - `orc disk` under the stop floor: start nothing; finish, merge, clean.
 
-## 8. Lean lead, lean replies
-- Replies to the owner: the result, what is open, the one decision needed. A few lines. No tables or method unless asked.
+## 8. Lean lead, lean chat (a person must be able to scan 5 hours of it in minutes)
+Output tokens cost 5 times input, and thinking is billed as output: every unneeded line is paid for and then re-read on every later turn.
+- **Speak only at milestones:** plan ready, wave started, merge done, blocked, finished. Never per tool call, never per agent.
+- **Every message is at most 5 lines** in this shape: what is now true · what is open · the one decision needed (or "none"). No preamble, no recap of earlier messages, no method, no tables unless asked. Details live in files; give the path.
+- **The record is the journal, not the chat.** `orc note "<one line>"` adds a line to `.orc/journal.md`; agent starts and reports, rounds, verifies, merges and decisions are journaled by their own commands. `orc status` prints the board (12 lines at most): wave, slices, running agents, open questions, decisions taken for the owner. Point the owner there instead of retelling.
 - No text between tool calls. Re-read the goal line before each step and after each merge.
+- Keep fixed overhead small: project `CLAUDE.md` under 200 lines (detail goes into skills), unused MCP servers off, `/output-style concise` for the lead when the owner agrees. `orc doctor` warns about the first.
 - Record every owner answer at once (`orc decide "<text>"`), then fold it into the affected cards.
 - Never wait on the owner for more than one ask: take the safe fallback, record it, continue; collect open questions for the end.
 - New ideas go through `orc backlog add` with a size; they start when the plan says so.
-- Context filling up, a summary happened once, or a gate passed: finish what runs, then hand off (handoff kit) rather than continue in a bloated session.
+- Context filling up, a summary happened once, or a gate passed: finish what runs, then hand off (handoff kit) rather than continue in a bloated session. A fresh session from a handoff costs less than a compacted long one.
 - With usage-gate armed: at the soft limit start nothing new; agents checkpoint.
 
 ## 9. Close and learn (every session)
@@ -81,4 +87,4 @@ The spawn prompt is three lines: read the card, do it, reply in its report shape
 3. Lessons text stays on this machine (`~/.claude/kits/orchestrate/LEARNED.md` and the project's). Only numbers are pooled.
 
 ## Never
-Push, delete branches or data, or merge to the main branch without the owner's word. Run Fable without asking. Spawn a builder before `orc plan` and a linted card (a read-only lookup needs no card). Give one agent two unrelated tasks. Read a transcript in the lead. Call a check that examined nothing a pass. Report an agent's result before it arrives.
+Push, delete branches or data, or merge to the main branch without the owner's word. Run Fable without asking. Spawn a builder before `orc plan` and a linted card (a read-only lookup needs no card). Give one agent two unrelated tasks, or more cards than its limit. Narrate progress in the chat. Read a transcript in the lead. Call a check that examined nothing a pass. Report an agent's result before it arrives.
