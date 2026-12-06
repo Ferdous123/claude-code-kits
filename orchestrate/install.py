@@ -98,6 +98,14 @@ def load_settings(path):
     return data
 
 
+def record_version(dest):
+    """Record the installed version in ~/.claude/kits/installed.json, so update-all keeps it current."""
+    sys.path.insert(0, str(REPO / "common"))
+    import kitshare
+    version, ref = kitshare.released_version("orchestrate", REPO / "releases" / "manifest.json")
+    kitshare.record_install("orchestrate", version, str(dest), ref)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install the orchestrate kit.")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
@@ -130,6 +138,8 @@ def main(argv=None):
             write_json_atomic(settings_path, settings)
     else:
         print("hooks not installed (add --hook for the spawn check and the always-on output rules)")
+    if not args.dry_run and not args.project:
+        record_version(dest)
     if not args.dry_run:
         print("installed; run `python3 {} doctor` in a project".format((dest / "orc.py").as_posix()))
     return 0

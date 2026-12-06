@@ -1058,6 +1058,16 @@ def record_install(kit, version, install_dir, ref=""):
     _write_atomic(_installed_path(), json.dumps(rows, indent=2, sort_keys=True) + "\n")
 
 
+def released_version(kit, manifest_path):
+    """(version, ref) of kit in a local releases/manifest.json (an installer's own clone); (0, "") when
+    the kit or the file is missing or malformed. Only used to record what was installed."""
+    manifest = _read_json_file(manifest_path, {})
+    entry = manifest.get(kit) if isinstance(manifest, dict) else None
+    if not isinstance(entry, dict) or not _is_int(entry.get("version")) or entry["version"] < 0:
+        return 0, ""
+    return entry["version"], entry_ref(entry) or ""
+
+
 def _known_version(kit, current_version, install_dir):
     """The larger of the kit's own version and the one installed.json records for this same folder."""
     row = load_installed().get(kit)
