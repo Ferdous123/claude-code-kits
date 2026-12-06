@@ -15,5 +15,8 @@
     ".gitignore",
     "hk.json"
   ],
-  "format": 5
+  "format": 5,
+  "zero_ok": [
+    "C18"
+  ]
 }

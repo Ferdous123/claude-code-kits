@@ -77,15 +77,15 @@ The release signing key exists on one machine only; without it, push and say "re
 ## Exists
 | Piece | Status | Evidence | Paths |
 |---|---|---|---|
-| Gate hook + commands | tested (169 tests), live on the Mac; not run on Linux or Windows | check:d63760b | usage-gate/gate.py |
-| /usage-gate skill | installed, used live in both apps on the Mac | check:d63760b | usage-gate/skill/** |
+| Gate hook + commands | tested (172 tests); used by hand in sessions on the Mac (no ledger row for that); not run on Linux or Windows | check:d63760b | usage-gate/gate.py |
+| /usage-gate skill | installed; used by hand in both apps on the Mac (no ledger row for that) | check:d63760b | usage-gate/skill/** |
 | Installer (shell) | ran on the Mac earlier, copy matched | check:d63760b | usage-gate/install.sh |
 | Installer (python) | tested (atomic copy); ran on the Mac with absolute hook paths; not run on Linux or Windows | check:d63760b | usage-gate/install.py |
-| 429 handling | tested; back-off holds; arm read usage live on the Mac | check:d63760b | usage-gate/gate.py |
-| Telegram alerts + commands | tested with fake server; alerts live from phone on the Mac | check:d63760b | usage-gate/gate.py, usage-gate/tests/** |
-| Telegram buttons + menu | tested with fake server; menu set live; Continue button live-verified 2026-11-21 | check:d63760b | usage-gate/gate.py |
-| reexec-on-update | tested (169 tests); not run live | check:d63760b | usage-gate/gate.py, usage-gate/install.py |
-| Soft tells (D21) + blocked.md | tested; soft tell live on the Mac | check:d63760b | usage-gate/gate.py, usage-gate/skill/** |
+| 429 handling | tested; arm read real usage by hand on the Mac; back-off not seen against a real 429 | check:d63760b | usage-gate/gate.py |
+| Telegram alerts + commands | tested with fake server; real alerts seen by hand on the Mac (no ledger row) | check:d63760b | usage-gate/gate.py, usage-gate/tests/** |
+| Telegram buttons + menu | tested with fake server; menu and Continue button tried by hand 2026-11-21 (no ledger row) | check:d63760b | usage-gate/gate.py |
+| reexec-on-update | tested (172 tests); never run outside tests | check:d63760b | usage-gate/gate.py, usage-gate/install.py |
+| Soft tells (D21) + blocked.md | tested; soft tell seen by hand on the Mac (no ledger row) | check:d63760b | usage-gate/gate.py, usage-gate/skill/** |
 | Handoff kit v5+ | tested (suite passed in this session, run by hand); installed on one machine; not run on Linux or Windows | c6673ee | skill/handoff/** |
 | Orchestrate kit | tested (suite passed in this session, run by hand); installed on one machine; not run on Linux or Windows | fb490ca | orchestrate/** |
 | Kitshare, pool, release | tested (suite passed in this session, run by hand); installed on one machine; not run on Linux or Windows | fb490ca | common/** |
