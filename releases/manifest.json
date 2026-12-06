@@ -2,11 +2,11 @@
   "handoff": {
     "files": {
       "common/kitshare.py": {
-        "sha256": "e087e1a8015c36317e413def5ff6a980da21653b31c9fbeca91cba4631f5c824",
+        "sha256": "a570a32952b88074afac9e9e7b35a1bec3b6dcefc015a7cdddb95f9c092541bd",
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "6756bba9b34590b364d3a8672321c6a624d21665329116927d1563893dbde2ab",
+        "sha256": "82987c90176bffa49799e07b2d40934482e10efdfe6012bd60d08b5b39f42e9a",
         "to": "schema.json"
       },
       "skill/handoff/FORMAT.md": {
@@ -18,7 +18,7 @@
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "121d5a08802abf018a101c309e822d96f9c29138c5ba02baf402e9e65d948891",
+        "sha256": "558a114f1bbaec2bc6e9d3f807e33d1328dea6d14728cd48513b3d56aa94fb46",
         "to": "hk.py"
       }
     },
@@ -26,35 +26,39 @@
       5,
       6,
       7,
-      8
+      8,
+      9
     ],
-    "notes": "shared schema update",
-    "version": 8
+    "notes": "ships the updated sharing module",
+    "ref": "c6673ee1153321dbcdf4e8fa0d8f4f0d021743ea",
+    "version": 9
   },
   "orchestrate": {
     "files": {
       "common/kitshare.py": {
-        "sha256": "e087e1a8015c36317e413def5ff6a980da21653b31c9fbeca91cba4631f5c824",
+        "sha256": "a570a32952b88074afac9e9e7b35a1bec3b6dcefc015a7cdddb95f9c092541bd",
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "6756bba9b34590b364d3a8672321c6a624d21665329116927d1563893dbde2ab",
+        "sha256": "82987c90176bffa49799e07b2d40934482e10efdfe6012bd60d08b5b39f42e9a",
         "to": "schema.json"
       },
       "orchestrate/skill/SKILL.md": {
-        "sha256": "2eaab13d3b9e375fc88fcf4e8c72d41c6be09a242505b62691b6eb23a426777d",
+        "sha256": "4a424d41abb8f856c94407713b135027efda797363f9c72019d9b71c9f3e4e8e",
         "to": "SKILL.md"
       },
       "orchestrate/skill/orc.py": {
-        "sha256": "4c0922371af0eb5d1eed0d550c655669b6e63a817919da0bd476a4fba25e64af",
+        "sha256": "03a0cc9ee069c240b6d73dae4d19db913409ef9e90964c88130f3eeff36dc1e5",
         "to": "orc.py"
       }
     },
     "history": [
       1,
-      2
+      2,
+      3
     ],
-    "notes": "spawn hook asks the owner; no answer in 10 minutes blocks",
-    "version": 2
+    "notes": "no answer never stops work: automatic fallback, away mode",
+    "ref": "c6673ee1153321dbcdf4e8fa0d8f4f0d021743ea",
+    "version": 3
   }
 }
