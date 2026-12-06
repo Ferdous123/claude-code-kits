@@ -56,6 +56,14 @@ def install(target):
     return changes
 
 
+def record_version(target):
+    """Record the installed version in ~/.claude/kits/installed.json, so update-all keeps it current."""
+    sys.path.insert(0, os.path.join(HERE, "common"))
+    import kitshare
+    version, ref = kitshare.released_version("handoff", os.path.join(HERE, "releases", "manifest.json"))
+    kitshare.record_install("handoff", version, target, ref)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install the handoff kit.")
     parser.add_argument("--project", help="install into <dir>/.claude/skills/handoff instead of the user folder")
@@ -68,6 +76,8 @@ def main(argv=None):
     changes = install(target)
     for line in changes:
         print(line)
+    if not args.project:
+        record_version(target)
     print("handoff kit in %s: %s" % (target, "%d file(s) changed" % len(changes) if changes else "up to date"))
     print("Once per machine, with the user (the kit does not run without it): python3 %s setup"
           % os.path.join(target, "kitshare.py"))

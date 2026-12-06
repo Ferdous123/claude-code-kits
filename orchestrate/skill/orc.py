@@ -3429,9 +3429,31 @@ def cmd_hook_session(project_unused, args):
         text = session_text(stdin_text)
         if text:
             print(text)
+            sys.stdout.flush()
     except Exception:
         pass
+    start_update_all()
     return 0
+
+
+def start_update_all():
+    """Start `kitshare.py update-all` as a detached background process: no wait, no output, any error
+    ignored. Only an installed copy (kitshare.py beside orc.py) does this, never a repo checkout. Each
+    kit is still checked at most once a day, signed, inside kitshare."""
+    script = HERE / "kitshare.py"
+    if not script.is_file():
+        return
+    options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+               "close_fds": True, "cwd": str(HERE)}
+    if os.name == "nt":
+        options["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        options["start_new_session"] = True
+    try:
+        subprocess.Popen([sys.executable, str(script), "update-all"], **options)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- daily start: setup nag and self-update

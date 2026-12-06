@@ -9,6 +9,57 @@ Skills and tools for working with Claude Code. Each kit stands alone.
 | [research-workflow](research-workflow/README.md) | Evidence-first research workflow from plain files: papers become located evidence cards, gaps carry a scope line, methods are assembled as cited hypotheses; checks by script, local models only after a measured test | Python 3.8+; optional PyMuPDF (for PDFs) and a local model runner |
 | [orchestrate](orchestrate/README.md) | Lean multi-agent workflow: slices and waves from a task list, linted task cards, model and reuse choices, scope and red/green proof, worktree and disk care, learning from each session; checks by `orc.py` | Python 3.8+, git |
 
+## Install everything
+
+Written so an assistant given only this repository's link can follow it.
+
+1. Clone and install (no network after the clone, standard library only, Python 3.8+):
+
+   ```
+   git clone <this repository's link> claude-code-kits
+   cd claude-code-kits
+   python3 install_all.py --dry-run   # optional: print the plan, change nothing
+   python3 install_all.py
+   ```
+
+   It runs, in order: `install.py` (handoff), `orchestrate/install.py --hook`, `usage-gate/install.py`, and
+   copies the git-tracked files of `research-workflow/skill/` (sub-folders kept). It stops at the first
+   failure and shows that installer's output.
+2. Run setup **with the user**, once per machine: `python3 ~/.claude/skills/handoff/kitshare.py setup`.
+   It needs the GitHub CLI logged in to the user's own account: the user runs `gh auth login` themselves.
+   The assistant never asks for, types, reads or stores a password, token or code. Setup prints what is shared
+   (see "Sharing and updates" below); handoff and orchestrate refuse to run until it is done.
+
+What is installed:
+
+| Kit | Folder |
+|---|---|
+| handoff | `~/.claude/skills/handoff/` |
+| orchestrate | `~/.claude/skills/orchestrate/` |
+| usage-gate | `~/.claude/usage-gate/` (script) and `~/.claude/skills/usage-gate/` (skill) |
+| research-workflow | `~/.claude/skills/research-workflow/` |
+
+Settings entries added to `~/.claude/settings.json` (every other entry is kept): orchestrate adds a
+`SessionStart` hook (`orc.py hook-session`: the output rules, and the daily update of all kits) and a
+`PreToolUse` hook for `Agent|Task` (`orc.py hook-spawn`); usage-gate adds `PreToolUse` and `PostToolUse`
+hooks (matcher `*`, `usage-gate/gate.py hook`). Installed versions are recorded in
+`~/.claude/kits/installed.json`.
+
+- **Skip a kit:** `python3 install_all.py --skip usage-gate,research-workflow` (names: handoff, orchestrate,
+  usage-gate, research-workflow).
+- **Updates arrive by themselves:** at session start the orchestrate hook starts `kitshare.py update-all` in
+  the background. Each installed kit is checked at most once a day and updated only from a release signed
+  with the maintainer's key; a plain push to this repository updates no one. Without the orchestrate hook,
+  handoff and orchestrate still check when they run. `python3 ~/.claude/skills/handoff/kitshare.py status`
+  lists installed kits and versions; `kitshare.py update off` stops updates.
+- **Roll back:** `python3 ~/.claude/skills/handoff/kitshare.py rollback <kit>` restores the previous version
+  and holds the bad one back (a newer release still installs).
+- **Uninstall:** delete the kit folders above and `~/.claude/kits/`, then remove from `~/.claude/settings.json`
+  the hook entries whose command contains `orc.py` or `usage-gate/gate.py`.
+
+Maintainer: after any change, `python3 common/ship.py` (push, release every changed kit, signed, push again;
+`--dry-run` shows the plan).
+
 Layout: the handoff kit sits at the repository root (`skill/handoff/`, `docs/SPEC.md`, `tests/`); `usage-gate/` and `research-workflow/` are self-contained folders, each with its own README. `hk.json` at the root configures `hk` for the working notes in `usage-gate/docs/`; no kit needs it to be installed. Every kit is installed by copying or running files from this repository; nothing is published as a package.
 
 ## Sharing and updates (handoff and orchestrate)
@@ -33,7 +84,8 @@ For the maintainer: `common/pool.py` (also a daily GitHub Action) reads the tele
 valid row in `pool/rows/`, and writes `pool/summary.json` and `pool/tuning.json`. Tuning is the median across
 accounts, needs at least 3 accounts, stays inside fixed limits and moves at most 10% of its range per run.
 Add an account to `pool/excluded.json` to leave it out of the summary and the tuning. A release is
-`common/release.py <kit> --version N --notes "..." --file <path> ... --key <private key>`. The full contract
+`common/ship.py` (every changed kit), or `common/release.py <kit> --notes "..." --file <path> ... --key <private key>`
+for one kit. The full contract
 is in [docs/SHARE-SPEC.md](docs/SHARE-SPEC.md).
 
 ## handoff

@@ -85,6 +85,13 @@ def main():
             pass
         raise
     print("hooks ok in", path)
+    try:  # record the installed version for kitshare update-all; never fails the install
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))
+        import kitshare
+        ver, ref = kitshare.released_version("usage-gate", os.path.join(os.path.dirname(HERE), "releases", "manifest.json"))
+        kitshare.record_install("usage-gate", ver, gdir, ref)
+    except Exception as e:
+        print("usage-gate: installed version not recorded (%s)" % e)
 
     if has_keychain():
         subprocess.run([sys.executable, "-I", gate, "accounts", "--session", "install"])

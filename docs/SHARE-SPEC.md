@@ -98,7 +98,8 @@ be turned into http or another host), uses only https (or file:// in tests), has
 wall-clock deadline (chunked read checked against `time.monotonic`), and the whole check has a budget of
 8 s: over budget means no change, silently.
 1. GET `https://raw.githubusercontent.com/Ferdous123/claude-code-kits/main/releases/manifest.json`:
-   `{"<kit>": {"version": int, "notes": "<one line>", "history": [int, ...], "ref": "<40-hex commit>", "files": {"<repo path>": {"sha256": "...", "to": "<name in install dir>"}}}}`.
+   `{"<kit>": {"version": int, "notes": "<one line>", "history": [int, ...], "ref": "<40-hex commit>", "files": {"<repo path>": {"sha256": "...", "to": "<path in install dir>"}}, "dirs": {"<repo dir>": "<sub-folder or .>"}}}`
+   (`dirs` is optional and only read by `release.py`).
    `ref` pins the kit's files to the commit it was released from, so changing a shared file (for example
    `common/schema.json`) for one kit never breaks the hashes of another kit. It must be exactly 40 lower-case
    hex characters; anything else makes the entry invalid and the update is refused. An entry without `ref`
@@ -118,13 +119,91 @@ wall-clock deadline (chunked read checked against `time.monotonic`), and the who
    schema's tuning limits and returns the type of `default` (an int default gives a rounded int).
 5. Names: every pattern is checked with `re.fullmatch`; install names ending in "." or a space and Windows
    reserved names (CON, PRN, AUX, NUL, COM0–9, LPT0–9, with any extension) are refused.
+   Sub-folders: `to` may be a relative POSIX path (`scripts/agree.py`). Every segment must pass the bare-name
+   rule above (same character set, so no backslash or drive letter; no empty segment, `.` or `..`; protected
+   names refused in any segment position), at most 6 segments and 200 characters. Two targets that differ
+   only in case, or a target that is also another target's folder, make the entry invalid. At install time
+   the resolved real path must stay inside the install folder, and the update is refused if any existing
+   parent inside the install folder (or the file itself) is a symlink, so nothing is written through a
+   symlink. At most 300 files and 20 MB per kit (4 MB per file). Backups and rollback keep the sub-folders.
+   A file that was in the old version's list but not in the new one is NOT deleted: it stays in the install
+   folder until the user removes it.
 6. Never touched by an update: anything in a project, `LEARNED.md` files, `config.json`.
 `kitshare.py rollback <kit>` restores the newest backup. `kitshare.py status` prints config, outbox size,
-last check, versions.
+last check, and each installed kit with its version.
+
+One updater at a time: every update, rollback and backup runs under a lock file, `~/.claude/kits/update.lock`
+(created with O_EXCL; older than 120 s counts as stale; refreshed between kits). It is never waited for: a
+`check_update` or `update-all` that finds it held returns `busy` at once (every kit `busy`), and rollback
+prints `busy` and exits 1. `update-all` takes it once for all kits, so many session starts cannot pile up or
+install twice. `last_check` is saved only after a completed attempt (installed, current, held, off, a refused
+signature, a refused file, or the network failing), never before an install that may still crash.
+`config.json` and `installed.json` are changed read-modify-write under the same lock (a writer outside an
+update waits up to 30 s, then gives up with "another kit update is running" and changes nothing).
+
+Backups: `backup/<kit>-<old version>/` holds the old copies plus `meta.json` (files backed up, files the
+update adds, install folder, the version that replaced it). A new backup is built in a temporary folder and
+renamed into place. A complete backup for the same old version and folder is never rebuilt or overwritten
+(targets it does not mention yet are only added). Before the first file is replaced, the update writes
+`backup/<kit>-<old version>.in-progress`; it is removed once installed.json records the new version. A later
+run that finds such a marker first restores that backup (under the lock, before anything else). Restoring,
+whether after a failed write, an interrupted update or a rollback, puts back what the backup holds and
+deletes only files the update added; a file whose backup copy is missing is left as it is and reported,
+never deleted. The backup root and each kit backup folder are refused when they are symlinks.
+
+Writes into an install folder: where the platform has folder descriptors, every folder level is opened with
+`O_NOFOLLOW` and the file is replaced relative to its folder (`os.replace(..., dst_dir_fd=...)`), so a folder
+swapped for a symlink after the check cannot redirect the write; afterwards the written file must still be
+the one at its path, or the update fails. Elsewhere (Windows) the path is checked again with lstat right after
+the write and the write is undone on a mismatch.
+
+Installed versions: `~/.claude/kits/installed.json` is
+`{"<kit>": {"version": int, "dir": "<absolute install dir>", "ref": "<40-hex or empty>"}}`, written atomically
+by the installers (`kitshare.record_install(kit, version, install_dir, ref="")`; a `--project` install or a
+dry run records nothing) and by every successful update and rollback.
+Install-folder rule: a row is used only when its `dir` is the kit's own folder, `<claude home>/skills/<kit>`
+(claude home = env `CLAUDE_CONFIG_DIR`, else `~/.claude`), or for `usage-gate` also `<claude home>/usage-gate`:
+same real path, the folder itself not a symlink, so one kit per folder; and `version` is a whole number from
+0 to 1,000,000. Any other row is ignored (counted in `status` as "ignored installed.json rows") and its folder
+is never written to. `record_install` refuses the same things with ValueError; `check_update` called by a
+kit for its own folder still installs elsewhere (a `--project` copy) but records nothing. `check_update` uses
+`max(current_version, installed.json version)` as the current version when installed.json records the same
+folder, so a release whose script constant did not change is not downloaded again every day.
+
+All kits: `kitshare.update_all()` / `kitshare.py update-all` runs the same signed `check_update` for every kit
+in installed.json whose folder still exists (a missing folder is skipped), each with its own daily rate limit
+and 8 s budget; one kit failing (bad signature, bad hash, an error) never stops the others, and it never
+raises. `orc.py hook-session` (orchestrate's SessionStart hook) starts `kitshare.py update-all` as a detached
+background process after printing the rules: no wait, no output, any error ignored, and only from an
+installed copy (kitshare.py beside orc.py). `hk boot` and `orc doctor` keep their own check. So any new
+session updates all kits at most once a day.
+
+`install_all.py` (repo root, `--dry-run`, `--skip <kits>`) runs the handoff installer, the orchestrate
+installer with `--hook`, `usage-gate/install.py`, and copies the git-tracked files of
+`research-workflow/skill/` to `~/.claude/skills/research-workflow/` (when the folder is not a git checkout,
+for example a zip download, every file except hidden files, `.env*`, `*.key`, `*.pem` and `__pycache__`, with
+one line saying so); after each it records the kit's version
+and ref from the clone's `releases/manifest.json` (0 and empty when the kit is not in it). It stops at the
+first failure and uses no network.
 `common/release.py` (owner side) writes `releases/manifest.json` from the files at the HEAD commit (sha256 of
 each, `git show <ref>:<path>`), records that commit as the kit's `ref`, keeps each kit's `history` of released
 versions, and signs it into `releases/manifest.json.sig` with `ssh-keygen -Y sign -n kits-release -f <key>`
-(key from `--key` or env `KITS_RELEASE_KEY`; without a key it writes nothing). It refuses while a listed file
+(key from `--key` or env `KITS_RELEASE_KEY`; without a key it writes nothing). `--version` defaults to the
+released version + 1. `--add-dir <repo dir>=<install sub-folder or .>` adds every file git tracks under that
+folder at HEAD (sub-folders kept) and records the folder in the entry's `dirs`. The file list stays in the
+manifest: without `--file`/`--add-dir` the kit's list is reused. `release.py --all [--notes] [--dry-run]`
+compares, for every kit in the manifest, each listed file (and the recorded folders, listed again) at HEAD
+with the kit's release, and releases only the kits that changed (version + 1, notes default "update"),
+signing once and printing one line per kit (`released N` / `unchanged`). Untracked files never block a
+release. A symlink (git mode 120000) is never released, as a `--file` or under an `--add-dir` folder. With
+`--all` a problem in one kit (a deleted listed file, an unsafe name, a symlink) fails that kit only: the
+others are released and the exit code is non-zero with one line per failed kit.
+`common/ship.py` is the owner's one command after any change: it refuses a dirty tree (untracked files
+included) and any kit `release.py --all` would fail on (checked before the first push; nothing is pushed
+then), runs `git push`, `release.py --all` with the key from `--key`, env `KITS_RELEASE_KEY` or the default
+`~/.claude/kits/release_key`, commits `releases/` if it changed ("Release: <kit> <n>, ...", no other lines),
+pushes again, runs `release.py --check` and prints what was released. `--dry-run` prints the plan and changes
+nothing. The signature stays mandatory: a push without a signed release updates no one. It refuses while a listed file
 has uncommitted changes, or while HEAD is on no remote branch (`git branch -r --contains HEAD` empty: push
 first), since clients could not fetch that commit. `release.py --check` verifies each kit's files at that kit's
 own `ref` (`git show <ref>:<path>`), not the working tree; an old entry without `ref` is checked against the
