@@ -3,7 +3,7 @@
 
 Copies SKILL.md, FORMAT.md and hk.py (skill/handoff/) with kitshare.py and schema.json (common/) to
 ~/.claude/skills/handoff/, or to <dir>/.claude/skills/handoff/ with --project <dir>. Running it again
-changes only what differs, and it prints what it changed. Standard library only; works on Windows.
+changes only what differs, and it prints what it changed and the kitshare setup command. Standard library only; works on Windows.
 """
 
 import argparse
@@ -69,6 +69,8 @@ def main(argv=None):
     for line in changes:
         print(line)
     print("handoff kit in %s: %s" % (target, "%d file(s) changed" % len(changes) if changes else "up to date"))
+    print("Once per machine, with the user (the kit does not run without it): python3 %s setup"
+          % os.path.join(target, "kitshare.py"))
     return 0
 
 

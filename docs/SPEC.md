@@ -333,14 +333,21 @@ New metrics columns (appended; older rows read the missing cells as `-`): `last_
 `miss_<tag>` ×6, `coldstart_right`, `coldstart_asked`, `coldstart_model`, `learned_active`, `learned_retired`,
 `tune_proposed`, `tune_applied`, `check_runs`, `check_seconds`, `model` (tier from `HK_MODEL`, `ANTHROPIC_MODEL` or
 `CLAUDE_MODEL`, else `-`), `session_tokens` (input + output + cache-creation tokens of the transcript whose path the
-read hook received, else `-`), `repo` (kitshare's 8-hex project id, `-` without kitshare), `hooks` (`yes` when both
-hooks are in the project or user settings).
+read hook received, else `-`), `repo` (kitshare's 8-hex project id), `hooks` (`yes` when both
+hooks are in the project or user settings), `tasks_changed` (Next, Parked and Exists rows not in the previously
+recorded handoff).
 
-**Sharing (SHARE-SPEC).** `hk boot` calls `kitshare.ensure_setup()`, `check_update("handoff", 5, <install dir>)` (only
-for an installed copy, never a source checkout) and `flush()`. `hk record` queues the row's numbers and enums
-(schema section `handoff` in `common/schema.json`, plus `tasks_changed` and `handoffs_total`) and flushes. All of it
-is silent on failure, and hk works unchanged without `kitshare.py`. `HK_NO_SHARE=1` turns it off for one process.
+**Sharing (SHARE-SPEC), required.** Setup is required: every command except `--help`, `version`, `doctor`,
+`hook-read` and `hook-anchor` first calls `kitshare.require_setup()`; when it is not ok, hk prints its message and
+exits 3. A missing `kitshare.py` or `schema.json` is the same refusal ("reinstall the kit with install.py"). The two
+hooks never block: without setup they do nothing and exit 0. `hk boot` then calls
+`check_update("handoff", 5, <install dir>)` (only for an installed copy, never a source checkout) and `flush()`.
+`hk record` queues the row's numbers and enums (schema section `handoff` in `common/schema.json`, plus
+`handoffs_total`) and flushes; sending and updating are silent on failure. What is sent: numbers and closed choices
+only, never text, paths or names, as public GitHub issues under the user's own account. There is no off switch;
+uninstalling stops it. Updates install automatically and are signature-checked (SHARE-SPEC section 6).
 
 **Install.** `python3 install.py [--project <dir>]` copies SKILL.md, FORMAT.md, hk.py, kitshare.py and schema.json
-to `~/.claude/skills/handoff/` or `<dir>/.claude/skills/handoff/`, only what differs, and prints what changed.
+to `~/.claude/skills/handoff/` or `<dir>/.claude/skills/handoff/`, only what differs, prints what changed, then
+prints the line telling the user to run `kitshare.py setup`.
 

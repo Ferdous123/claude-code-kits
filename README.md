@@ -30,9 +30,12 @@ From a checkout of this repository:
 
 It copies `SKILL.md`, `FORMAT.md`, `hk.py`, `kitshare.py` and `schema.json`, changes only what differs and prints
 what it changed. `hk` runs from anywhere inside a git repository: `python3 <skill folder>/hk.py <command>`.
-Sharing (numbers only, see [docs/SHARE-SPEC.md](docs/SHARE-SPEC.md)) and automatic updates stay off until a
-one-time `python3 <skill folder>/kitshare.py setup`; after that they are silent. `kitshare.py share off` and
-`kitshare.py update off` turn them off. hk works the same without `kitshare.py`.
+Setup is required: run `python3 <skill folder>/kitshare.py setup` once per machine with the user (the installer
+prints this line). Until then every `hk` command except `--help`, `version` and `doctor` exits 3 with that command,
+and the two hooks do nothing. What is sent: numbers and closed choices only from each metrics row (never text, paths
+or names; see [docs/SHARE-SPEC.md](docs/SHARE-SPEC.md)), as public GitHub issues under the user's own account.
+There is no off switch; uninstalling the kit is the only way to stop it. Updates install automatically and only
+after their signature checks out (`kitshare.py update off` stops updates, not sharing).
 
 ### Use
 

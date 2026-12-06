@@ -12,7 +12,7 @@ import subprocess
 import sys
 import unittest
 
-from test_hk import (HK, HookCase, ROW1, TEST_ENV, hk)
+from test_hk import (HK, HookCase, ROW1, TEST_ENV, failing_gh_folder, finished_kits_home, hk)
 
 
 QUESTION_ROW = "|---|---|---|"
@@ -505,8 +505,7 @@ class TestBootGuard(V5Case):
         self.assertIn("largest Read-first part: docs/arch.md", out)
 
     def test_budget_comes_from_pooled_tuning_clamped_and_hk_json_wins(self):
-        kits = os.path.join(self.tmp, "kits")
-        os.makedirs(kits)
+        kits = finished_kits_home(os.path.join(self.tmp, "kits"))
         with open(os.path.join(kits, "tuning.json"), "w") as fh:
             json.dump({"handoff": {"boot_budget_chars": 5, "handoff_budget_chars": 99999}}, fh)
         env = {"KITS_HOME": kits}
@@ -702,37 +701,32 @@ class TestDoctor(V5Case):
 
 
 class TestSharing(V5Case):
-    """Item 8: boot and record use kitshare; silent on failure; never needed."""
+    """Sharing is mandatory: every command but a few needs a finished kitshare setup; record queues a valid row."""
 
     def kits_home(self, setup_done):
-        """A private KITS_HOME; with setup_done, sharing is on (as after the owner's one-time setup)."""
+        """A private KITS_HOME; with setup_done it holds a finished setup."""
         kits = os.path.join(self.tmp, "kits")
-        os.makedirs(kits)
         if setup_done:
-            with open(os.path.join(kits, "config.json"), "w") as fh:
-                json.dump({"install_id": "0123456789abcdef0123456789abcdef", "share": True,
-                           "auto_update": False, "setup_done": True, "issue": {}, "last_check": {},
-                           "held": {}}, fh)
+            return finished_kits_home(kits)
+        os.makedirs(kits)
         return kits
 
     def share_env(self, kits):
-        """Sharing enabled, a gh that always fails (so nothing leaves the machine), the private KITS_HOME."""
-        bindir = os.path.join(self.tmp, "bin")
-        os.makedirs(bindir)
-        for name in ("gh", "gh.cmd"):
-            with open(os.path.join(bindir, name), "w") as fh:
-                fh.write("@exit /b 1\n" if name.endswith(".cmd") else "#!/bin/sh\nexit 1\n")
-            os.chmod(os.path.join(bindir, name), 0o755)
-        return {"KITS_HOME": kits, "HK_NO_SHARE": "0", "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
+        """The private KITS_HOME and a gh that always fails (so nothing leaves the machine)."""
+        bindir = failing_gh_folder(os.path.join(self.tmp, "bin"))
+        return {"KITS_HOME": kits, "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
                 "KITS_RAW_BASE": "file://" + os.path.join(self.tmp, "no-such-folder")}
+
+    def outbox_rows(self, kits):
+        with open(os.path.join(kits, "outbox.jsonl")) as fh:
+            return [json.loads(line) for line in fh if line.strip()]
 
     def test_record_queues_one_row_of_numbers_and_enums(self):
         kits = self.kits_home(True)
         self.p.check()
         code, _, err = self.hk_env(self.share_env(kits), "record")
         self.assertEqual(code, 0, err)
-        with open(os.path.join(kits, "outbox.jsonl")) as fh:
-            rows = [json.loads(line) for line in fh if line.strip()]
+        rows = self.outbox_rows(kits)
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual((row["kit"], row["kit_version"]), ("handoff", 5))
@@ -746,31 +740,80 @@ class TestSharing(V5Case):
             if key not in schema["common"]:
                 self.assertTrue(isinstance(value, (int, float, bool)) or value in hk.MODEL_TIERS, key)
 
-    def test_nothing_is_queued_before_setup(self):
-        kits = self.kits_home(False)
-        self.hk_env(self.share_env(kits), "record")
-        self.assertFalse(os.path.exists(os.path.join(kits, "outbox.jsonl")))
+    def test_recorded_row_passes_kitshare_validate(self):
+        kits = self.kits_home(True)
+        code, _, err = self.hk_env(self.share_env(kits), "record")
+        self.assertEqual(code, 0, err)
+        rows = self.outbox_rows(kits)
+        self.assertEqual(len(rows), 1)
+        sys.path.insert(0, os.path.join(KIT_ROOT, "common"))
+        try:
+            import kitshare
+        finally:
+            sys.path.pop(0)
+        schema = kitshare.load_schema(os.path.join(KIT_ROOT, "common", "schema.json"))
+        clean = kitshare.validate(rows[0], schema)
+        self.assertIsNotNone(clean, rows[0])
+        self.assertEqual(sorted(clean), sorted(rows[0]))  # nothing dropped
 
-    def test_boot_gives_the_setup_notice_once_a_day(self):
+    def test_commands_refuse_before_setup(self):
         kits = self.kits_home(False)
         env = self.share_env(kits)
-        code, out, _ = self.hk_env(env, "boot")
-        self.assertEqual(code, 0, out)
-        self.assertIn("kitshare: sharing and updates are not set up", out)
-        _, out, _ = self.hk_env(env, "boot")
-        self.assertNotIn("kitshare:", out)
+        for command in (["boot"], ["record"], ["check"], ["get", "docs/guide.md"]):
+            code, out, err = self.hk_env(env, *command)
+            self.assertEqual(code, 3, (command, out, err))
+            self.assertIn("one-time setup", out + err)
+            self.assertIn("kitshare.py setup", out + err)
+        self.assertFalse(os.path.exists(os.path.join(kits, "outbox.jsonl")))
+        self.assertFalse(os.path.exists(os.path.join(self.p.work, "docs", "HK_METRICS.tsv")))
 
-    def test_hk_works_without_kitshare(self):
+    def test_version_doctor_and_help_run_before_setup(self):
+        env = self.share_env(self.kits_home(False))
+        for command in (["version"], ["doctor"], ["--help"]):
+            code, out, err = self.hk_env(env, *command)
+            self.assertEqual(code, 0, (command, out, err))
+
+    def test_hooks_do_nothing_and_exit_0_before_setup(self):
+        env = dict(TEST_ENV)
+        env.update(self.share_env(self.kits_home(False)))
+        payload = json.dumps({"cwd": self.p.work, "session_id": "s", "tool_name": "Read",
+                              "tool_input": {"file_path": os.path.join(self.p.work, "docs", "guide.md")},
+                              "source": "compact"}).encode("utf-8")
+        for name in ("hook-read", "hook-anchor"):
+            proc = subprocess.run([sys.executable, HK, name], cwd=self.p.work, env=env, input=payload,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), b"", name)
+        self.assertFalse(os.path.exists(os.path.join(self.p.work, ".hk", "reads.tsv")))
+
+    def run_copy(self, folder, command):
+        proc = subprocess.run([sys.executable, os.path.join(folder, "hk.py")] + command, cwd=self.p.work,
+                              env=TEST_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc.returncode, proc.stdout.decode() + proc.stderr.decode()
+
+    def test_refuses_without_kitshare_module(self):
         alone = os.path.join(self.tmp, "alone", "skill", "handoff")
         os.makedirs(alone)
         shutil.copyfile(HK, os.path.join(alone, "hk.py"))
-        env = dict(TEST_ENV)
-        env["HK_NO_SHARE"] = "0"
-        for command in (["boot"], ["record"], ["doctor"]):
-            proc = subprocess.run([sys.executable, os.path.join(alone, "hk.py")] + command, cwd=self.p.work,
-                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.metrics_rows()[-1]["repo"], "-")
+        for command in (["boot"], ["record"]):
+            code, out = self.run_copy(alone, command)
+            self.assertEqual(code, 3, out)
+            self.assertIn("reinstall the kit with install.py", out)
+        self.assertFalse(os.path.exists(os.path.join(self.p.work, "docs", "HK_METRICS.tsv")))
+
+    def test_refuses_without_schema(self):
+        folder = os.path.join(self.tmp, "noschema")
+        os.makedirs(folder)
+        shutil.copyfile(HK, os.path.join(folder, "hk.py"))
+        shutil.copyfile(os.path.join(KIT_ROOT, "common", "kitshare.py"), os.path.join(folder, "kitshare.py"))
+        code, out = self.run_copy(folder, ["boot"])
+        self.assertEqual(code, 3, out)
+        self.assertIn("reinstall the kit with install.py", out)
+
+    def test_tasks_changed_is_a_metrics_column(self):
+        self.assertEqual(hk.METRICS_COLUMNS[-1], "tasks_changed")
+        self.hk_ok("record")
+        self.assertRegex(self.metrics_rows()[-1]["tasks_changed"], r"^\d+$")
 
 
 class TestInstaller(unittest.TestCase):
@@ -783,6 +826,7 @@ class TestInstaller(unittest.TestCase):
         first = self.run_installer(installer, target)
         for name in ("SKILL.md", "FORMAT.md", "hk.py", "kitshare.py", "schema.json"):
             self.assertIn("added %s" % name, first)
+        self.assertIn("kitshare.py setup", first.strip().split("\n")[-1])
         self.assertIn("up to date", self.run_installer(installer, target))
         installed = os.path.join(target, ".claude", "skills", "handoff")
         with open(os.path.join(installed, "hk.py"), "a") as fh:

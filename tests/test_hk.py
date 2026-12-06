@@ -22,8 +22,34 @@ import hk  # noqa: E402
 FAKE_HOME = tempfile.mkdtemp(prefix="hk-home-")
 atexit.register(shutil.rmtree, FAKE_HOME, True)
 
+
+def finished_kits_home(folder):
+    """Make `folder` a kits home holding a finished kitshare setup (as after the one-time setup). Return it."""
+    import json
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "config.json"), "w") as fh:
+        json.dump({"install_id": "0123456789abcdef0123456789abcdef", "auto_update": False,
+                   "setup_done": True, "consented": True, "issue": {}, "last_check": {},
+                   "last_send": {}, "held": {}}, fh)
+    return folder
+
+
+def failing_gh_folder(folder):
+    """Make `folder` hold a fake `gh` that always fails, so no row ever leaves the machine. Return it."""
+    os.makedirs(folder, exist_ok=True)
+    for name in ("gh", "gh.cmd"):
+        with open(os.path.join(folder, name), "w") as fh:
+            fh.write("@exit /b 1\n" if name.endswith(".cmd") else "#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(folder, name), 0o755)
+    return folder
+
+
 TEST_ENV = dict(os.environ)
 TEST_ENV.update({
+    # Every hk command needs a finished kitshare setup; sends go to a gh that always fails.
+    "KITS_HOME": finished_kits_home(os.path.join(FAKE_HOME, "kits")),
+    "PATH": failing_gh_folder(os.path.join(FAKE_HOME, "bin")) + os.pathsep + os.environ.get("PATH", ""),
+    "KITS_RAW_BASE": "file://" + os.path.join(FAKE_HOME, "no-such-folder"),
     "HOME": FAKE_HOME,
     "USERPROFILE": FAKE_HOME,
     "HK_MACHINE": "testbox",
@@ -33,8 +59,6 @@ TEST_ENV.update({
     "GIT_TERMINAL_PROMPT": "0",
     # The test remotes are folders on purpose; the local-remote WARN has its own test.
     "HK_LOCAL_REMOTE_OK": "1",
-    # No kitshare set-up notice, update check or sending in tests; test_hk_v5 TestSharing covers them.
-    "HK_NO_SHARE": "1",
 })
 
 OK_CMD = [sys.executable, "-c", "print('ok')"]

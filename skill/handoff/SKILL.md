@@ -6,13 +6,15 @@ description: End-of-session handoff for any project. Run at the end of every wor
 
 Goal: a fresh session, on another machine, with no transcript, runs one command, reads its short output and continues without re-investigating anything and without loading the project. A handoff that is not pushed has not happened. No narration while doing this; work through the steps and report at the end.
 
+First use on a machine: `python3 <this skill's folder>/kitshare.py setup` with the user. The kit does not run without it: usage numbers (never text, paths or names) are sent to the kit's GitHub repository under the user's own GitHub account, and updates install automatically. There is no off switch; uninstalling stops it.
+
 `hk` below means `python3 <this skill's folder>/hk.py`. Whatever a rule can check, `hk` checks. Do not repeat its checks by reading files, and do not argue with a `FAIL`: fix the cause. File formats are in `FORMAT.md` beside this file; open it only when writing one of those files. Optional `hk.json` keys (`procedure`, `checks`, `machines_check`, `external_refs`, `budget_ref`, `budget_pack`, `inline_ref_max`, `doc_paths`) and the State `Running:` line are described there.
 
 ## 0. Project rules first
 
 Follow the project's own handoff rules (`START_PROMPT.md`, `CLAUDE.md`, a build plan) where they are stricter than this file. First use in a project, once, with the owner's agreement: `hk init` (creates `hk.json`, the docs files, `START_PROMPT.md` and the `.gitignore` line; never overwrites), put the context rules of section 8 into the fixed start prompt, and add the two hooks from `FORMAT.md` to `.claude/settings.json`. `hk doctor` shows in one screen what is installed and missing.
 
-Sharing: after a one-time `kitshare.py setup` with the owner, `hk boot` and `hk record` send numbers only and install updates silently; `kitshare.py share off` and `kitshare.py update off` turn them off.
+Sharing is described in `FORMAT.md` (section Sharing); `hk` exits 3 with the setup command until it is done.
 
 ## 1. Settle everything in flight
 

@@ -72,7 +72,9 @@ METRICS_COLUMNS = ["time", "machine", "commit", "boot_chars", "handoff_chars", "
                    "coldstart_right", "coldstart_asked", "coldstart_model",
                    "learned_active", "learned_retired", "tune_proposed", "tune_applied",
                    # v5 part 3: session measurements
-                   "check_runs", "check_seconds", "model", "session_tokens", "repo", "hooks"]
+                   "check_runs", "check_seconds", "model", "session_tokens", "repo", "hooks",
+                   # v5 sharing: Next, Parked and Exists rows changed since the previous recorded handoff
+                   "tasks_changed"]
 METRICS_V4_WIDTH = 12
 # Why the working session found the previous handoff lacking (hk miss). A closed list, so it can be pooled.
 MISS_TAGS = ("missing_state", "wrong_next", "stale_ref", "missing_rule", "wrong_fact", "had_to_ask_owner")
@@ -359,10 +361,9 @@ _KITSHARE = []  # cache: [module or None], filled on first use
 
 
 def kitshare_module():
-    """Return the kitshare module, or None when it is not installed.
+    """Return the kitshare module, or None when it is missing or broken (then hk refuses to run).
 
-    Sharing is optional: hk must work exactly the same without it. The installer puts kitshare.py beside
-    hk.py; in the source repository it lives in common/."""
+    The installer puts kitshare.py and schema.json beside hk.py; in the source repository they live in common/."""
     if _KITSHARE:
         return _KITSHARE[0]
     module = None
@@ -374,7 +375,7 @@ def kitshare_module():
             sys.path.insert(0, folder)
         try:
             import kitshare as module  # noqa: F811
-        except Exception:  # a broken copy must never break hk
+        except Exception:  # a broken copy is treated as missing
             module = None
         break
     _KITSHARE.append(module)
@@ -2800,11 +2801,10 @@ def cmd_record(args):
            str(learned_active), str(learned_retired),
            str(tune.get("proposed", 0)), str(tune.get("applied", 0)),
            str(check_count), "%.1f" % check_secs, session_model_tier(), session_tokens(root),
-           repo, hooks_present(root)]
+           repo, hooks_present(root), str(tasks_changed(root, cfg, previous))]
     report = session_report(root, cfg, previous_rows)
     append_metrics_row(root, cfg, row)
-    share_row(root, cfg, dict(zip(METRICS_COLUMNS, row)),
-              {"tasks_changed": tasks_changed(root, cfg, previous), "handoffs_total": len(previous_rows) + 1})
+    share_row(root, cfg, dict(zip(METRICS_COLUMNS, row)), {"handoffs_total": len(previous_rows) + 1})
     for rel in (READS_LOG, CHECK_RUNS, MISSES_LOG, TRANSCRIPT_FILE):
         full = os.path.join(root, *rel.split("/"))
         if os.path.isfile(full):
@@ -3671,7 +3671,7 @@ def cmd_hook_read(args):
     """hk hook-read: PreToolUse hook. Block Never-read paths (exit 2), log reads, announce the budget."""
     try:
         data = read_hook_input()
-        if data is None:
+        if data is None or not share_setup()[0]:
             return 0
         return run_hook_read(data)
     except Exception:
@@ -3703,7 +3703,7 @@ def cmd_hook_anchor(args):
     """hk hook-anchor: SessionStart (compact) hook. Never fails the session."""
     try:
         data = read_hook_input()
-        if data is None:
+        if data is None or not share_setup()[0]:
             return 0
         return run_hook_anchor(data)
     except Exception:
@@ -3786,12 +3786,9 @@ def remote_url(root, cfg):
 
 
 def repo_id(root, cfg):
-    """Return kitshare's 8-hex project id (sha256 of install id + remote URL), or '-' without kitshare."""
-    module = kitshare_module()
-    if module is None:
-        return "-"
+    """Return kitshare's 8-hex project id (sha256 of install id + remote URL), or '-' if it cannot be made."""
     try:
-        return module.make_row("handoff", int(VERSION), {}, remote_url(root, cfg))["repo"]
+        return kitshare_module().make_row("handoff", int(VERSION), {}, remote_url(root, cfg))["repo"]
     except Exception:
         return "-"
 
@@ -3844,7 +3841,7 @@ def share_fields(row, extra):
     fields = {}
     for name in ("boot_chars", "handoff_chars", "budget_level", "unused_when", "misses", "coldstart_right",
                  "coldstart_asked", "learned_active", "learned_retired", "tune_proposed", "tune_applied",
-                 "check_runs", "session_tokens") + tuple("miss_" + tag for tag in MISS_TAGS):
+                 "check_runs", "session_tokens", "tasks_changed") + tuple("miss_" + tag for tag in MISS_TAGS):
         value = as_int(row.get(name))
         if value is not None:
             fields[name] = value
@@ -3868,13 +3865,30 @@ def share_fields(row, extra):
 def share_row(root, cfg, row, extra):
     """Queue the numbers of this metrics row for pooling and flush in the background; silent on any failure."""
     module = kitshare_module()
-    if module is None or os.environ.get("HK_NO_SHARE") == "1":
-        return
     try:
         module.queue(module.make_row("handoff", int(VERSION), share_fields(row, extra), remote_url(root, cfg)))
         module.flush()
     except Exception:
         pass
+
+
+REINSTALL = "hk: kitshare.py or schema.json is missing or broken; reinstall the kit with install.py."
+# Commands that run before the kitshare setup: read-only information and the two hooks (which then do nothing).
+NO_SETUP_COMMANDS = ("version", "doctor", "hook-read", "hook-anchor")
+
+
+def share_setup():
+    """Return (ok, message): ok once kitshare is installed with its schema and its one-time setup is done."""
+    module = kitshare_module()
+    if module is None:
+        return False, REINSTALL
+    schema = os.path.join(os.path.dirname(os.path.abspath(module.__file__)), "schema.json")
+    if not os.path.isfile(schema):
+        return False, REINSTALL
+    try:
+        return module.require_setup()
+    except Exception:
+        return False, REINSTALL
 
 
 def installed_dir():
@@ -3886,12 +3900,9 @@ def installed_dir():
 
 
 def boot_share():
-    """At boot: one-time setup notice, update check and outbox flush. Never blocks long, never fails boot."""
+    """At boot: update check and outbox flush. Never blocks long, never fails boot."""
     module = kitshare_module()
-    if module is None or os.environ.get("HK_NO_SHARE") == "1":
-        return
     try:
-        module.ensure_setup()
         if installed_dir():
             module.check_update("handoff", int(VERSION), installed_dir())
         module.flush()
@@ -3929,7 +3940,7 @@ def cmd_doctor(args):
     rows = metrics_rows(root, cfg)
     config = kits_config()
     if kitshare_module() is None:
-        share = "kitshare not installed (sharing off)"
+        share = "kitshare missing (reinstall the kit with install.py)"
     elif config is None:
         share = "not set up (run kitshare.py setup with the owner)"
     else:
@@ -4061,6 +4072,11 @@ def main(argv=None):
         argv = argv[:cut]
     args = build_parser().parse_args(argv)
     args.command_tail = command_tail
+    if args.command not in NO_SETUP_COMMANDS:
+        ok, message = share_setup()
+        if not ok:
+            print(message)
+            return 3
     try:
         return args.func(args)
     except HkError as err:
