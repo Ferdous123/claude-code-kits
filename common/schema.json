@@ -24,6 +24,42 @@
         "duration_s": {"min": 5, "max": 600},
         "steps": {"min": 1, "max": 50}
       }
+    },
+    "handoff": {
+      "fields": {
+        "boot_chars": {"type": "int", "min": 0, "max": 1000000},
+        "handoff_chars": {"type": "int", "min": 0, "max": 1000000},
+        "budget_level": {"type": "int", "min": 0, "max": 10},
+        "coldstart_right": {"type": "int", "min": 0, "max": 100},
+        "coldstart_asked": {"type": "int", "min": 0, "max": 100},
+        "coldstart_model": {"type": "enum", "values": ["smallest", "middle", "strongest"]},
+        "first_fail_count": {"type": "int", "min": 0, "max": 100},
+        "offmap": {"type": "int", "min": 0, "max": 1000},
+        "fetched": {"type": "int", "min": 0, "max": 1000},
+        "unused_when": {"type": "int", "min": 0, "max": 1000},
+        "tasks_changed": {"type": "int", "min": 0, "max": 1000},
+        "handoffs_total": {"type": "int", "min": 0, "max": 100000},
+        "misses": {"type": "int", "min": 0, "max": 1000},
+        "miss_missing_state": {"type": "int", "min": 0, "max": 1000},
+        "miss_wrong_next": {"type": "int", "min": 0, "max": 1000},
+        "miss_stale_ref": {"type": "int", "min": 0, "max": 1000},
+        "miss_missing_rule": {"type": "int", "min": 0, "max": 1000},
+        "miss_wrong_fact": {"type": "int", "min": 0, "max": 1000},
+        "miss_had_to_ask_owner": {"type": "int", "min": 0, "max": 1000},
+        "learned_active": {"type": "int", "min": 0, "max": 1000},
+        "learned_retired": {"type": "int", "min": 0, "max": 1000},
+        "tune_proposed": {"type": "int", "min": 0, "max": 100},
+        "tune_applied": {"type": "int", "min": 0, "max": 100},
+        "check_runs": {"type": "int", "min": 0, "max": 10000},
+        "check_seconds": {"type": "float", "min": 0, "max": 864000},
+        "model": {"type": "enum", "values": ["smallest", "middle", "strongest"]},
+        "session_tokens": {"type": "int", "min": 0, "max": 1000000000},
+        "hooks": {"type": "bool"}
+      },
+      "tuning": {
+        "boot_budget_chars": {"min": 10000, "max": 60000},
+        "handoff_budget_chars": {"min": 6000, "max": 20000}
+      }
     }
   }
 }

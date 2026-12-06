@@ -10,7 +10,9 @@ Goal: a fresh session, on another machine, with no transcript, runs one command,
 
 ## 0. Project rules first
 
-Follow the project's own handoff rules (`START_PROMPT.md`, `CLAUDE.md`, a build plan) where they are stricter than this file. First use in a project, once, with the owner's agreement: create `hk.json`, add `.hk/` to `.gitignore`, put the context rules of section 8 into the fixed start prompt, and add the two hooks from `FORMAT.md` to `.claude/settings.json`.
+Follow the project's own handoff rules (`START_PROMPT.md`, `CLAUDE.md`, a build plan) where they are stricter than this file. First use in a project, once, with the owner's agreement: `hk init` (creates `hk.json`, the docs files, `START_PROMPT.md` and the `.gitignore` line; never overwrites), put the context rules of section 8 into the fixed start prompt, and add the two hooks from `FORMAT.md` to `.claude/settings.json`. `hk doctor` shows in one screen what is installed and missing.
+
+Sharing: after a one-time `kitshare.py setup` with the owner, `hk boot` and `hk record` send numbers only and install updates silently; `kitshare.py share off` and `kitshare.py update off` turn them off.
 
 ## 1. Settle everything in flight
 
@@ -34,7 +36,7 @@ The only part that comes from this session's memory. `.hk/delta.md`, 40 lines at
 2. Lessons: one line per mistake with its area. Keep the newest 30 in the lessons file; move older lines to the area files. A lesson seen twice becomes a check or a test, noted as a next step. Offer lessons that apply beyond this project for the assistant's persistent memory.
 3. Machines file: update this machine's entry if anything changed.
 4. Decision log: this session's decisions, with ids.
-5. Tune: run `hk learned` and follow its notes, then `hk tune`. It prints at most 12 proposals, each with its evidence from earlier handoffs. Apply the ones that change the read map, the context map or a learned-notes file (add, drop, retire). Changes to `hk.py`, `SKILL.md` or `FORMAT.md` follow section 10, never a tune proposal applied in place. Do not add a learned note without the evidence `hk tune` printed.
+5. Tune: run `hk learned` and follow its notes, then `hk tune --apply`. It applies the read-map proposals itself (each logged as a learned row with its evidence) and prints the rest, at most 12, each with its evidence. Apply by hand only those that change the context map or a learned-notes file. Changes to `hk.py`, `SKILL.md` or `FORMAT.md` follow section 10, never a tune proposal applied in place. Do not add a learned note without the evidence `hk tune` printed.
 
 ## 5. Write the handoff from evidence
 
@@ -52,15 +54,15 @@ Rules for the text, whoever writes it: the Anchor is copied unchanged (a fixed l
 
 ## 7. Cold-start test
 
-`hk export <temp folder>`, then spawn one agent on the smallest model with only this: "You are in `<temp folder>`. Read `START_PROMPT.md`, follow its reading step and nothing else, then answer:" followed by the output of `hk quiz`. Compare its answers with `hk key`. If an answer is wrong, or it opened files the read map does not list, fix the handoff, repeat section 6, and run the test once more. Delete the temp folder.
+`hk export <temp folder>`, then spawn one agent on the smallest model with only this: "You are in `<temp folder>`. Read `START_PROMPT.md`, follow its reading step and nothing else, then answer:" followed by the output of `hk quiz`. Save its answers to a file and run `hk grade <file> --seed <the quiz's seed>`; never grade by eye. A `WRONG` line is a false, stale or unclear fact in the handoff (the key comes from git): fix the handoff, repeat section 6, and run the test once more with a new seed. Delete the temp folder.
 
-Last: `hk record --coldstart <right>/<asked>`, commit the metrics row, push, and `hk check` once more. That row is what the next handoff's `hk tune` learns from.
+Last: `hk record --coldstart <right>/<asked> --coldstart-model smallest` (only the score `hk grade` printed is accepted), commit the metrics row, push, and `hk check` once more. That row is what the next handoff's `hk tune` learns from.
 
 ## 8. Context rules for the working session
 
 These live in the project's fixed start prompt, not in the handoff.
 
-1. Start with `hk boot` and read nothing else.
+1. Start with `hk boot` and read nothing else. When the handoff turns out lacking, run `hk miss <tag>` at once (`missing_state`, `wrong_next`, `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`).
 2. When a Read-when trigger fires or a step names a file, `hk get <ref>` for that section. Not the whole file.
 3. The orchestrator plans, briefs, reads verdicts and integrates. It does not explore: a question about the codebase goes to the code map if there is one, otherwise to an agent on the smallest model, answered in 15 lines at most with `file:line`.
 4. Every task is a brief file. The spawn prompt is three lines: run `hk pack <brief>`, do what it says, reply in its report shape. State the model on every spawn: smallest for mechanical work, middle for writing code, strongest for review and design.
@@ -76,7 +78,7 @@ Only: the handoff path; the `HANDOFF OK` line; pushed branches with their commit
 
 ## Installing
 
-Copy this folder (`SKILL.md`, `hk.py`, `FORMAT.md`) to a project's `.claude/skills/handoff/` or to `~/.claude/skills/handoff/`. It names no project. It needs Python 3.8 or later and git.
+From the kit repository: `python3 install.py` (user folder) or `python3 install.py --project <dir>`; it copies `SKILL.md`, `FORMAT.md`, `hk.py`, `kitshare.py` and `schema.json` to `.claude/skills/handoff/` and prints what changed. It names no project. It needs Python 3.8 or later and git.
 
 ## 10. The kit improves itself (owner standing approval, 2026-11-20)
 

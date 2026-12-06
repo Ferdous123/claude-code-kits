@@ -401,6 +401,7 @@ class TestMisses(V5Case):
         row = self.metrics_rows()[-1]
         self.assertEqual((row["misses"], row["miss_wrong_next"], row["miss_stale_ref"],
                           row["miss_had_to_ask_owner"]), ("3", "2", "1", "0"))
+        self.p.commit_push("metrics row")
         self.hk_ok("record")
         self.assertEqual(self.metrics_rows()[-1]["misses"], "0")
 
@@ -615,6 +616,195 @@ class TestInit(V5Case):
         for line in out.split("\n"):
             if line.startswith("FAIL "):
                 self.assertIn(" | fix: ", line)
+
+
+# ------------------------------------------------------------------ part 3, items 6-10
+
+KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class TestMeasurements(V5Case):
+    """Item 6: more measurements in the metrics row."""
+
+    def test_row_has_check_runs_model_repo_and_hooks(self):
+        self.p.check()
+        self.p.check()
+        code, out, err = self.hk_env({"HK_MODEL": "claude-sonnet-x"}, "record")
+        self.assertEqual(code, 0, err)
+        row = self.metrics_rows()[-1]
+        self.assertEqual(row["check_runs"], "2")
+        self.assertRegex(row["check_seconds"], r"^\d+\.\d$")
+        self.assertEqual(row["model"], "middle")
+        self.assertEqual(row["session_tokens"], "-")
+        self.assertRegex(row["repo"], r"^[0-9a-f]{8}$")
+        self.assertEqual(row["hooks"], "no")
+
+    def test_model_is_a_dash_when_the_environment_does_not_say(self):
+        self.hk_ok("record")
+        self.assertEqual(self.metrics_rows()[-1]["model"], "-")
+
+    def test_session_tokens_come_from_the_transcript_the_hook_saw(self):
+        transcript = os.path.join(self.tmp, "t.jsonl")
+        with open(transcript, "w") as fh:
+            fh.write(json.dumps({"message": {"usage": {"input_tokens": 10, "output_tokens": 5,
+                                                       "cache_creation_input_tokens": 100,
+                                                       "cache_read_input_tokens": 9999}}}) + "\n")
+            fh.write("not json\n")
+            fh.write(json.dumps({"message": {"usage": {"input_tokens": 1, "output_tokens": 2}}}) + "\n")
+        event = self.read_event("docs/guide.md")
+        event["transcript_path"] = transcript
+        code, _, err = self.hook("hook-read", event)
+        self.assertEqual(code, 0, err)
+        self.hk_ok("record")
+        self.assertEqual(self.metrics_rows()[-1]["session_tokens"], "118")
+
+    def test_hooks_yes_when_both_hooks_are_in_project_settings(self):
+        self.p.write(".claude/settings.json", json.dumps({"hooks": {
+            "PreToolUse": [{"hooks": [{"type": "command", "command": "python3", "args": ["hk.py", "hook-read"]}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "python3 hk.py hook-anchor"}]}]}}))
+        self.hk_ok("record")
+        self.assertEqual(self.metrics_rows()[-1]["hooks"], "yes")
+
+    def test_second_row_for_the_same_commit_and_repo_is_refused(self):
+        self.hk_ok("record")
+        code, _, err = self.p.hk("record")
+        self.assertEqual(code, 2, err)
+        self.assertIn("exists already", err)
+        self.assertEqual(len(self.metrics_rows()), 1)
+
+    def test_v4_rows_still_parse_and_the_header_widens(self):
+        header = "\t".join(hk.METRICS_COLUMNS[:12])
+        old = "\t".join(["2026-01-01T00:00:00Z", "m", "c", "100", "50", "-", "-", "-", "0", "0", "6/6", "-"])
+        self.p.write("docs/HK_METRICS.tsv", header + "\n" + old + "\n")
+        self.hk_ok("record")
+        rows = self.metrics_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["coldstart"], "6/6")
+        self.assertEqual(self.p.read("docs/HK_METRICS.tsv").split("\n")[0], "\t".join(hk.METRICS_COLUMNS))
+
+
+class TestDoctor(V5Case):
+    """Item 7: hk doctor, one read-only screen."""
+
+    def test_doctor_prints_one_screen_and_writes_nothing(self):
+        kits = os.path.join(self.tmp, "kits-empty")
+        before = sorted(os.listdir(self.p.work))
+        code, out, err = self.hk_env({"KITS_HOME": kits}, "doctor")
+        self.assertEqual(code, 0, err)
+        for label in ("version: 5 ", "installed copy: ", "hooks: no", "sharing: not set up",
+                      "last update check: never", "metrics rows: 0", "learned rows active: 0",
+                      "last coldstart: -", "work commits since handoff: 0", "handoffs without metrics row:"):
+            self.assertIn(label, out)
+        self.assertLessEqual(len(out.strip().split("\n")), 15)
+        self.assertFalse(os.path.exists(kits))
+        self.assertEqual(before, sorted(os.listdir(self.p.work)))
+        self.assertEqual(self.p.git("status", "--porcelain"), "")
+
+
+class TestSharing(V5Case):
+    """Item 8: boot and record use kitshare; silent on failure; never needed."""
+
+    def kits_home(self, setup_done):
+        """A private KITS_HOME; with setup_done, sharing is on (as after the owner's one-time setup)."""
+        kits = os.path.join(self.tmp, "kits")
+        os.makedirs(kits)
+        if setup_done:
+            with open(os.path.join(kits, "config.json"), "w") as fh:
+                json.dump({"install_id": "0123456789abcdef0123456789abcdef", "share": True,
+                           "auto_update": False, "setup_done": True, "issue": {}, "last_check": {},
+                           "held": {}}, fh)
+        return kits
+
+    def share_env(self, kits):
+        """Sharing enabled, a gh that always fails (so nothing leaves the machine), the private KITS_HOME."""
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        for name in ("gh", "gh.cmd"):
+            with open(os.path.join(bindir, name), "w") as fh:
+                fh.write("@exit /b 1\n" if name.endswith(".cmd") else "#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(bindir, name), 0o755)
+        return {"KITS_HOME": kits, "HK_NO_SHARE": "0", "PATH": bindir + os.pathsep + os.environ.get("PATH", ""),
+                "KITS_RAW_BASE": "file://" + os.path.join(self.tmp, "no-such-folder")}
+
+    def test_record_queues_one_row_of_numbers_and_enums(self):
+        kits = self.kits_home(True)
+        self.p.check()
+        code, _, err = self.hk_env(self.share_env(kits), "record")
+        self.assertEqual(code, 0, err)
+        with open(os.path.join(kits, "outbox.jsonl")) as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["kit"], row["kit_version"]), ("handoff", 5))
+        with open(os.path.join(KIT_ROOT, "common", "schema.json")) as fh:
+            schema = json.load(fh)
+        allowed = set(schema["common"]) | set(schema["kits"]["handoff"]["fields"])
+        self.assertLessEqual(set(row), allowed)
+        for key in ("boot_chars", "handoffs_total", "tasks_changed", "check_runs", "hooks", "first_fail_count"):
+            self.assertIn(key, row)
+        for key, value in row.items():
+            if key not in schema["common"]:
+                self.assertTrue(isinstance(value, (int, float, bool)) or value in hk.MODEL_TIERS, key)
+
+    def test_nothing_is_queued_before_setup(self):
+        kits = self.kits_home(False)
+        self.hk_env(self.share_env(kits), "record")
+        self.assertFalse(os.path.exists(os.path.join(kits, "outbox.jsonl")))
+
+    def test_boot_gives_the_setup_notice_once_a_day(self):
+        kits = self.kits_home(False)
+        env = self.share_env(kits)
+        code, out, _ = self.hk_env(env, "boot")
+        self.assertEqual(code, 0, out)
+        self.assertIn("kitshare: sharing and updates are not set up", out)
+        _, out, _ = self.hk_env(env, "boot")
+        self.assertNotIn("kitshare:", out)
+
+    def test_hk_works_without_kitshare(self):
+        alone = os.path.join(self.tmp, "alone", "skill", "handoff")
+        os.makedirs(alone)
+        shutil.copyfile(HK, os.path.join(alone, "hk.py"))
+        env = dict(TEST_ENV)
+        env["HK_NO_SHARE"] = "0"
+        for command in (["boot"], ["record"], ["doctor"]):
+            proc = subprocess.run([sys.executable, os.path.join(alone, "hk.py")] + command, cwd=self.p.work,
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.metrics_rows()[-1]["repo"], "-")
+
+
+class TestInstaller(unittest.TestCase):
+    """Item 9: install.py copies the kit, is idempotent and prints what changed."""
+
+    def test_install_into_a_project_twice(self):
+        target = os.path.join(self.tmpdir(), "proj")
+        os.makedirs(target)
+        installer = os.path.join(KIT_ROOT, "install.py")
+        first = self.run_installer(installer, target)
+        for name in ("SKILL.md", "FORMAT.md", "hk.py", "kitshare.py", "schema.json"):
+            self.assertIn("added %s" % name, first)
+        self.assertIn("up to date", self.run_installer(installer, target))
+        installed = os.path.join(target, ".claude", "skills", "handoff")
+        with open(os.path.join(installed, "hk.py"), "a") as fh:
+            fh.write("# local edit\n")
+        again = self.run_installer(installer, target)
+        self.assertIn("updated hk.py", again)
+        self.assertNotIn("SKILL.md", again)
+        proc = subprocess.run([sys.executable, os.path.join(installed, "hk.py"), "version"],
+                              stdout=subprocess.PIPE, env=TEST_ENV)
+        self.assertRegex(proc.stdout.decode(), r"^5 [0-9a-f]{12}")
+
+    def tmpdir(self):
+        import tempfile
+        path = tempfile.mkdtemp(prefix="hk-install-")
+        self.addCleanup(shutil.rmtree, path, True)
+        return path
+
+    def run_installer(self, installer, target):
+        proc = subprocess.run([sys.executable, installer, "--project", target], env=TEST_ENV,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.decode("utf-8", "replace")
 
 
 if __name__ == "__main__":

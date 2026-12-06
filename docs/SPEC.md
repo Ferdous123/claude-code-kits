@@ -135,7 +135,7 @@ Last line `PACK <n> chars`.
 
 **`hk facts`** — evidence for whoever writes the handoff, short: integration branch local and remote tip; commits since the last commit that touched the handoff file (`git log --oneline`, at most 40); remote branches not merged into the integration branch, each with its tip; the last 5 rows of each ledger; rows of `.hk/reads.tsv` whose path is not covered by the current Read first / Read when refs (deduplicated, with counts); `git status --porcelain` line count per worktree.
 
-**`hk check [--no-fetch]`** — the handoff checker. Runs `git fetch <remote>` unless told not to. Reads the handoff and everything it cites **from `<remote>/<branch>`**, never from the working tree, so it proves what a fresh clone would see. Checks, each with a stable id:
+**`hk check [--no-fetch]`** — the handoff checker (version 5 tightened several checks and added C15 to C18; see section 11). Runs `git fetch <remote>` unless told not to. Reads the handoff and everything it cites **from `<remote>/<branch>`**, never from the working tree, so it proves what a fresh clone would see. Checks, each with a stable id:
 
 | Id | Fails when |
 |---|---|
@@ -269,3 +269,78 @@ Principle: the tool measures itself with no model involved; a rule turns repeate
 **Boot index wording.** The index after the Read-first content starts with the line `NOT LOADED. Fetch a section when a step or question needs it:` and each index line gives the full command exactly as it must be typed, built from how `hk` was invoked (for example `python3 .claude/skills/handoff/hk.py get docs/HANDOFF.md#Parked`), with the section's row count and size.
 
 Tests: one per rule T1 to T8 from a hand-written metrics file (fires with the evidence, silent without); `record` writes the right row from seeded `.hk` logs and truncates them; C15 on an over-long learned file; the version warning; the boot index wording.
+
+## 11. Version 5 (measured, self-tuning, shared)
+
+Why: in 13 real handoffs the cold-start score was always full marks, boot size tripled unnoticed, the learn loop never
+closed, first handoffs failed on set-up, and an independent audit of 14 handoffs found 13 faults that `hk check` let
+through (one of them made every metrics row show zero failures).
+
+**Checker.** Every check counts the items it examined and prints them on an `EXAMINED C1=n …` line. A check that
+examined zero items is `NOT RUN`, which fails the verdict unless `hk.json` `zero_ok` names it. Every FAIL line ends with
+` | fix: <one-line hint>`. A run that dies on an error still leaves a row (`ERROR`) in `.hk/check_runs.tsv`.
+Changed or new:
+
+| Id | Also fails when |
+|---|---|
+| C1 | a registered worktree folder is missing (git errors are failures, never "0 changes") |
+| C2 | any local branch, or a detached worktree HEAD, holds commits that no remote branch holds |
+| C5 | the pass row behind `check:pass` ran a different command than `checks.full`, or (made on this machine) has no log file with its hash |
+| C6 | rows are not numbered 1..n; Model is not a tier or a model name; from row 2 the Brief is empty (write `-`) or does not parse; row 1's brief branch is already merged |
+| C8 | (boot growth guard) the over-budget message names the largest Read-first part; a Read-first ref cites a whole file over 8000 chars without `#Section` or `@tail:N` |
+| C9 | plain-sha evidence did not touch the row's Paths; Paths empty; status live/deployed without a deploy-label ledger row for the evidence commit; the Exists table is empty |
+| C10 | a remote branch has commits not in the tip and no Parked row; a Parked tip is already merged; Verified says pass or N tests without a pass row for that tip |
+| C11 | no context map (NOT RUN) |
+| C14 | an email address in the handoff |
+| C16 | Questions.Blocks names a Next row that does not exist; Findings.File names a missing path |
+| C17 | a commit on a State `Merged …:` line is unknown or not an ancestor of the tip |
+| C18 | the handoff of the last metrics row was replaced without being archived; WARN `stale step 1` when Next row 1 is unchanged across 3 handoffs |
+
+Verdict line: `HANDOFF OK RED …` when State says `check:fail` or `check:not-run`; ` NO-FETCH` with `--no-fetch`;
+` WARN local-remote` when the remote is a folder on this machine (`hk.json` `local_remote_ok: true` silences it).
+
+**Budgets.** `budget_boot` and `budget_handoff` default to the pooled tuning values
+(`kitshare.tuned("handoff", "boot_budget_chars" | "handoff_budget_chars", …)`), clamped to 10000–60000 and
+6000–20000 chars; an `hk.json` value always wins.
+
+**New commands.**
+- `hk miss <tag>`: the working session found the previous handoff lacking. Tags: `missing_state`, `wrong_next`,
+  `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`. Rows go to `.hk/misses.tsv`.
+- `hk quiz [--seed N]`: up to 8 questions drawn by the seed from this handoff's facts (Milestone, Decides, the State
+  commit, Done-when and Brief of each Next row, the branch of row 1, each parked tip, each Read-when trigger, the first
+  open Question); all of them when there are 8 or fewer. `hk key --seed N` prints the answers, taken from git and the
+  ledger where they can say (the last main-check ledger commit, remote tips, `merged` for a step-1 branch already
+  merged), so a false or stale handoff fact scores wrong; `--as-written` prints the handoff's own answers.
+  `hk key` without `--seed` keeps the v4 summary. `hk grade <answers> --seed N` grades lines `N. answer` by exact
+  match after normalising case, spacing, backticks and a final full stop (commit ids match on a 7+ prefix), prints
+  `WRONG` lines and `GRADE right/asked`, and stores the grade in `.hk/grade.json`.
+- `hk tune --apply`: applies only read-map proposals (T1 add a Read-when row, T2 drop one, T4 trim a whole-file
+  Read-first ref to its first section and move the whole file to Read when), prints them as `APPLIED`, and writes a
+  learned row for each (`M<n>`, date, `<kind> <ref>`, the evidence, `r<record number>`). Other proposals stay `PROPOSE`.
+- `hk init`: creates `hk.json`, the handoff skeleton, a first brief, the context map, the ledger header, the decisions
+  file and `START_PROMPT.md`, and adds `.hk/` to `.gitignore`; never overwrites; prints what it made.
+- `hk doctor`: read-only: version, installed copy, hooks, kitshare state, last update check, metrics rows, active
+  learned rows, last cold start, work commits since the last handoff, handoffs without a metrics row.
+
+**`hk record`** also: refuses `--coldstart` unless it equals the score `hk grade` stored for the current handoff text;
+takes `--coldstart-model smallest|middle|strongest`; counts misses, check runs and seconds since the previous row;
+confirms or retires learned `M` rows (confirmed: an added ref was read, a dropped path stayed unread, a trimmed boot
+stayed in budget; retired after 10 records unconfirmed); refuses a second row for the same commit and repo id; prints
+work commits since the last handoff and handoffs without a metrics row. `first_fails` is `unrun` when no check ran
+since the previous row and `ERROR` when a run died. `hk boot` appends a row to `.hk/boots.tsv`.
+
+New metrics columns (appended; older rows read the missing cells as `-`): `last_verdict`, `misses`,
+`miss_<tag>` ×6, `coldstart_right`, `coldstart_asked`, `coldstart_model`, `learned_active`, `learned_retired`,
+`tune_proposed`, `tune_applied`, `check_runs`, `check_seconds`, `model` (tier from `HK_MODEL`, `ANTHROPIC_MODEL` or
+`CLAUDE_MODEL`, else `-`), `session_tokens` (input + output + cache-creation tokens of the transcript whose path the
+read hook received, else `-`), `repo` (kitshare's 8-hex project id, `-` without kitshare), `hooks` (`yes` when both
+hooks are in the project or user settings).
+
+**Sharing (SHARE-SPEC).** `hk boot` calls `kitshare.ensure_setup()`, `check_update("handoff", 5, <install dir>)` (only
+for an installed copy, never a source checkout) and `flush()`. `hk record` queues the row's numbers and enums
+(schema section `handoff` in `common/schema.json`, plus `tasks_changed` and `handoffs_total`) and flushes. All of it
+is silent on failure, and hk works unchanged without `kitshare.py`. `HK_NO_SHARE=1` turns it off for one process.
+
+**Install.** `python3 install.py [--project <dir>]` copies SKILL.md, FORMAT.md, hk.py, kitshare.py and schema.json
+to `~/.claude/skills/handoff/` or `<dir>/.claude/skills/handoff/`, only what differs, and prints what changed.
+

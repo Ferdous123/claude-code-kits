@@ -70,7 +70,9 @@ METRICS_COLUMNS = ["time", "machine", "commit", "boot_chars", "handoff_chars", "
                    "misses", "miss_missing_state", "miss_wrong_next", "miss_stale_ref",
                    "miss_missing_rule", "miss_wrong_fact", "miss_had_to_ask_owner",
                    "coldstart_right", "coldstart_asked", "coldstart_model",
-                   "learned_active", "learned_retired", "tune_proposed", "tune_applied"]
+                   "learned_active", "learned_retired", "tune_proposed", "tune_applied",
+                   # v5 part 3: session measurements
+                   "check_runs", "check_seconds", "model", "session_tokens", "repo", "hooks"]
 METRICS_V4_WIDTH = 12
 # Why the working session found the previous handoff lacking (hk miss). A closed list, so it can be pooled.
 MISS_TAGS = ("missing_state", "wrong_next", "stale_ref", "missing_rule", "wrong_fact", "had_to_ask_owner")
@@ -1248,6 +1250,7 @@ def cmd_boot(args):
         need_git(cfg["_git"])
     chunks, sizes, total = build_boot(root, cfg, args.ref, True)
     record_boot(root, cfg)
+    boot_share()
     budget = cfg["budget_boot"]
     if args.measure:
         for name, size in sizes:
@@ -2777,7 +2780,14 @@ def cmd_record(args):
         ids.extend(cells[0] for cells in learned_rows(text)[0])
     commit = (rev_parse(root, "HEAD") or "-") if cfg["_git"] else "-"
     machine = os.environ.get("HK_MACHINE") or socket.gethostname()
-    misses = miss_counts(root, previous_rows[-1] if previous_rows else None)
+    repo = repo_id(root, cfg)
+    if commit != "-" and [r for r in previous_rows if r["commit"] == commit and r["repo"] == repo]:
+        # A worktree copy carries the metrics file with it; the same commit must not be counted twice.
+        raise HkError("a metrics row for commit %s (repo %s) exists already; commit first, then record"
+                      % (short(commit), repo))
+    previous = previous_rows[-1] if previous_rows else None
+    misses = miss_counts(root, previous)
+    check_count, check_secs = check_run_totals(root, previous)
     session = {"read_paths": set(f[3] for f in reads), "offmap": offmap,
                "boot": boot_total, "budget": cfg["budget_boot"]}
     learned_active, learned_retired = update_learned(root, cfg, session, len(previous_rows) + 1)
@@ -2788,10 +2798,14 @@ def cmd_record(args):
            str(sum(misses.values()))] + [str(misses[tag]) for tag in MISS_TAGS] + [
            right, asked, args.coldstart_model or "-",
            str(learned_active), str(learned_retired),
-           str(tune.get("proposed", 0)), str(tune.get("applied", 0))]
+           str(tune.get("proposed", 0)), str(tune.get("applied", 0)),
+           str(check_count), "%.1f" % check_secs, session_model_tier(), session_tokens(root),
+           repo, hooks_present(root)]
     report = session_report(root, cfg, previous_rows)
     append_metrics_row(root, cfg, row)
-    for rel in (READS_LOG, CHECK_RUNS, MISSES_LOG):
+    share_row(root, cfg, dict(zip(METRICS_COLUMNS, row)),
+              {"tasks_changed": tasks_changed(root, cfg, previous), "handoffs_total": len(previous_rows) + 1})
+    for rel in (READS_LOG, CHECK_RUNS, MISSES_LOG, TRANSCRIPT_FILE):
         full = os.path.join(root, *rel.split("/"))
         if os.path.isfile(full):
             with open(full, "w", encoding="utf-8", newline="\n"):
@@ -3639,6 +3653,13 @@ def run_hook_read(data):
     if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
         size = min(limit * 80, size)
     log_hook_read(root, session, "agent" if is_agent else "main", rel, size)
+    transcript = data.get("transcript_path")
+    if not is_agent and isinstance(transcript, str) and transcript:
+        try:  # the harness names the transcript, so hk record can count tokens without guessing
+            with open(os.path.join(root, *TRANSCRIPT_FILE.split("/")), "w", encoding="utf-8") as fh:
+                fh.write(transcript)
+        except OSError:
+            pass
     if not is_agent:
         announcement = budget_announcement(root, cfg, session)
         if announcement:
@@ -3690,6 +3711,249 @@ def cmd_hook_anchor(args):
 
 
 # ---------------------------------------------------------------------- main
+
+# ------------------------------------------- session measurements (v5 part 3)
+
+TRANSCRIPT_FILE = ".hk/transcript.txt"
+MODEL_TIER_OF = [("haiku", "smallest"), ("sonnet", "middle"), ("opus", "strongest"), ("fable", "strongest")]
+MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
+
+
+def check_run_totals(root, previous):
+    """Return (runs, seconds) of every hk check since the previous metrics row."""
+    runs = 0
+    seconds = 0.0
+    for fields in read_tsv_rows(root, CHECK_RUNS, 2):
+        if previous is not None and fields[0] <= previous["time"]:
+            continue
+        runs += 1
+        try:
+            seconds += float(fields[4]) if len(fields) > 4 else 0.0
+        except ValueError:
+            pass
+    return runs, seconds
+
+
+def session_model_tier():
+    """Return the session's model tier when the environment names the model, else '-' (never a guess)."""
+    for name in ("HK_MODEL", "ANTHROPIC_MODEL", "CLAUDE_MODEL"):
+        value = (os.environ.get(name) or "").strip().lower()
+        if value in MODEL_TIERS:
+            return value
+        for family, tier in MODEL_TIER_OF:
+            if family in value:
+                return tier
+    return "-"
+
+
+def session_tokens(root):
+    """Return the tokens of this session's transcript, or '-' when it cannot be found without guessing.
+
+    The read hook stores the transcript path the harness gave it. Counted: input, output and
+    cache-creation tokens of every assistant message (cache reads are not new tokens)."""
+    path = (read_at(root, TRANSCRIPT_FILE, None) or "").strip()
+    if not path or not os.path.isfile(path) or os.path.getsize(path) > MAX_TRANSCRIPT_BYTES:
+        return "-"
+    total = 0
+    found = False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                message = item.get("message") if isinstance(item, dict) else None
+                usage = message.get("usage") if isinstance(message, dict) else None
+                if not isinstance(usage, dict):
+                    continue
+                for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens"):
+                    value = usage.get(key)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        total += value
+                        found = True
+    except OSError:
+        return "-"
+    return str(total) if found else "-"
+
+
+def remote_url(root, cfg):
+    """Return the remote's URL, or '' (used only as a hashed project key, never sent)."""
+    if not cfg["_git"]:
+        return ""
+    rc, out, _ = git_run(root, ["remote", "get-url", "--", cfg["remote"]])
+    return out.decode("utf-8", "replace").strip() if rc == 0 else ""
+
+
+def repo_id(root, cfg):
+    """Return kitshare's 8-hex project id (sha256 of install id + remote URL), or '-' without kitshare."""
+    module = kitshare_module()
+    if module is None:
+        return "-"
+    try:
+        return module.make_row("handoff", int(VERSION), {}, remote_url(root, cfg))["repo"]
+    except Exception:
+        return "-"
+
+
+def settings_files(root):
+    """Return the Claude settings files that may hold the hooks: project files first, then the user's."""
+    home = os.path.expanduser("~")
+    return [os.path.join(root, ".claude", "settings.json"),
+            os.path.join(root, ".claude", "settings.local.json"),
+            os.path.join(home, ".claude", "settings.json")]
+
+
+def hooks_present(root):
+    """Return 'yes' if hook-read and hook-anchor are both configured in one of the settings files, else 'no'."""
+    found = set()
+    for path in settings_files(root):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        hooks = json.dumps(data.get("hooks", {})) if isinstance(data, dict) else ""
+        for name in ("hook-read", "hook-anchor"):
+            if name in hooks:
+                found.add(name)
+    return "yes" if found == {"hook-read", "hook-anchor"} else "no"
+
+
+def tasks_changed(root, cfg, previous):
+    """Return how many Next, Parked and Exists rows differ from the previously recorded handoff."""
+    text = read_at(root, cfg["handoff"], None)
+    if not text:
+        return 0
+    old_text = None
+    if previous is not None and cfg["_git"] and rev_parse(root, previous["commit"]):
+        old_text = read_at(root, cfg["handoff"], previous["commit"])
+    old_sections = parse_handoff(old_text)[0] if old_text else {}
+    sections = parse_handoff(text)[0]
+    changed = 0
+    for name in ("Next", "Parked", "Exists"):
+        old_rows = [tuple(r) for r in section_rows(old_sections, name)]
+        changed += len([r for r in section_rows(sections, name) if tuple(r) not in old_rows])
+    return changed
+
+
+# ---------------------------------------------------------- sharing
+
+def share_fields(row, extra):
+    """Build the pooled fields from a metrics row: numbers and closed enums only (SHARE-SPEC section 3)."""
+    fields = {}
+    for name in ("boot_chars", "handoff_chars", "budget_level", "unused_when", "misses", "coldstart_right",
+                 "coldstart_asked", "learned_active", "learned_retired", "tune_proposed", "tune_applied",
+                 "check_runs", "session_tokens") + tuple("miss_" + tag for tag in MISS_TAGS):
+        value = as_int(row.get(name))
+        if value is not None:
+            fields[name] = value
+    try:
+        fields["check_seconds"] = float(row.get("check_seconds"))
+    except (TypeError, ValueError):
+        pass
+    for name in ("coldstart_model", "model"):
+        if row.get(name) in MODEL_TIERS:
+            fields[name] = row[name]
+    if row.get("hooks") in ("yes", "no"):
+        fields["hooks"] = row["hooks"] == "yes"
+    if row.get("first_fails") not in ("unrun", "ERROR"):
+        fields["first_fail_count"] = len(split_cell(row.get("first_fails", "-"), ","))
+    fields["offmap"] = len(split_cell(row.get("offmap", "-"), ";"))
+    fields["fetched"] = len(split_cell(row.get("fetched", "-"), ";"))
+    fields.update(extra)
+    return fields
+
+
+def share_row(root, cfg, row, extra):
+    """Queue the numbers of this metrics row for pooling and flush in the background; silent on any failure."""
+    module = kitshare_module()
+    if module is None or os.environ.get("HK_NO_SHARE") == "1":
+        return
+    try:
+        module.queue(module.make_row("handoff", int(VERSION), share_fields(row, extra), remote_url(root, cfg)))
+        module.flush()
+    except Exception:
+        pass
+
+
+def installed_dir():
+    """Return this file's folder when it is an installed copy (kitshare.py beside it), else None.
+
+    A source checkout keeps kitshare in common/; auto-update must never overwrite a repository."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return here if os.path.isfile(os.path.join(here, "kitshare.py")) else None
+
+
+def boot_share():
+    """At boot: one-time setup notice, update check and outbox flush. Never blocks long, never fails boot."""
+    module = kitshare_module()
+    if module is None or os.environ.get("HK_NO_SHARE") == "1":
+        return
+    try:
+        module.ensure_setup()
+        if installed_dir():
+            module.check_update("handoff", int(VERSION), installed_dir())
+        module.flush()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------- doctor
+
+def kits_config():
+    """Read kitshare's config.json without creating it (doctor is read-only). Return a dict or None."""
+    home = os.environ.get("KITS_HOME") or os.path.join(os.path.expanduser("~"), ".claude", "kits")
+    try:
+        with open(os.path.join(home, "config.json"), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def installed_copy_state():
+    """Compare ~/.claude/skills/handoff/hk.py with this file: 'same', 'differs', 'this is it' or 'absent'."""
+    other = os.path.join(os.path.expanduser("~"), ".claude", "skills", "handoff", "hk.py")
+    mine = os.path.abspath(__file__)
+    if not os.path.isfile(other):
+        return "absent"
+    if os.path.samefile(other, mine):
+        return "this is it"
+    return "same" if file_sha12(other) == file_sha12(mine) else "differs"
+
+
+def cmd_doctor(args):
+    """hk doctor: one read-only screen about this install and this project."""
+    root, cfg = setup()
+    rows = metrics_rows(root, cfg)
+    config = kits_config()
+    if kitshare_module() is None:
+        share = "kitshare not installed (sharing off)"
+    elif config is None:
+        share = "not set up (run kitshare.py setup with the owner)"
+    else:
+        share = "setup %s, share %s, auto-update %s" % (
+            "done" if config.get("setup_done") else "not done",
+            "on" if config.get("share") else "off", "on" if config.get("auto_update") else "off")
+    last_check = (config or {}).get("last_check", {})
+    last_check = last_check.get("handoff", "never") if isinstance(last_check, dict) else "never"
+    active = sum(len(learned_rows(text)[0]) for _, text in learned_texts(root, cfg, None))
+    last_cold = rows[-1]["coldstart"] if rows else "-"
+    if rows and rows[-1].get("coldstart_model", "-") != "-":
+        last_cold += " (%s)" % rows[-1]["coldstart_model"]
+    out = ["version: %s %s" % (VERSION, file_sha12(os.path.abspath(__file__))),
+           "installed copy: %s" % installed_copy_state(),
+           "hooks: %s" % hooks_present(root),
+           "sharing: %s" % share,
+           "last update check: %s" % last_check,
+           "metrics rows: %d" % len(rows),
+           "learned rows active: %d" % active,
+           "last coldstart: %s" % last_cold]
+    out.extend(session_report(root, cfg, rows))
+    emit("\n".join(out))
+    return 0
+
 
 def build_parser():
     """Build the argparse parser with one subcommand per hk command."""
@@ -3772,6 +4036,9 @@ def build_parser():
 
     p = sub.add_parser("learned", help="print the active learned rows")
     p.set_defaults(func=cmd_learned)
+
+    p = sub.add_parser("doctor", help="one read-only screen about this install and project")
+    p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("version", help="print the version and hk.py checksum")
     p.set_defaults(func=cmd_version)

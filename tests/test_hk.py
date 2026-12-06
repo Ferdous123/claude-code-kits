@@ -33,6 +33,8 @@ TEST_ENV.update({
     "GIT_TERMINAL_PROMPT": "0",
     # The test remotes are folders on purpose; the local-remote WARN has its own test.
     "HK_LOCAL_REMOTE_OK": "1",
+    # No kitshare set-up notice, update check or sending in tests; test_hk_v5 TestSharing covers them.
+    "HK_NO_SHARE": "1",
 })
 
 OK_CMD = [sys.executable, "-c", "print('ok')"]
