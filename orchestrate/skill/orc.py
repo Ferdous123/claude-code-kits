@@ -367,11 +367,30 @@ class Project:
         write_json(self.path(name), data)
 
     def event(self, kind, **fields):
-        """Append one session event; `close` turns the events since the last close into a row."""
+        """Append one session event; `close` turns the events since the last close into a row.
+        Events that matter to a person reading the session later also get a journal line."""
         self.ensure_state()
         fields["e"] = kind
         fields["t"] = iso(now())
+        line = journal_entry(fields)
+        if line is not None:
+            fields["j"] = 1
         append_line(self.path("events.jsonl"), json.dumps(fields, sort_keys=True))
+        if line is not None:
+            self.journal(*line)
+
+    def journal(self, kind, text):
+        """One line `HH:MM  <kind>  <text>` in .orc/journal.md, under a heading per day."""
+        path = self.path("journal.md")
+        moment = now()
+        heading = "## " + moment.date().isoformat()
+        if not path.exists():
+            append_line(path, "# Journal")
+        if last_heading(path) != heading:
+            append_line(path, "")
+            append_line(path, heading)
+        text = " ".join(str(text).split())[:JOURNAL_TEXT_MAX]
+        append_line(path, "{:02d}:{:02d}  {}  {}".format(moment.hour, moment.minute, kind, text))
 
     def events(self):
         rows = []
@@ -393,6 +412,259 @@ class Project:
             if rows[index].get("e") == "close":
                 return rows[index + 1:]
         return rows
+
+
+# ---------------------------------------------------------------- journal
+
+JOURNAL_TEXT_MAX = 100
+
+
+def _short_card(card):
+    return card_key(card) if card else "?"
+
+
+def _journal_agent_done(e):
+    tokens = e.get("tokens")
+    shown = "unknown" if tokens is None or tokens == -1 else tokens
+    return "{} {} tokens {}".format(e.get("agent"), e.get("card") or "?", shown)
+
+
+def _journal_round(e):
+    text = "{} {} on {}".format(_short_card(e.get("card")), e.get("result"), e.get("model"))
+    return text + (" ({})".format(e.get("fails")) if e.get("result") == "fail" else "")
+
+
+def _journal_hook(e):
+    if e.get("outcome") not in ("fallback", "block"):
+        return None
+    text = "{} {} {}".format(e.get("outcome"), e.get("case"), ",".join(e.get("cards") or []) or "no-card")
+    return text + (" D{}".format(e["decision"]) if e.get("decision") else "")
+
+
+# Event kind -> (journal kind, text). Ids, tiers, verdicts and counts only: never prompt or report text.
+JOURNAL_FORMATS = {
+    "plan": ("plan", lambda e: "waves {}, slices {}, parallel {}".format(
+        e.get("waves", "?"), e.get("slices"), e.get("parallel"))),
+    "agent_start": ("agent-start", lambda e: "{} {} {} card {}/{}".format(
+        e.get("agent"), _short_card(e.get("card")), e.get("model"), e.get("cards", "?"), e.get("limit", "?"))),
+    "agent_done": ("agent-done", _journal_agent_done),
+    "agent_retire": ("agent-retire", lambda e: "{} after {} card(s)".format(e.get("agent"), e.get("cards"))),
+    "round": ("round", _journal_round),
+    "escalate": ("escalate", lambda e: "{} {} -> {}".format(
+        _short_card(e.get("card")), e.get("model"), e.get("to"))),
+    "verify": ("verify", lambda e: "{} {}".format(e.get("card"), "PASS" if e.get("ok") else "FAIL")),
+    "redgreen": ("redgreen", lambda e: "{} red {}, stayed-green {}, unknown {}, head-fail {}".format(
+        e.get("card"), e.get("red"), e.get("green"), e.get("unknown"), e.get("headfail"))),
+    "merge_check": ("merge-check", lambda e: "PASS" if e.get("ok") else "FAIL"),
+    "wt_clean": ("wt-clean", lambda e: "removed {}, {:.2f} GB".format(e.get("removed"), e.get("gb", 0.0))),
+    "decide": ("decide", lambda e: "D{}".format(e.get("n"))),
+    "hook_ask": ("hook", _journal_hook),
+    "close": ("close", lambda e: "metrics row written"),
+    "note": ("note", lambda e: e.get("text", "")),
+}
+
+
+def journal_entry(event):
+    """(kind, text) for the journal, or None when this event gets no line."""
+    kind = event.get("e")
+    if kind not in JOURNAL_FORMATS:
+        return None
+    label, make = JOURNAL_FORMATS[kind]
+    text = make(event)
+    return None if text is None else (label, text)
+
+
+def last_heading(path):
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.startswith("## "):
+            return line
+    return None
+
+
+def journal_rows(project):
+    """(moment, line) for every journal entry, the day taken from the heading above it."""
+    rows = []
+    day = None
+    try:
+        lines = project.path("journal.md").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        if line.startswith("## "):
+            try:
+                day = datetime.date.fromisoformat(line[3:].strip())
+            except ValueError:
+                day = None
+            continue
+        match = re.match(r"^(\d\d):(\d\d)  ", line)
+        if match and day is not None:
+            moment = datetime.datetime(day.year, day.month, day.day, int(match.group(1)), int(match.group(2)))
+            rows.append((moment, line))
+    return rows
+
+
+def cmd_note(project, args):
+    text = args.text
+    if "\n" in text or "\r" in text:
+        raise OrcError("a note is one line")
+    if len(text) > JOURNAL_TEXT_MAX:
+        raise OrcError("a note is at most {} characters ({} given)".format(JOURNAL_TEXT_MAX, len(text)))
+    project.event("note", text=text)
+    print("noted in .orc/journal.md")
+    return 0
+
+
+# ---------------------------------------------------------------- goal and status board
+
+STATUS_SINCE_MAX = 20
+
+
+def cmd_goal(project, args):
+    text = args.text.strip()
+    if not text or "\n" in text or "\r" in text:
+        raise OrcError("the goal is one non-empty line")
+    if len(text) > 200:
+        raise OrcError("the goal is at most 200 characters")
+    project.ensure_state()
+    write_text_atomic(project.path("goal.txt"), text + "\n")
+    print("goal: {}".format(text))
+    return 0
+
+
+def goal_line(project):
+    try:
+        text = project.path("goal.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    return "goal: {}".format(text) if text else 'goal: not set (`orc goal "<text>"`)'
+
+
+def slice_states(project, plan, agents):
+    """{state: [slice ids]} with state merged, running, done (report in, not merged) or todo."""
+    integration = project.integration_branch()
+    merged_text = git(["branch", "--merged", integration, "--list", "orc/*"], project.root, check=False)
+    merged = {line.strip(" *+").split("/", 1)[-1] for line in merged_text.splitlines() if line.strip()}
+    states = {"merged": [], "running": [], "done": [], "todo": []}
+    for entry in plan.get("slices", []):
+        on_slice = [a for a in agents.values() if a.get("slice") == entry["id"]]
+        if entry["id"] in merged:
+            state = "merged"
+        elif any(a.get("state") == "running" for a in on_slice):
+            state = "running"
+        elif on_slice:
+            state = "done"
+        else:
+            state = "todo"
+        states[state].append(entry["id"])
+    return states
+
+
+def status_lines(project):
+    """The status board: at most 12 lines."""
+    lines = [goal_line(project)]
+    agents = project.load("agents.json", {})
+    plan = project.load("plan.json", None)
+    if isinstance(plan, dict) and plan.get("slices"):
+        states = slice_states(project, plan, agents)
+        waves = len(plan.get("waves", [])) or 1
+        open_waves = [entry["wave"] for entry in plan["slices"] if entry["id"] not in states["merged"]]
+        lines.append("wave {} of {}".format(min(open_waves) if open_waves else waves, waves))
+        parts = []
+        for state in ("merged", "running", "done", "todo"):
+            ids = states[state]
+            parts.append("{} {}{}".format(state, len(ids), " ({})".format(short_list(ids)) if ids else ""))
+        lines.append("slices: " + " · ".join(parts))
+    else:
+        lines.append("plan: none (`orc plan`)")
+    limit = project.setting("agent_max_tasks")
+    running = ["{} {} {}/{}".format(a["name"], a.get("model"), len(agent_cards(a)), limit)
+               for a in sorted(agents.values(), key=lambda a: a.get("started", ""))
+               if a.get("state") == "running"]
+    lines.append("agents running: {}".format(short_list(running, 4) if running else "none"))
+    rounds = project.load("rounds.json", {})
+    open_rounds = [card_key(key) for key, entries in sorted(rounds.items())
+                   if entries and entries[-1].get("result") == "fail"]
+    lines.append("open rounds: {}{}".format(
+        len(open_rounds), " ({})".format(short_list(open_rounds)) if open_rounds else ""))
+    events = project.session_events()
+    decisions = _count(events, "hook_ask", outcome="fallback")
+    blocked = _count(events, "hook_ask", outcome="block")
+    lines.append("for the owner: {} decision(s), {} blocked spawn(s)".format(decisions, blocked))
+    until = away_until(project)
+    lines.append("away mode: off" if until is None else "away mode: on until {}".format(iso(until)))
+    free, state = disk_state(project)
+    lines.append("disk: {:.1f} GB free, {}".format(free, state))
+    return lines[:12]
+
+
+def since_moment(text):
+    """`HH:MM` (today) or a number of minutes ago."""
+    text = (text or "").strip()
+    if re.match(r"^\d+$", text):
+        return now() - datetime.timedelta(minutes=int(text))
+    match = re.match(r"^(\d{1,2}):(\d\d)$", text)
+    if match and int(match.group(1)) < 24 and int(match.group(2)) < 60:
+        return now().replace(hour=int(match.group(1)), minute=int(match.group(2)), second=0)
+    raise OrcError("--since takes HH:MM or a number of minutes, not {!r}".format(text))
+
+
+def cmd_status(project, args):
+    since = since_moment(args.since) if args.since else None
+    for line in status_lines(project):
+        print(line)
+    if since is None:
+        return 0
+    floor = since.replace(second=0, microsecond=0)
+    recent = [line for moment, line in journal_rows(project) if moment >= floor]
+    for line in recent[:STATUS_SINCE_MAX]:
+        print(line)
+    if len(recent) > STATUS_SINCE_MAX:
+        print("... {} more in .orc/journal.md".format(len(recent) - STATUS_SINCE_MAX))
+    return 0
+
+
+# ---------------------------------------------------------------- say-check: the shape of a lead reply
+
+# Kept in step with OUTPUT_RULES.md (a test checks that the file still states these).
+SAY_MAX_LINES = 5
+SAY_MAX_CHARS = 600
+SAY_OPENERS = ("Great", "Sure", "Let me", "I'll", "I will", "Now I", "First,", "Looking at")
+SAY_CLOSERS = ("let me know", "hope this helps", "anything else")
+TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+
+
+def say_problem(text):
+    """The first broken output rule in a reply, or None."""
+    lines = [line.strip() for line in text.replace("\u2019", "'").splitlines() if line.strip()]
+    if len(lines) > SAY_MAX_LINES:
+        return "{} non-empty lines > {}".format(len(lines), SAY_MAX_LINES)
+    if len(text.strip()) > SAY_MAX_CHARS:
+        return "{} characters > {}".format(len(text.strip()), SAY_MAX_CHARS)
+    if any(TABLE_ROW.match(line) for line in lines):
+        return "table row"
+    if lines:
+        for opener in SAY_OPENERS:
+            rest = lines[0][len(opener):]
+            if lines[0].startswith(opener) and not (rest and rest[0].isalnum()):
+                return "banned opener: {}".format(opener)
+        last = lines[-1].lower()
+        for closer in SAY_CLOSERS:
+            if closer in last:
+                return "banned closer: {}".format(closer)
+    return None
+
+
+def cmd_say_check(project, args):
+    problem = say_problem(sys.stdin.read())
+    if problem:
+        print("say-check: FAIL: {}".format(problem))
+        return 1
+    print("say-check: ok")
+    return 0
 
 
 def free_gb(path):
@@ -957,7 +1229,7 @@ def cmd_plan(project, args):
     plan = build_plan(project, burst=args.burst)
     project.save("plan.json", plan)
     peak = max([wave["parallel"] for wave in plan["waves"]] or [0])
-    project.event("plan", slices=len(plan["slices"]), parallel=peak)
+    project.event("plan", waves=len(plan["waves"]), slices=len(plan["slices"]), parallel=peak)
     print_plan(plan)
     return 0
 
@@ -2306,7 +2578,7 @@ def _wt_clean(project, dry_run):
         for name in removed:
             records.pop(name, None)
         project.save("worktrees.json", records)
-        project.event("wt_clean", removed=len(removed))
+        project.event("wt_clean", removed=len(removed), gb=round(reclaimed / 1024 ** 3, 2))
     verb = "would remove" if dry_run else "removed"
     print("{} {} worktree(s): {}; {} {:.2f} GB (branches kept)".format(
         verb, len(removed), ", ".join(removed) or "-", "would reclaim" if dry_run else "reclaimed",
@@ -2373,6 +2645,7 @@ def cmd_merge_check(project, args):
                 _display(log, project.root)))
     if checks:
         print("merge checks: {} examined".format(len(checks)))
+    project.event("merge_check", ok=not failed)
     print("merge-check: {}".format("FAIL" if failed else "PASS"))
     return 1 if failed else 0
 
@@ -3167,6 +3440,13 @@ def build_parser():
     add("merge-check", "conflict markers in tracked files, then the merge checks from orc.json")
     report = add("report-check", "an agent report within the line and character limits")
     report.add_argument("file")
+    note = add("note", "add one line (100 characters at most) to .orc/journal.md")
+    note.add_argument("text")
+    goal = add("goal", "set the goal line the status board starts with")
+    goal.add_argument("text")
+    status = add("status", "the status board (12 lines at most); --since adds journal lines")
+    status.add_argument("--since", help="HH:MM today, or a number of minutes ago")
+    add("say-check", "check a reply on stdin against the output rules (5 lines, no opener or closer)")
     add("doctor", "disk, stale worktrees, running agents, usage-gate, sharing, learned rows")
     add("close", "write this session's metrics row and share the numbers if set up")
     learn = add("learn", "adjust local settings and add LEARNED rows from the last metrics rows")
@@ -3200,10 +3480,14 @@ COMMANDS = {
     "learn": cmd_learn,
     "away": cmd_away,
     "here": cmd_here,
+    "note": cmd_note,
+    "goal": cmd_goal,
+    "status": cmd_status,
+    "say-check": cmd_say_check,
 }
 
 # Commands that must print nothing but their own result (hooks, checks other tools parse).
-QUIET_COMMANDS = ("hook-spawn", "spawn-check")
+QUIET_COMMANDS = ("hook-spawn", "spawn-check", "say-check", "status")
 # Commands that run before kitshare setup has finished; every other command refuses with exit 3.
 UNGATED_COMMANDS = ("doctor", "version")
 

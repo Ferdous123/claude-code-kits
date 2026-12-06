@@ -36,6 +36,13 @@ def run_git(cwd, *args):
                    stderr=subprocess.PIPE)
 
 
+def journal(root):
+    try:
+        return (Path(root) / ".orc" / "journal.md").read_text()
+    except OSError:
+        return ""
+
+
 class OrcCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
@@ -749,6 +756,7 @@ class ProofTests(OrcCase):
         self.assertEqual(code, 0, out)
         self.assertIn("scope: ok, 1 changed files examined", out)
         self.assertIn("done-when: 1 command(s) examined", out)
+        self.assertRegex(journal(self.root), r"\d\d:\d\d  verify  t1 PASS")
 
     def test_verify_not_run_without_the_worktree(self):
         path = self.good_card()
@@ -908,6 +916,8 @@ class ProofTests(OrcCase):
         self.assertEqual(code, 1)
         self.assertIn("  bad.txt:2", out)
         self.assertIn("  bad.txt:6", out)
+        self.assertIn("  merge-check  PASS", journal(self.root))
+        self.assertIn("  merge-check  FAIL", journal(self.root))
 
     def test_merge_check_failing_command(self):
         self.config({"checks": {"merge": ["python3 -c \"import sys; sys.exit(3)\""]}})
@@ -960,6 +970,7 @@ class WorktreeTests(OrcCase):
         branches = subprocess.run(["git", "branch", "--list", "orc/*"], cwd=str(self.root),
                                   stdout=subprocess.PIPE, universal_newlines=True).stdout
         self.assertEqual(len(branches.strip().splitlines()), 3)
+        self.assertRegex(journal(self.root), r"  wt-clean  removed 1, \d+\.\d\d GB")
 
     def test_wt_list(self):
         self.orc("wt", "new", "S1")
@@ -1290,6 +1301,7 @@ class HookTests(OrcCase):
         self.assertIn("owner blocked this spawn: do not retry it; continue with the other slices; "
                       "list it in the close report", reason)
         self.assertEqual(self.decisions(), "")
+        self.assertIn("  hook  block model t1", journal(self.root))
 
     def test_lint_failure_denies_at_once_without_a_dialog(self):
         path = self.good_card()
@@ -1329,6 +1341,8 @@ class HookTests(OrcCase):
         self.assertIn("- D1 ", decisions)
         self.assertNotIn("do it", decisions)
         self.assertEqual(self.hook(self.payload(self.MODEL_SPAWN, model="sonnet")), (0, ""))
+        self.assertIn("  hook  fallback model t1 D1", journal(self.root))
+        self.assertNotIn("do it", journal(self.root))
 
     def test_unavailable_dialog_falls_back_without_away_mode(self):
         self.linted_card()
@@ -1627,6 +1641,177 @@ class InstallTests(OrcCase):
         hook = entries[0]["hooks"][0]
         self.assertEqual(hook["timeout"], 660)
         self.assertNotIn("/old/", hook["command"])
+
+
+class JournalTests(OrcCase):
+    def setUp(self):
+        super().setUp()
+        self.set_now(datetime.datetime(2026, 1, 1, 10, 5))
+
+    def entries(self):
+        return [line for line in journal(self.root).splitlines() if line and not line.startswith("#")]
+
+    def test_note_adds_a_line_under_a_date_heading(self):
+        code, out = self.orc("note", "chose plan B for the parser")
+        self.assertEqual(code, 0, out)
+        self.orc("note", "second")
+        self.set_now(datetime.datetime(2026, 1, 2, 9, 0))
+        self.orc("note", "next day")
+        lines = journal(self.root).splitlines()
+        self.assertEqual(lines.count("## 2026-01-01"), 1)
+        self.assertEqual(lines.count("## 2026-01-02"), 1)
+        self.assertIn("10:05  note  chose plan B for the parser", lines)
+        self.assertIn("09:00  note  next day", lines)
+        self.assertLess(lines.index("10:05  note  second"), lines.index("## 2026-01-02"))
+
+    def test_note_refuses_long_text_and_newlines(self):
+        code, out = self.orc("note", "x" * 101)
+        self.assertEqual(code, 2)
+        self.assertIn("100", out)
+        code, out = self.orc("note", "two\nlines")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.orc("note", "x" * 100)[0], 0)
+
+    def test_commands_journal_their_own_lines_without_free_text(self):
+        card = self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "done", "b1", "--tokens", "4000")
+        self.orc("round", "t1", "fail")
+        self.orc("round", "t1", "fail")
+        self.orc("round", "t1", "pass", "--model", "opus")
+        self.orc("decide", "the owner said keep the secret plan")
+        self.orc("agent", "retire", "b1")
+        self.orc("close")
+        text = journal(self.root)
+        for expected in ("10:05  plan  waves 1, slices 1, parallel 1",
+                         "10:05  agent-start  b1 t1 sonnet card 1/3",
+                         "10:05  agent-done  b1 t1 tokens 4000",
+                         "10:05  round  t1 fail on sonnet (1)",
+                         "10:05  escalate  t1 sonnet -> opus",
+                         "10:05  round  t1 pass on opus",
+                         "10:05  decide  D1",
+                         "10:05  agent-retire  b1 after 1 card(s)",
+                         "10:05  close  "):
+            self.assertIn(expected, text)
+        self.assertNotIn("secret", text)
+        self.assertNotIn(str(card), text)
+        for line in self.entries():
+            self.assertRegex(line, r"^\d\d:\d\d  [a-z-]+  ")
+            self.assertLessEqual(len(line.split("  ", 2)[2]), 100)
+
+    def test_agent_done_without_tokens_journals_unknown(self):
+        self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "done", "b1")
+        self.assertIn("agent-done  b1 t1 tokens unknown", journal(self.root))
+
+
+class StatusTests(OrcCase):
+    def setUp(self):
+        super().setUp()
+        self.set_now(datetime.datetime(2026, 1, 1, 10, 0))
+        self.tasks([{"id": "a", "title": "parser", "touch": ["src/a/**"]},
+                    {"id": "b", "title": "docs", "touch": ["docs/b/**"]},
+                    {"id": "c", "title": "late", "touch": ["src/c/**"], "depends": ["a"]}])
+        self.plan()
+
+    def status(self, *extra):
+        code, out = self.orc("status", *extra)
+        self.assertEqual(code, 0, out)
+        return out.splitlines()
+
+    def test_goal_and_board(self):
+        code, out = self.orc("goal", "ship the parser by Friday")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.orc("goal", "two\nlines")[0], 2)
+        self.orc("card", "a")
+        path = self.root / ".orc" / "cards" / "a.md"
+        path.write_text(path.read_text().replace(
+            "- TODO: sections only (path#Heading or path:10-40); what is already ruled out", "- README.md#Top"))
+        self.orc("agent", "start", "b1", "--card", "a", "--model", "sonnet")
+        self.orc("round", "a", "fail")
+        lines = self.status()
+        self.assertLessEqual(len(lines), 12)
+        text = "\n".join(lines)
+        self.assertEqual(lines[0], "goal: ship the parser by Friday")
+        self.assertIn("wave 1 of 2", text)
+        self.assertRegex(text, r"slices: .*running 1 \(S\d\)")
+        self.assertRegex(text, r"todo 2")
+        self.assertIn("agents running: b1 sonnet 1/3", text)
+        self.assertIn("open rounds: 1 (a)", text)
+        self.assertIn("for the owner: 0 decision(s), 0 blocked spawn(s)", text)
+        self.assertIn("away mode: off", text)
+        self.assertIn("disk: 50.0 GB free", text)
+
+    def test_board_without_goal_says_how_to_set_it(self):
+        lines = self.status()
+        self.assertTrue(lines[0].startswith("goal: not set"), lines[0])
+
+    def test_since_adds_journal_lines_capped_at_20(self):
+        for minute in range(30):
+            self.set_now(datetime.datetime(2026, 1, 1, 10, minute))
+            self.orc("note", "n{}".format(minute))
+        self.set_now(datetime.datetime(2026, 1, 1, 10, 30))
+        lines = self.status("--since", "10:27")
+        self.assertIn("10:27  note  n27", lines)
+        self.assertIn("10:29  note  n29", lines)
+        self.assertNotIn("10:26  note  n26", lines)
+        lines = self.status("--since", "5")
+        self.assertIn("10:25  note  n25", lines)
+        self.assertNotIn("10:24  note  n24", lines)
+        lines = self.status("--since", "10:00")
+        # 31 lines since 10:00: the plan line and 30 notes.
+        entries = [line for line in lines if line[:2].isdigit() and line[2] == ":"]
+        self.assertEqual(len(entries), 20)
+        self.assertEqual(lines[-1], "... 11 more in .orc/journal.md")
+
+    def test_since_rejects_bad_value(self):
+        self.assertEqual(self.orc("status", "--since", "noon")[0], 2)
+
+
+class SayCheckTests(OrcCase):
+    def say(self, text):
+        saved = sys.stdin
+        sys.stdin = io.StringIO(text)
+        try:
+            return self.orc("say-check")
+        finally:
+            sys.stdin = saved
+
+    def test_short_plain_reply_passes(self):
+        code, out = self.say("Merged S1; 129 tests pass.\nOpen: S2 review.\nDecision: none.\n")
+        self.assertEqual(code, 0, out)
+
+    def test_each_rule_fails_with_one_reason(self):
+        cases = {
+            "\n".join("line {}".format(n) for n in range(6)): "6 non-empty lines > 5",
+            "x" * 601: "601 characters > 600",
+            "Result: done\n| a | b |\n": "table row",
+            "Sure, merged S1.": "banned opener: Sure",
+            "Let me check the tests.": "banned opener: Let me",
+            "I\u2019ll merge it now.": "banned opener: I'll",
+            "First, the tests pass.": "banned opener: First,",
+            "Merged S1.\nHope this helps!": "banned closer: hope this helps",
+            "Merged S1. Let me know if anything else is needed.": "banned closer: let me know",
+        }
+        for text, reason in cases.items():
+            code, out = self.say(text)
+            self.assertEqual(code, 1, (text, out))
+            self.assertEqual(out.strip(), "say-check: FAIL: " + reason, text)
+
+    def test_rules_file_and_code_agree(self):
+        rules = (SKILL / "OUTPUT_RULES.md").read_text()
+        self.assertEqual(orc.SAY_MAX_LINES, 5)
+        self.assertIn("Five lines at most", rules)
+        opener_rule = next(line for line in rules.splitlines() if line.startswith("1. "))
+        import re
+        for quoted in re.findall(r'"([^"]+)"', opener_rule):
+            self.assertTrue(any(quoted.startswith(opener) for opener in orc.SAY_OPENERS), quoted)
+        closer_rule = next(line for line in rules.splitlines() if line.startswith("6. "))
+        for quoted in re.findall(r'"([^"]+)"', closer_rule):
+            self.assertIn(quoted, orc.SAY_CLOSERS)
+        self.assertIn("no tables", rules)
 
 
 class SchemaTests(unittest.TestCase):
