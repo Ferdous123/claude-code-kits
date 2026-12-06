@@ -25,6 +25,9 @@ SOURCES = {
 }
 HOOK_MATCHER = "Agent|Task"
 HOOK_MARK = "hook-spawn"
+# Seconds Claude Code waits for the hook: longer than the owner's 10-minute dialog, so the hook is not
+# killed while the dialog is open.
+HOOK_TIMEOUT_S = 660
 
 
 def claude_dir(project):
@@ -48,13 +51,16 @@ def merge_hook(settings, command):
     for entry in entries:
         for hook in entry.get("hooks", []):
             if is_our_hook(hook):
-                if hook.get("command") == command and entry.get("matcher") == HOOK_MATCHER:
+                if hook.get("command") == command and entry.get("matcher") == HOOK_MATCHER \
+                        and hook.get("timeout") == HOOK_TIMEOUT_S:
                     return "already present"
                 hook["command"] = command
                 hook["type"] = "command"
+                hook["timeout"] = HOOK_TIMEOUT_S
                 entry["matcher"] = HOOK_MATCHER
                 return "updated"
-    entries.append({"matcher": HOOK_MATCHER, "hooks": [{"type": "command", "command": command}]})
+    entries.append({"matcher": HOOK_MATCHER, "hooks": [
+        {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}]})
     return "added"
 
 
@@ -107,7 +113,7 @@ def main(argv=None):
         if not args.dry_run and result != "already present":
             write_json_atomic(settings_path, settings)
     else:
-        print("hook not installed (add --hook to block spawns without a linted card)")
+        print("hook not installed (add --hook to ask the owner about spawns that break the card rules)")
     if not args.dry_run:
         print("installed; run `python3 {} doctor` in a project".format((dest / "orc.py").as_posix()))
     return 0

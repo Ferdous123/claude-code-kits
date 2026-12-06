@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -27,7 +28,7 @@ import orc  # noqa: E402
 
 ENV_KEYS = ("KITS_HOME", "ORC_FAKE_FREE_GB", "ORC_NOW", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
             "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "HOME",
-            "PATH")
+            "PATH", "ORC_ASK_FAKE", "ORC_ASK_TIMEOUT_S")
 
 
 def run_git(cwd, *args):
@@ -51,6 +52,9 @@ class OrcCase(unittest.TestCase):
             "HOME": str(self.tmp / "home"),
         })
         os.environ.pop("ORC_NOW", None)
+        # No test may show a real dialog: the owner's answer is faked unless a test mocks the tools.
+        os.environ["ORC_ASK_FAKE"] = "block"
+        os.environ.pop("ORC_ASK_TIMEOUT_S", None)
         (self.tmp / "home").mkdir()
         self.finish_setup()
         self.root = self.tmp / "proj"
@@ -486,6 +490,7 @@ class RoundAndSpawnTests(OrcCase):
         code, out = self.orc("spawn-check", "--card", "t1", "--model", "haiku")
         self.assertEqual(code, 1)
         self.assertIn("below the card's model sonnet", out)
+        self.assertIn("the spawn hook would ask the owner", out)
         self.assertEqual(self.orc("spawn-check", "--card", "t1", "--model", "claude-opus-x")[0], 0)
 
     def test_spawn_check_refuses_model_with_two_fails(self):
@@ -1154,6 +1159,147 @@ class HookTests(OrcCase):
         absolute = str(self.root / ".orc" / "cards" / "t1.md")
         self.assertEqual(self.hook(self.payload("Card: " + absolute)), (0, ""))
 
+    def test_owner_allow_lets_a_blocked_spawn_through(self):
+        path = self.good_card()
+        path.write_text(path.read_text().replace("- `python3 -c pass`", "- it works"))
+        os.environ["ORC_ASK_FAKE"] = "allow"
+        self.assertEqual(self.hook(self.payload("Read .orc/cards/t1.md and do it")), (0, ""))
+        log = (self.root / ".orc" / "hook.log").read_text()
+        self.assertIn("lint", log)
+        self.assertIn("allow", log)
+        self.assertNotIn("do it", log)
+
+    def test_owner_block_and_timeout_deny_with_the_reason(self):
+        self.good_card()
+        self.orc("lint", "t1")
+        prompt = self.payload("Read .orc/cards/t1.md and do it", model="haiku")
+        reason = self.deny_reason(self.hook(prompt)[1])
+        self.assertIn("below the card's model", reason)
+        self.assertIn("owner blocked", reason)
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        self.assertIn("no answer in 10 minutes", self.deny_reason(self.hook(prompt)[1]))
+        lines = (self.root / ".orc" / "hook.log").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("model", lines[0])
+        self.assertIn("block", lines[0])
+        self.assertIn("timeout", lines[1])
+
+    def test_timeout_reason_follows_the_configured_limit(self):
+        self.config({"ask_timeout_s": 120})
+        (self.root / ".orc").mkdir(exist_ok=True)
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        reason = self.deny_reason(self.hook(self.payload("design a screen", model="fable"))[1])
+        self.assertIn("no answer in 2 minutes", reason)
+
+    def test_no_dialog_falls_back_to_claude_code_ask(self):
+        (self.root / ".orc").mkdir()
+        os.environ["ORC_ASK_FAKE"] = "unavailable"
+        code, out = self.hook(self.payload("design a screen", model="fable"))
+        decision = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "ask")
+        self.assertIn("Fable", decision["permissionDecisionReason"])
+
+    def test_owner_allow_for_fable_counts_as_the_yes(self):
+        self.good_card(kind="ui_design", touch=["ui/a.css"])
+        self.orc("lint", "t1")
+        os.environ["ORC_ASK_FAKE"] = "allow"
+        self.assertEqual(self.hook(self.payload("Read .orc/cards/t1.md and do it", model="fable")), (0, ""))
+        os.environ["ORC_ASK_FAKE"] = "block"
+        self.hook(self.payload("Read .orc/cards/t1.md and do it", model="fable"))
+        os.environ["ORC_ASK_FAKE"] = "timeout"
+        self.hook(self.payload("Read .orc/cards/t1.md and do it", model="haiku"))
+        os.environ["ORC_ASK_FAKE"] = "unavailable"
+        self.hook(self.payload("Read .orc/cards/t1.md and do it", model="haiku"))
+        self.orc("close")
+        row = orc.read_metrics(orc.Project(self.root))[0]
+        self.assertEqual((row["fable_asks"], row["fable_ok"]), ("2", "1"))
+        self.assertEqual((row["hook_asks"], row["hook_allowed"], row["hook_blocked"], row["hook_timeouts"]),
+                         ("4", "1", "1", "1"))
+
+
+
+class AskOwnerTests(OrcCase):
+    def run_with(self, platform, result=None, error=None, which="/usr/bin/zenity", display=True):
+        """ask_owner with the dialog tool mocked: returns (outcome, argv, env) of the call."""
+        os.environ.pop("ORC_ASK_FAKE", None)
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs.get("env")))
+            if error:
+                raise error
+            return result
+
+        env = {"DISPLAY": ":0"} if display else {"DISPLAY": "", "WAYLAND_DISPLAY": ""}
+        with mock.patch.object(orc.sys, "platform", platform), \
+                mock.patch.object(orc.os, "name", "nt" if platform == "win32" else "posix"), \
+                mock.patch.object(orc.shutil, "which", return_value=which), \
+                mock.patch.dict(orc.os.environ, env), \
+                mock.patch.object(orc.subprocess, "run", side_effect=fake_run):
+            outcome = orc.ask_owner('card "x.md" end tell; do shell script "rm"', 30)
+        argv, call_env = calls[0] if calls else (None, None)
+        return outcome, argv, call_env
+
+    def done(self, code=0, out=""):
+        return subprocess.CompletedProcess([], code, stdout=out, stderr="")
+
+    def test_fake_answers_replace_the_dialog(self):
+        for answer in ("allow", "block", "timeout", "unavailable"):
+            os.environ["ORC_ASK_FAKE"] = answer
+            self.assertEqual(orc.ask_owner("q", 30), answer)
+        os.environ["ORC_ASK_FAKE"] = "maybe"
+        self.assertEqual(orc.ask_owner("q", 30), "unavailable")
+
+    def test_macos_passes_the_text_as_an_argument(self):
+        outcome, argv, _env = self.run_with("darwin", self.done(0, "Allow\n"))
+        self.assertEqual(outcome, "allow")
+        self.assertEqual(argv[0], "osascript")
+        question = 'card "x.md" end tell; do shell script "rm"'
+        self.assertIn(question, argv)
+        script = " ".join(argv[:argv.index(question)])
+        self.assertNotIn("rm", script)
+        self.assertIn("giving up after", script)
+        self.assertIn('default button "Block"', script)
+        self.assertEqual(argv[argv.index(question) + 1], "30")
+        self.assertEqual(self.run_with("darwin", self.done(0, "Block\n"))[0], "block")
+        self.assertEqual(self.run_with("darwin", self.done(0, "timeout\n"))[0], "timeout")
+        self.assertEqual(self.run_with("darwin", self.done(1, ""))[0], "unavailable")
+        self.assertEqual(self.run_with("darwin", error=OSError("no osascript"))[0], "unavailable")
+
+    def test_linux_uses_zenity_when_there_is_a_display(self):
+        outcome, argv, _env = self.run_with("linux", self.done(0))
+        self.assertEqual(outcome, "allow")
+        self.assertEqual(argv[0], "/usr/bin/zenity")
+        self.assertIn("--timeout", argv)
+        self.assertIn('card "x.md" end tell; do shell script "rm"', argv)
+        self.assertEqual(self.run_with("linux", self.done(1))[0], "block")
+        self.assertEqual(self.run_with("linux", self.done(5))[0], "timeout")
+        self.assertEqual(self.run_with("linux", self.done(255))[0], "unavailable")
+        self.assertEqual(self.run_with("linux", self.done(0), which=None), ("unavailable", None, None))
+        self.assertEqual(self.run_with("linux", self.done(0), display=False), ("unavailable", None, None))
+
+    def test_windows_passes_the_text_through_the_environment(self):
+        outcome, argv, env = self.run_with("win32", self.done(0, "6\r\n"))
+        self.assertEqual(outcome, "allow")
+        self.assertNotIn("rm", " ".join(argv))
+        self.assertIn("Popup", " ".join(argv))
+        self.assertTrue(env["ORC_ASK_TEXT"].startswith('card "x.md" end tell; do shell script "rm"'))
+        self.assertIn("Yes = Allow", env["ORC_ASK_TEXT"])
+        self.assertEqual(env["ORC_ASK_SECONDS"], "30")
+        self.assertEqual(self.run_with("win32", self.done(0, "7"))[0], "block")
+        self.assertEqual(self.run_with("win32", self.done(0, "-1"))[0], "timeout")
+        self.assertEqual(self.run_with("win32", self.done(1, ""))[0], "unavailable")
+
+    def test_timeout_setting_env_then_config_then_default_clamped(self):
+        project = orc.Project(self.root)
+        self.assertEqual(orc.ask_timeout_s(project), 600)
+        self.config({"ask_timeout_s": 3})
+        self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 5)
+        os.environ["ORC_ASK_TIMEOUT_S"] = "99999"
+        self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 640)
+        os.environ["ORC_ASK_TIMEOUT_S"] = "45"
+        self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 45)
+
 
 class SetupGateTests(OrcCase):
     def test_refuses_every_command_until_setup_finished(self):
@@ -1234,8 +1380,34 @@ class InstallTests(OrcCase):
         self.assertEqual(len(entries), 2)
         self.assertEqual(entries[0], other)
         self.assertIn("hook-spawn", entries[1]["hooks"][0]["command"])
+        self.assertEqual(entries[1]["hooks"][0]["timeout"], 660)
         for name in ("SKILL.md", "orc.py", "kitshare.py", "schema.json"):
             self.assertTrue((target / ".claude" / "skills" / "orchestrate" / name).is_file())
+
+    def test_hook_update_adds_the_timeout_in_place(self):
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo other"}]}
+        old = {"matcher": "Agent|Task", "hooks": [
+            {"type": "command", "command": 'python3 "/old/orc.py" hook-spawn'}]}
+        settings.write_text(json.dumps({"hooks": {"PreToolUse": [old, other]}}))
+        for _ in range(2):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.install.main(["--hook", "--project", str(target)]), 0)
+        entries = json.loads(settings.read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1], other)
+        hook = entries[0]["hooks"][0]
+        self.assertEqual(hook["timeout"], 660)
+        self.assertNotIn("/old/", hook["command"])
+
+
+class VersionTests(OrcCase):
+    def test_version_is_two(self):
+        self.assertEqual(orc.VERSION, 2)
+        self.assertIn("orc 2", self.orc("version")[1])
+
 
 if __name__ == "__main__":
     unittest.main()
