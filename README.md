@@ -64,14 +64,25 @@ Details are in [docs/SPEC.md](docs/SPEC.md); file formats are in `skill/handoff/
 | `tune` | Proposes changes from the last metrics rows; `--apply` applies the read-map ones and logs each. |
 | `learned` | Prints the active learned rows of the project and user files. |
 | `init` | Creates what a first handoff needs, never overwriting. |
+| `migrate` | Writes `"format": 5` into `hk.json` and lists what to edit in a version 4 handoff. |
 | `doctor` | One read-only screen: version, installed copy, hooks, sharing, metrics, learned rows. |
 | `version` | Prints the tool version and a short hash of `hk.py`. |
 | `hook-read` | Hook for `PreToolUse` on `Read|Grep|Glob`: tracks reading against a budget. |
 | `hook-anchor` | Hook for `SessionStart` after compaction: re-prints the anchor and the next step. |
 
+### What the checker cannot catch
+
+- A false fact written in prose.
+- A contradiction between two free-text lines (an Exists status against a State line).
+- A claim about another repository that goes stale after the handoff.
+- A Blocks cell that names an existing but wrong Next row.
+
+These are measured instead: the next session runs `hk miss <tag>` when one of them costs it, and `hk record` counts
+the misses per tag.
+
 ### Tests
 
-From the repository root (about 7 minutes on macOS):
+From the repository root (about 10 minutes on macOS):
 
     python3 -m unittest discover -s tests
 
@@ -81,8 +92,10 @@ Python 3.8 or newer (standard library only) and git.
 
 ### Status
 
-- Version 5. On macOS with Python 3.15: the 188 tests in `tests/test_hk.py`, 65 in `tests/test_hk_v5.py` and 50 in
-  `tests/test_kitshare.py` pass (`python3 -m unittest discover -s tests`, about 7 minutes).
+- Version 5. On macOS with Python 3.15: the 188 tests in `tests/test_hk.py`, 93 in `tests/test_hk_v5.py` and 70 in
+  `tests/test_kitshare.py` pass (`python3 -m unittest discover -s tests`, about 10 minutes).
+- Fix 2 (a replay of 9 real handoffs): each finding is a test that failed before its fix. The fixes have not yet been
+  run on a real project's next handoff.
 - The version 5 checker changes come from an independent audit of 14 real handoffs; each of its mutation cases is a
   test that failed on version 4 and passes now. They have not yet been run on a real project's next handoff.
 - Not run here: sending rows to GitHub (tests use a failing fake `gh`), a real automatic update, Windows, and the hooks

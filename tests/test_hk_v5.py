@@ -231,6 +231,7 @@ class TestCheckerHoles(V5Case):
 
     def test_b8_pass_row_command_must_match_checks_full(self):
         """B8: the pass row behind check:pass must have run the configured full command."""
+        self.drop_check_evidence()  # fix 2: C9 applies the same proof test; keep this a C5-only case
         self.p.write("hk.json", json.dumps({"checks": {"full": "./check.sh"},
                                             "doc_paths": ["docs/", "hk.json"]}))
         self.p.commit_push("config")
@@ -244,6 +245,7 @@ class TestCheckerHoles(V5Case):
         ledger = self.p.read("docs/CHECKS.tsv")
         good = [l for l in ledger.split("\n") if "\tfull\t" in l][0]
         self.p.write("docs/CHECKS.tsv", ledger.replace(good, "\t".join(fields)))
+        self.drop_check_evidence()  # fix 2: C9 applies the same proof test; keep this a C5-only case
         self.p.commit_push("hand row")
         out = self.assertFails("C5")
         self.assertIn("log", out)
@@ -961,6 +963,212 @@ class TestReplayFixes(V5Case):
         self.assertNotIn("first-step", out)
         self.assertFalse(os.path.exists(fresh.path("docs/briefs/first-step.md")))
         self.assertNotIn("first-step.md", fresh.read("docs/HANDOFF.md"))
+
+    def hand_row(self, commit, machine="otherbox"):
+        """Append a hand-written full pass row for a commit that reuses the real row's log hash."""
+        ledger = self.p.read("docs/CHECKS.tsv")
+        good = [l for l in ledger.split("\n") if "\tfull\t" in l][0].split("\t")
+        fields = [hk.now_utc(), machine, commit, "0", "full", "0", "1.0", good[7], good[8]]
+        fields.append(hk.row_sha_of(fields))
+        self.p.write("docs/CHECKS.tsv", ledger + "\t".join(fields) + "\n")
+
+    def test_fix5_hand_written_row_fails_main_line_and_exists_evidence(self):
+        """5: a hand-written pass row (any machine name) whose log does not name the commit is no proof."""
+        self.p.write("src/app.py", "print(2)\n")
+        self.p.commit_push("code change, tests never run")
+        commit = self.p.head()
+        self.hand_row(commit)
+        self.p.replace("docs/HANDOFF.md", "Main: main @ %s" % self.p.s1, "Main: main @ %s" % commit[:7])
+        self.p.replace("docs/HANDOFF.md", "`check:%s`" % self.p.s1, "`check:%s`" % commit[:7])
+        self.p.commit_push("hand-written row")
+        code, out = self.p.check()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(set(re.findall(r"^FAIL (C\d+) ", out, re.M)), set(["C5", "C9"]), out)
+
+    def test_fix5_hand_written_row_fails_parked_verified(self):
+        """5: the same log test applies to a Parked Verified pass claim."""
+        self.hand_row(self.parked_tip())
+        self.p.replace("docs/HANDOFF.md", "| unit | e2e |", "| full pass | e2e |")
+        self.p.commit_push("parked claim on a hand row")
+        out = self.assertFails("C10")
+        self.assertIn("log", out)
+
+    def test_fix6_row_1_brief_merged_then_deleted_fails_and_quiz_says_merged(self):
+        """6: a row-1 brief branch merged and then deleted (remote and local) still fails C6,
+        and the quiz's truth for that branch is 'merged'."""
+        self.p.git("checkout", "-q", "-b", "task-1")
+        self.p.write("docs/task.txt", "x\n")
+        self.p.commit("task work")
+        self.p.git("push", "-q", "origin", "task-1")
+        self.p.git("checkout", "-q", "main")
+        self.p.git("merge", "-q", "--no-edit", "--no-ff", "task-1")
+        self.p.push()
+        self.p.git("push", "-q", "origin", "--delete", "task-1")
+        self.p.git("branch", "-q", "-D", "task-1")
+        self.p.git("fetch", "-q", "--prune", "origin")
+        out = self.assertFails("C6")
+        self.assertIn("task-1", out)
+        key = self.hk_ok("key", "--seed", "1")
+        self.assertRegex(key, r"(?m)^\d+\. merged$")
+
+    def test_fix6_row_1_brief_branch_gone_from_the_remote_fails(self):
+        """6: a pushed row-1 brief branch that is gone from the remote (local branch still tracks it) fails C6."""
+        self.p.git("branch", "-q", "task-1")
+        self.p.git("push", "-q", "-u", "origin", "task-1")
+        self.p.git("push", "-q", "origin", "--delete", "task-1")
+        out = self.assertFails("C6")
+        self.assertIn("gone", out)
+
+    def test_fix7a_negated_live_needs_no_deploy_row_and_shipped_does(self):
+        """7a: 'not run live' is not a deploy claim; 'shipped' is one."""
+        self.p.replace("docs/HANDOFF.md", "| core | verified |", "| core | tested; not run live, never deployed |")
+        self.p.commit_push("negated live")
+        self.assertOk()
+        self.p.replace("docs/HANDOFF.md", "| core | tested; not run live, never deployed |", "| core | shipped |")
+        self.p.commit_push("shipped")
+        out = self.assertFails("C9")
+        self.assertIn("deploy", out)
+
+    def test_fix7b_finding_file_may_be_a_glob_or_name_a_branch(self):
+        """7b: Findings.File may be a glob matched against the tree, or 'path (branch)' read on that branch."""
+        self.cite("| Sev | Finding | File |\n|---|---|---|", "| Low | ui nit | `src/*.py` |\n"
+                  "| Low | feature nit | feat.txt (feature-x) |")
+        self.p.commit_push("glob and branch findings")
+        self.assertOk()
+        self.p.replace("docs/HANDOFF.md", "`src/*.py`", "`nowhere/**`")
+        self.p.commit_push("glob that matches nothing")
+        self.assertFails("C16")
+
+    def test_fix7c_blocks_accepts_ranges_and_lists(self):
+        """7c: Blocks 'Next rows 1-2' and 'Next rows 1, 2' name rows 1 and 2."""
+        self.cite(ROW1, "| 2 | Later | - | middle | later |")
+        self.add_question("| 1 | Which DB? | Next rows 1-2 |")
+        self.add_question("| 2 | Which font? | Next rows 1, 2 |")
+        self.p.commit_push("ranges")
+        self.assertOk()
+        self.add_question("| 3 | Which colour? | Next rows 2-3 |")
+        self.p.commit_push("range past the end")
+        out = self.assertFails("C16")
+        self.assertIn("row 3", out)
+
+    def test_fix7d_permanent_branches_are_exempt_from_the_unlisted_branch_check(self):
+        """7d: hk.json permanent_branches exempts a long-lived data branch; the FAIL hint names the setting."""
+        self.p.git("checkout", "-q", "-b", "data")
+        self.p.write("d.txt", "d\n")
+        self.p.commit("data")
+        self.p.git("push", "-q", "origin", "data")
+        self.p.git("checkout", "-q", "main")
+        out = self.assertFails("C10")
+        self.assertIn("permanent_branches", out)
+        self.p.write("hk.json", json.dumps({"permanent_branches": ["dat*"], "doc_paths": ["docs/", "hk.json"]}))
+        self.p.commit_push("data branch is permanent")
+        self.assertOk()
+
+    def test_fix8_grade_needs_a_stored_quiz_that_matches(self):
+        """8: no stored quiz, or a quiz for another handoff text, means no grade; a hand-written grade is refused."""
+        answers = self.answers_file(TestQuiz.true_answers(self, 7))
+        code, _, err = self.p.hk("grade", answers, "--seed", "7")
+        self.assertEqual(code, 2, err)
+        self.assertIn("hk quiz", err)
+        self.hk_ok("quiz", "--seed", "7")
+        self.p.replace("docs/HANDOFF.md", "Mac only.", "Mac and PC.")
+        code, _, err = self.p.hk("grade", answers, "--seed", "7")
+        self.assertEqual(code, 2, err)
+        text = self.p.read("docs/HANDOFF.md")
+        self.p.write(".hk/grade.json", json.dumps({"right": 9, "asked": 9, "seed": 3,
+                                                    "handoff_sha": hk.sha12(text)}))
+        code, _, err = self.p.hk("record", "--coldstart", "9/9")
+        self.assertEqual(code, 2, err)
+
+    def test_fix8_key_shown_makes_the_grade_self_and_record_refuses_it(self):
+        """8: after hk key --seed N, that quiz's grade is 'self' and record --coldstart refuses it."""
+        self.hk_ok("quiz", "--seed", "7")
+        key = self.hk_ok("key", "--seed", "7")
+        out = self.hk_ok("grade", self.answers_file(key), "--seed", "7")
+        self.assertIn("self", out)
+        code, _, err = self.p.hk("record", "--coldstart", "8/8")
+        self.assertEqual(code, 2, err)
+        self.assertIn("key", err)
+
+    def test_fix9_reworded_step_1_with_the_same_brief_still_warns(self):
+        """9: Next row 1 with the same Brief (or Done-when) across 3 handoffs warns even if the Step was reworded."""
+        self.archive_current("2026-11-01.md")
+        self.p.replace("docs/HANDOFF.md", "| 1 | Build the thing |", "| 1 | Build the thing, part 1b |")
+        self.archive_current("2026-11-02.md")
+        self.p.replace("docs/HANDOFF.md", "| 1 | Build the thing, part 1b |", "| 1 | Finish building it |")
+        self.p.commit_push("reworded step 1 three times")
+        out = self.assertOk()
+        self.assertIn("WARN stale step 1", out)
+
+    def test_fix10_first_fails_agrees_with_check_runs(self):
+        """10: a run that first_fails leaves out as left over is not counted in check_runs either."""
+        self.hk_ok("record")
+        self.p.commit_push("metrics row")
+        self.p.check()
+        self.hk_ok("record")
+        row = self.metrics_rows()[-1]
+        self.assertEqual((row["first_fails"], row["last_verdict"], row["check_runs"]), ("unrun", "unrun", "0"))
+
+    def test_fix10_c16_and_c18_can_be_not_run(self):
+        """10: no floors: C16 with neither table and C18 with an unreadable recorded commit are NOT RUN."""
+        self.write_metrics([{"commit": "f" * 40}])
+        text = self.p.read("docs/HANDOFF.md")
+        text = re.sub(r"## Questions\n.*?\n\n", "", text, flags=re.S)
+        text = re.sub(r"## Findings\n.*?\n\n", "", text, flags=re.S)
+        self.p.write("docs/HANDOFF.md", text)
+        self.p.commit_push("no questions, no findings, stale metrics commit")
+        code, out = self.p.check()
+        self.assertIn("FAIL C16 NOT RUN", out)
+        self.assertIn("FAIL C18 NOT RUN", out)
+
+    def test_fix10_bare_token_formats_fail_c14(self):
+        """10: bare tokens (ghp_, github_pat_, sk-, xoxb-, AWS key ids) fail C14 without a 'token=' prefix."""
+        for token in ("ghp_" + "a1B2" * 9, "github_pat_" + "a1B2c3" * 6, "sk-" + "a1B2c3d4" * 4,
+                      "xoxb-" + "1234567890-abcdefABCDEF", "AKIA" + "ABCDEFGHIJ234567"):
+            self.p.write("docs/HANDOFF.md", self.p.read("docs/HANDOFF.md").replace(
+                "Mac only.", "Mac only, uses %s." % token))
+            self.p.commit_push("token")
+            self.assertFails("C14")
+            self.p.replace("docs/HANDOFF.md", "Mac only, uses %s." % token, "Mac only.")
+        self.p.replace("docs/HANDOFF.md", "Mac only.", "Mac only (ops@example.com).")
+        self.p.commit_push("email on the Machines line")
+        self.assertFails("C14")
+
+    def test_fix11_without_format_5_format_rules_warn_and_truth_still_fails(self):
+        """11: with no "format": 5 in hk.json the new format-only rules WARN (run hk migrate); truth checks fail."""
+        self.p.write("hk.json", json.dumps({"doc_paths": ["docs/", "hk.json"]}))
+        self.p.replace("docs/HANDOFF.md", ROW1, ROW1.replace("smallest", "lead"))
+        self.cite(ROW1.replace("smallest", "lead"), "| 2 | Later | | middle | later |")
+        self.add_question("| 1 | Which DB? | when the owner answers |")
+        self.p.commit_push("v4 handoff")
+        out = self.assertOk()
+        warns = [l for l in out.split("\n") if l.startswith("WARN ") and l.endswith("run hk migrate")]
+        self.assertEqual(len(warns), 3, out)
+        self.p.replace("docs/HANDOFF.md", "Main: main @ %s" % self.p.s1, "Main: main @ 1234567")
+        self.p.commit_push("false main line")
+        self.assertFails("C5")
+        self.p.replace("docs/HANDOFF.md", "Main: main @ 1234567", "Main: main @ %s" % self.p.s1)
+        out = self.hk_ok("migrate")
+        self.assertEqual(json.loads(self.p.read("hk.json"))["format"], 5)
+        self.assertIn("Next row 1 Model 'lead'", out)
+        self.assertIn("Next row 2", out)
+        self.assertIn("question 1", out)
+        self.p.commit_push("migrated")
+        code, out = self.p.check()
+        self.assertEqual(set(re.findall(r"^FAIL (C\d+) ", out, re.M)), set(["C6", "C16"]), out)
+
+    def test_fix11_init_writes_format_5_and_old_rows_show_unknown(self):
+        """11: hk init writes "format": 5; v4-width metrics rows read first_fails 'unknown' (tune, doctor)."""
+        fresh = TestInit.fresh_project(self)
+        fresh.hk("init")
+        self.assertEqual(json.loads(fresh.read("hk.json"))["format"], 5)
+        header = "\t".join(hk.METRICS_COLUMNS[:12])
+        old = "\t".join(["2026-01-01T00:00:00Z", "m", "c", "1000", "500", "-", "-", "-", "0", "0", "-", "-"])
+        self.p.write("docs/HK_METRICS.tsv", header + "\n" + (old + "\n") * 3)
+        rows = hk.metrics_rows(*hk.setup(self.p.work))
+        self.assertEqual([r["first_fails"] for r in rows], ["unknown"] * 3)
+        self.assertIn("last first_fails: unknown", self.hk_ok("doctor"))
+
 
 if __name__ == "__main__":
     unittest.main()

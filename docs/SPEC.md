@@ -285,7 +285,7 @@ Changed or new:
 |---|---|
 | C1 | a registered worktree folder is missing (git errors are failures, never "0 changes") |
 | C2 | any local branch, or a detached worktree HEAD, holds commits that no remote branch holds |
-| C5 | the pass row behind `check:pass` ran a different command than `checks.full`, or (made on this machine) has no log file with its hash |
+| C5 | the pass row behind `check:pass` ran a different command than `checks.full`, or has no log file here that names its commit (section 12) |
 | C6 | rows are not numbered 1..n; Model is not a tier or a model name; from row 2 the Brief is empty (write `-`) or does not parse; row 1's brief branch is already merged |
 | C8 | (boot growth guard) the over-budget message names the largest Read-first part; a Read-first ref cites a whole file over 8000 chars without `#Section` or `@tail:N` |
 | C9 | plain-sha evidence did not touch the row's Paths; Paths empty; status live/deployed without a deploy-label ledger row for the evidence commit; the Exists table is empty |
@@ -351,3 +351,48 @@ uninstalling stops it. Updates install automatically and are signature-checked (
 to `~/.claude/skills/handoff/` or `<dir>/.claude/skills/handoff/`, only what differs, prints what changed, then
 prints the line telling the user to run `kitshare.py setup`.
 
+## 12. Version 5, fix 2 (from a replay on real projects)
+
+Why: replaying 9 real handoffs found the checker caught 8 of 13 audit faults, left 2 holes open, raised 4 kinds of
+false alarm, and `hk tune --apply` emptied a project's Read-when table.
+
+- **Tune.** A T2 drop is applied only when each of the last 6 metrics rows has `hooks=yes` and a numeric
+  `fetched_count` (new column) equal to its `fetched` list; otherwise it stays a printed proposal. A Read-tool read of a
+  Read-when file seen by the hook counts as fetching that ref. T1 adds only tracked, not ignored files outside `.hk/`
+  whose names do not look like environment or secret files. `hk tune --apply` applies nothing while the handoff the last
+  metrics row recorded is not in the archive folder; SKILL section 5 archives first, then tunes the new handoff.
+- **hk init.** `hk.json` gets `"format": 5`. A project that already has briefs gets no sample brief (row 1 asks for one
+  with a TODO). C4 never takes a TODO Anchor value as its baseline. New C19 fails on any `TODO` in the handoff. While the
+  handoff is the untouched skeleton, C9 and C13 with nothing to examine are `WARN … NOT RUN` lines with the fix hint;
+  C18 with no recorded or archived handoff yet (a first handoff) has nothing to compare and is silent.
+- **Ledger proof.** `hk run` writes `hk run: label=… commit=<sha> dirty=…` as the log's first line; the row's
+  `log_sha` hashes the whole log. A pass row is proof only if a log with that hash is in `.hk/logs` here and names the
+  row's commit, whatever machine the row names. C5 (Main line), C9 (`check:<sha>`, label `main_check`; deploy rows with
+  their own label) and C10 (Parked Verified, label `main_check`) use the same test. A row made on another machine is
+  therefore no proof on this one: run the check here.
+- **Row-1 brief branch.** C6 fails when the branch is an ancestor of the tip, is named by a merge commit on the tip
+  (`Merge branch 'x'`, `… from user/x`), or was pushed (the local branch tracks a remote) and is gone from the remote.
+  The quiz's truth for that branch is `merged` in the same cases.
+- **False alarms.** C9 deploy claims are live, deployed, shipped, released and in production, not after not/never/no in
+  the same clause. Findings.File may be a glob (matched against the tree) or `path (branch)` (read on that remote
+  branch). Blocks accepts ranges and lists (`Next rows 3-4`, `Next rows 1, 2`). `hk.json` `permanent_branches` (globs)
+  exempts long-lived branches from C10's unlisted-branch check; the C10 hint names the setting.
+- **Quiz.** `hk quiz` stores the seed, the asked count and the handoff hash in `.hk/quiz.json`. `hk grade` refuses
+  answers for a seed with no stored quiz, or whose asked count or handoff hash differ. `hk key --seed N` (also
+  `--as-written`) marks that quiz "key shown", also for a quiz asked later on the same text; its grade is stored as
+  `self` and `record --coldstart` refuses it, as it refuses a grade matching no stored quiz. This stops accidents and
+  laziness, not a determined cheat: anyone can edit `.hk/`.
+- **Stale step 1.** WARN when Next row 1 keeps the same Step, Brief or Done-when across 3 handoffs.
+- **Counts and scans.** `check_runs` and `check_seconds` count the same runs `first_fails` reads. C16 counts the
+  Questions and Findings tables present plus their rows; C18 counts archived and recorded versions, so both can be
+  NOT RUN. C14 also catches bare `ghp_`, `github_pat_`, `sk-`, `xoxb-`/`xoxa-`/`xoxp-` tokens and AWS key ids.
+- **Migration from v4.** Without `"format": 5`, and with an `hk.json` from before v5 (or no `hk.json` and only v4
+  metrics rows), the v5 format-only rules (Brief in rows 2+, Model a tier, Blocks syntax) are WARN lines ending
+  `run hk migrate`; every truth check still fails. `hk migrate` writes `"format": 5` and prints one `EDIT` line per
+  thing to change in the current handoff. Metrics rows of v4 width read `first_fails` as `unknown`, never clean, in
+  `tune`, `doctor` (`last first_fails`) and the shared row.
+
+**What the checker cannot catch.** A false fact written in prose; a contradiction between two free-text lines (an
+Exists status against a State line); a claim about another repository that goes stale after the handoff; a Blocks cell
+that names an existing but wrong Next row. These are measured, not checked: the next session runs `hk miss <tag>` when
+one of them costs it, and `hk record` counts the misses.

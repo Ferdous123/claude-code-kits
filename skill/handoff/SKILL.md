@@ -12,7 +12,7 @@ First use on a machine: `python3 <this skill's folder>/kitshare.py setup` with t
 
 ## 0. Project rules first
 
-Follow the project's own handoff rules (`START_PROMPT.md`, `CLAUDE.md`, a build plan) where they are stricter than this file. First use in a project, once, with the owner's agreement: `hk init` (creates `hk.json`, the docs files, `START_PROMPT.md` and the `.gitignore` line; never overwrites), put the context rules of section 8 into the fixed start prompt, and add the two hooks from `FORMAT.md` to `.claude/settings.json`. `hk doctor` shows in one screen what is installed and missing.
+Follow the project's own handoff rules (`START_PROMPT.md`, `CLAUDE.md`, a build plan) where they are stricter than this file. First use in a project, once, with the owner's agreement: `hk init` (creates `hk.json`, the docs files, `START_PROMPT.md` and the `.gitignore` line; never overwrites), put the context rules of section 8 into the fixed start prompt, and add the two hooks from `FORMAT.md` to `.claude/settings.json`. A project whose handoff was written by version 4 runs `hk migrate` once and makes the edits it lists. `hk doctor` shows in one screen what is installed and missing.
 
 Sharing is described in `FORMAT.md` (section Sharing); `hk` exits 3 with the setup command until it is done.
 

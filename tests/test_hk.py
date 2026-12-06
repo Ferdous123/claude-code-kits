@@ -504,6 +504,7 @@ class TestFaultInjection(ProjectCase):
     def test_c12_hk_not_ignored(self):
         """Removing .hk/ from .gitignore fails C12."""
         shutil.rmtree(self.p.path(".hk"))
+        self.drop_check_evidence()  # v5 fix 2: check:<sha> evidence needs the log just removed
         self.p.write(".gitignore", "")
         self.p.commit_push("unignore")
         self.point_state_at_head()
@@ -1733,6 +1734,7 @@ class TestRound3(HookCase):
     def test_r13_check_ignore_must_succeed(self):
         """13: .hk/ in the text of .gitignore is not enough if a later rule un-ignores it."""
         shutil.rmtree(self.p.path(".hk"))
+        self.drop_check_evidence()  # v5 fix 2: check:<sha> evidence needs the log just removed
         self.p.write(".gitignore", ".hk/\n!.hk/\n")
         self.p.commit_push("negate ignore")
         self.point_state_at_head()
@@ -1985,7 +1987,11 @@ class TestRound4(HookCase):
         self.p.hk("check")
         self.p.write(".hk/check_runs.tsv", "t\tc1\tC4,C7\nt\tc2\tC7\nt\tc3\t\nt\tc4\tC9\n")
         # v5: --coldstart takes only a score stored by hk grade (audit C); one answer is wrong here.
-        code, key, _ = self.p.hk("key", "--seed", "1")
+        # v5 fix 2: the quiz must be stored and the key never printed, so the answers are made in-process.
+        self.p.hk("quiz", "--seed", "1")
+        root, cfg = hk.setup(self.p.work)
+        picked = hk.quiz_pick(hk.quiz_facts(root, cfg), 1)
+        key = "\n".join("%d. %s" % (n, fact[2]) for n, fact in enumerate(picked, start=1)) + "\n"
         answers = os.path.join(self.tmp, "answers.txt")
         with open(answers, "w", encoding="utf-8") as fh:
             fh.write(key.replace("1. M1 walking skeleton", "1. M2"))
