@@ -1621,8 +1621,42 @@ class InstallTests(OrcCase):
         self.assertEqual(entries[0], other)
         self.assertIn("hook-spawn", entries[1]["hooks"][0]["command"])
         self.assertEqual(entries[1]["hooks"][0]["timeout"], 660)
-        for name in ("SKILL.md", "orc.py", "kitshare.py", "schema.json"):
+        for name in ("SKILL.md", "orc.py", "kitshare.py", "schema.json", "OUTPUT_RULES.md"):
             self.assertTrue((target / ".claude" / "skills" / "orchestrate" / name).is_file())
+
+    def test_session_hook_is_added_next_to_the_spawn_hook_and_survives_reruns(self):
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        other = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+        settings.write_text(json.dumps({"hooks": {"SessionStart": [other]}}))
+        for _ in range(3):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.install.main(["--hook", "--project", str(target)]), 0)
+        hooks = json.loads(settings.read_text())["hooks"]
+        self.assertEqual(len(hooks["PreToolUse"]), 1)
+        self.assertIn("hook-spawn", hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(len(hooks["SessionStart"]), 2)
+        self.assertEqual(hooks["SessionStart"][0], other)
+        ours = hooks["SessionStart"][1]
+        self.assertEqual(ours["matcher"], "startup|resume|clear|compact")
+        self.assertEqual(ours["hooks"][0]["timeout"], 10)
+        self.assertRegex(ours["hooks"][0]["command"], r'^python3? ".*/orc\.py" hook-session$')
+
+    def test_session_hook_is_updated_in_place(self):
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        old = {"matcher": "startup", "hooks": [
+            {"type": "command", "command": 'python3 "/old/orc.py" hook-session', "timeout": 3}]}
+        settings.write_text(json.dumps({"hooks": {"SessionStart": [old]}}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.install.main(["--hook", "--project", str(target)])
+        entries = json.loads(settings.read_text())["hooks"]["SessionStart"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["matcher"], "startup|resume|clear|compact")
+        self.assertEqual(entries[0]["hooks"][0]["timeout"], 10)
+        self.assertNotIn("/old/", entries[0]["hooks"][0]["command"])
 
     def test_hook_update_adds_the_timeout_in_place(self):
         target = self.tmp / "target"
@@ -1814,6 +1848,102 @@ class SayCheckTests(OrcCase):
         self.assertIn("no tables", rules)
 
 
+class DoctorAndCloseTests(OrcCase):
+    def test_doctor_warns_on_long_claude_md(self):
+        (self.root / "CLAUDE.md").write_text("rule\n" * 201)
+        code, out = self.orc("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("CLAUDE.md: 201 lines > 200", out)
+        (self.root / "CLAUDE.md").write_text("rule\n" * 200)
+        self.assertNotIn("CLAUDE.md", self.orc("doctor")[1])
+
+    def test_doctor_shows_journal_size_and_agents_at_their_limit(self):
+        self.config({"agent_max_tasks": 1})
+        self.good_card()
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "done", "b1", "--tokens", "100")
+        self.orc("note", "one")
+        code, out = self.orc("doctor")
+        self.assertRegex(out, r"journal: \d+ lines \(\.orc/journal\.md\)")
+        self.assertIn("agent b1 at its card limit (1/1), not retired: `orc agent retire b1`", out)
+        self.orc("agent", "retire", "b1")
+        self.assertNotIn("at its card limit", self.orc("doctor")[1])
+
+    def test_close_metrics_and_board(self):
+        self.copy = self.good_card()
+        other = self.root / ".orc" / "cards" / "t2.md"
+        other.write_text(self.copy.read_text())
+        self.orc("goal", "finish the parser")
+        self.orc("agent", "start", "b1", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "start", "b1", "--card", "t2", "--model", "sonnet")
+        self.orc("agent", "start", "b2", "--card", "t1", "--model", "sonnet")
+        self.orc("agent", "retire", "b1")
+        self.orc("note", "first")
+        self.orc("note", "second")
+        code, out = self.orc("close")
+        self.assertEqual(code, 0, out)
+        self.assertIn("goal: finish the parser", out)
+        self.assertIn("journal: .orc/journal.md", out)
+        self.assertNotIn("agents h/s/o/f", out)
+        row = orc.read_metrics(orc.Project(self.root))[0]
+        self.assertEqual(row["agents_retired"], "1")
+        self.assertEqual(row["agent_cards_max"], "2")
+        self.assertEqual(row["notes"], "2")
+        self.assertEqual(row["agent_max_tasks"], "3")
+        # plan, 3 agent starts, retire, 2 notes (close itself is journaled after the row).
+        self.assertEqual(row["journal_lines"], "7")
+
+
+class SessionHookTests(OrcCase):
+    def session(self, payload=None):
+        saved = sys.stdin
+        sys.stdin = io.StringIO(json.dumps(payload or {"cwd": str(self.root)}))
+        try:
+            return self.orc("hook-session")
+        finally:
+            sys.stdin = saved
+
+    def test_prints_the_rules_in_any_project(self):
+        code, out = self.session()
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), (SKILL / "OUTPUT_RULES.md").read_text().strip())
+        self.assertFalse((self.root / ".orc").exists())
+
+    def test_runs_before_setup_and_ignores_bad_stdin(self):
+        self.finish_setup(consented=False)
+        saved = sys.stdin
+        sys.stdin = io.StringIO("not json")
+        try:
+            code, out = self.orc("hook-session")
+        finally:
+            sys.stdin = saved
+        self.assertEqual(code, 0)
+        self.assertIn("Output rules", out)
+
+    def test_off_switch_file_silences_it(self):
+        (self.tmp / "kits" / "output-rules-off").write_text("")
+        self.assertEqual(self.session(), (0, ""))
+
+    def test_missing_rules_file_prints_nothing(self):
+        with mock.patch.object(orc, "OUTPUT_RULES_PATH", self.tmp / "missing.md"):
+            self.assertEqual(self.session(), (0, ""))
+
+    def test_project_with_orc_gets_goal_and_status_lines(self):
+        self.good_card()
+        self.orc("goal", "ship it")
+        code, out = self.session()
+        self.assertEqual(code, 0)
+        rules = (SKILL / "OUTPUT_RULES.md").read_text().strip()
+        self.assertTrue(out.startswith(rules))
+        extra = out[len(rules):].strip().splitlines()
+        self.assertLessEqual(len(extra), 6)
+        self.assertEqual(extra[0], "goal: ship it")
+
+    def test_any_error_prints_nothing_and_exits_zero(self):
+        with mock.patch.object(orc, "session_text", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.session(), (0, ""))
+
+
 class SchemaTests(unittest.TestCase):
     def test_every_numeric_metric_column_is_in_the_shared_schema(self):
         schema = json.loads((REPO / "common" / "schema.json").read_text())
@@ -1826,9 +1956,9 @@ class SchemaTests(unittest.TestCase):
 
 
 class VersionTests(OrcCase):
-    def test_version_is_three(self):
-        self.assertEqual(orc.VERSION, 3)
-        self.assertIn("orc 3", self.orc("version")[1])
+    def test_version_is_four(self):
+        self.assertEqual(orc.VERSION, 4)
+        self.assertIn("orc 4", self.orc("version")[1])
 
 
 if __name__ == "__main__":

@@ -28,9 +28,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = 3
+VERSION = 4
 KIT = "orchestrate"
 HERE = Path(__file__).resolve().parent
+OUTPUT_RULES_PATH = HERE / "OUTPUT_RULES.md"
+OUTPUT_RULES_OFF = "output-rules-off"
+CLAUDE_MD_MAX_LINES = 200
 
 # ---------------------------------------------------------------- settings
 
@@ -2720,11 +2723,23 @@ def cmd_doctor(project, args):
     for folder in stale_redgreen_dirs(project):
         flagged += 1
         print("stale redgreen worktree {}: left by a killed run (`orc wt clean`)".format(folder.name))
+    max_cards = project.setting("agent_max_tasks")
     for agent in project.load("agents.json", {}).values():
         if agent.get("state") == "running":
             flagged += 1
             print("agent {} still running on {} since {}".format(agent["name"], agent.get("card"),
                                                                  agent.get("started")))
+        if agent.get("state") in ("running", "done", "held") and len(agent_cards(agent)) >= max_cards:
+            flagged += 1
+            print("agent {} at its card limit ({}/{}), not retired: `orc agent retire {}`".format(
+                agent["name"], len(agent_cards(agent)), max_cards, agent["name"]))
+    claude_lines = _line_count(project.root / "CLAUDE.md")
+    if claude_lines > CLAUDE_MD_MAX_LINES:
+        flagged += 1
+        print("CLAUDE.md: {} lines > {}: move detail into skills (it is re-read every turn)".format(
+            claude_lines, CLAUDE_MD_MAX_LINES))
+    print("journal: {} lines ({})".format(len(journal_rows(project)),
+                                         _display(project.path("journal.md"), project.root)))
     print(away_line(project))
     print(_usage_gate_line())
     print(_kitshare_line())
@@ -2733,6 +2748,13 @@ def cmd_doctor(project, args):
     print("learned rows active: {}".format(active))
     print("doctor: {}".format("ok" if not flagged else "{} item(s) to fix".format(flagged)))
     return 1 if flagged else 0
+
+
+def _line_count(path):
+    try:
+        return len(Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        return 0
 
 
 def _usage_gate_line():
@@ -2771,6 +2793,7 @@ METRIC_COLUMNS = (
     "fable_asks", "fable_ok", "backlog_adds", "decisions", "max_parallel", "slice_max_tasks",
     "reuse_limit_tokens", "report_max_lines", "cardless_spawns",
     "hook_asks", "hook_allowed", "hook_blocked", "hook_timeouts", "hook_fallbacks", "away_skips",
+    "agent_max_tasks", "agents_retired", "agent_cards_max", "journal_lines", "notes",
 )
 MODELS = ("haiku", "sonnet", "opus", "fable")
 LESSON_TAGS = ("touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none")
@@ -2831,6 +2854,11 @@ def session_metrics(project, events):
     row["fable_ok"] = _count(events, "fable", approved=True)
     row["backlog_adds"] = _count(events, "backlog")
     row["decisions"] = _count(events, "decide")
+    row["agents_retired"] = _count(events, "agent_retire")
+    row["agent_cards_max"] = max([int(e.get("cards", 1) or 1) for e in events
+                                  if e.get("e") == "agent_start"] or [0])
+    row["journal_lines"] = sum(1 for e in events if e.get("j"))
+    row["notes"] = _count(events, "note")
     for key in TUNED_KEYS:
         row[key] = project.setting(key)
     return row
@@ -2906,10 +2934,9 @@ def cmd_close(project, args):
     path = write_metrics_row(project, row)
     project.event("close")
     print("close: row written to {}".format(_display(path, project.root)))
-    print("cards {cards}, agents h/s/o/f {agents_haiku}/{agents_sonnet}/{agents_opus}/{agents_fable}, "
-          "reused {reused}, fresh {fresh}, fix rounds {fix_rounds}, escalations {escalations}, "
-          "scope fails {scope_fails}, red/green {rg_red}/{rg_stayed_green}, peak {parallel_peak}, "
-          "min free {min_free_gb} GB".format(**row))
+    for line in status_lines(project):
+        print(line)
+    print("journal: {}".format(_display(project.path("journal.md"), project.root)))
     for line in owner_lines(project, events):
         print(line)
     print(share_row(project, row))
@@ -3363,6 +3390,50 @@ def cmd_hook_spawn(project_unused, args):
         return 0
 
 
+# ---------------------------------------------------------------- the session-start hook
+
+def kits_home():
+    override = os.environ.get("KITS_HOME")
+    return Path(override) if override else Path.home() / ".claude" / "kits"
+
+
+def session_text(stdin_text):
+    """What the SessionStart hook adds to the session: the output rules, and in a project with .orc/
+    the goal and status summary (6 lines at most). Empty when switched off or the rules file is gone."""
+    if (kits_home() / OUTPUT_RULES_OFF).exists():
+        return ""
+    rules = OUTPUT_RULES_PATH.read_text(encoding="utf-8").strip()
+    try:
+        data = json.loads(stdin_text or "{}")
+        cwd = data.get("cwd") if isinstance(data, dict) else None
+    except ValueError:
+        cwd = None
+    try:
+        root = find_root(cwd or os.getcwd())
+        if (root / ".orc").is_dir():
+            board = status_lines(Project(root))[:6]
+            return rules + "\n\n" + "\n".join(board)
+    except Exception:
+        pass  # the rules alone still help; the board is a bonus
+    return rules
+
+
+def cmd_hook_session(project_unused, args):
+    """SessionStart hook: stdout is added to the session. Never blocks a session: any error prints
+    nothing and exits 0. Runs in every project, before kitshare setup."""
+    try:
+        try:
+            stdin_text = sys.stdin.read()
+        except (OSError, ValueError):
+            stdin_text = ""
+        text = session_text(stdin_text)
+        if text:
+            print(text)
+    except Exception:
+        pass
+    return 0
+
+
 # ---------------------------------------------------------------- daily start: setup nag and self-update
 
 def daily_start(force=False):
@@ -3455,6 +3526,7 @@ def build_parser():
     away.add_argument("minutes", nargs="?", type=int, help="how long (default away_minutes, 10..720)")
     add("here", "end away mode: spawn asks show the dialog again")
     add("hook-spawn", "PreToolUse hook for Agent/Task spawns (reads hook JSON on stdin; fails open)")
+    add("hook-session", "SessionStart hook: print the output rules (and the status board in an orc project)")
     add("version", "print the kit version")
     return parser, sub
 
@@ -3501,6 +3573,8 @@ def main(argv=None):
     if args.command == "version":
         print("orc {} (kit {})".format(VERSION, KIT))
         return 0
+    if args.command == "hook-session":
+        return cmd_hook_session(None, args)
     if args.command not in UNGATED_COMMANDS:
         ok, message = setup_gate()
         if not ok:

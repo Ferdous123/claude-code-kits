@@ -67,6 +67,11 @@
         "hook_timeouts": {"type": "int", "min": 0, "max": 10000},
         "hook_fallbacks": {"type": "int", "min": 0, "max": 10000},
         "away_skips": {"type": "int", "min": 0, "max": 10000},
+        "agent_max_tasks": {"type": "int", "min": 1, "max": 6},
+        "agents_retired": {"type": "int", "min": 0, "max": 1000},
+        "agent_cards_max": {"type": "int", "min": 0, "max": 1000},
+        "journal_lines": {"type": "int", "min": 0, "max": 100000},
+        "notes": {"type": "int", "min": 0, "max": 10000},
         "lesson_tag": {"type": "enum", "values": ["touch-too-narrow", "tests-stay-green", "parallel-fix-rate", "none"]},
         "lesson_count": {"type": "int", "min": 0, "max": 1000}
       },
@@ -74,7 +79,8 @@
         "max_parallel": {"min": 1, "max": 4},
         "slice_max_tasks": {"min": 1, "max": 4},
         "reuse_limit_tokens": {"min": 40000, "max": 160000},
-        "report_max_lines": {"min": 8, "max": 25}
+        "report_max_lines": {"min": 8, "max": 25},
+        "agent_max_tasks": {"min": 1, "max": 6}
       }
     },
     "handoff": {
