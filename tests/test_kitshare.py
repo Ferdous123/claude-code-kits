@@ -204,6 +204,7 @@ class KitTestCase(unittest.TestCase):
             "FAKE_GH_CONF": str(self.gh_conf),
             "KITS_TEST": "1",
             "KITS_TEST_SIGNERS": public_key(),
+            "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
         }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
@@ -1294,7 +1295,8 @@ class SubfolderUpdateTests(KitTestCase):
     def setUp(self):
         super().setUp()
         self.do_setup()
-        self.install_dir = self.tmp / "installed"
+        # The kit's own folder (CLAUDE_CONFIG_DIR/skills/<kit>): installed.json accepts no other.
+        self.install_dir = self.tmp / "claude" / "skills" / "example"
         (self.install_dir / "scripts").mkdir(parents=True)
         (self.install_dir / "tool.py").write_text("old")
         (self.install_dir / "scripts" / "agree.py").write_text("old agree")
@@ -1417,12 +1419,13 @@ class SubfolderUpdateTests(KitTestCase):
         self.assertEqual(self.check(version=3, hours=25)[0], "current")
         self.assertEqual(self.read("tool.py"), "edited locally")
         # A version recorded for another folder does not count for this one.
-        kitshare.record_install("example", 9, str(self.tmp / "elsewhere"))
+        (self.home / "installed.json").write_text(json.dumps(
+            {"example": {"version": 9, "dir": str(self.tmp / "elsewhere")}}))
         self.assertEqual(self.check(version=3, hours=50)[0], "updated")
 
     def test_record_install_validates_and_writes_atomically(self):
         kitshare.record_install("example", 2, str(self.install_dir), ref="a" * 40)
-        kitshare.record_install("other", 0, str(self.tmp / "other"))
+        kitshare.record_install("other", 0, str(self.tmp / "claude" / "skills" / "other"))
         rows = kitshare.load_installed()
         self.assertEqual(rows["example"], {"version": 2, "dir": str(self.install_dir.resolve()), "ref": "a" * 40})
         self.assertEqual(rows["other"]["ref"], "")
@@ -1433,14 +1436,15 @@ class SubfolderUpdateTests(KitTestCase):
                 kitshare.record_install(*args)
         self.assertEqual(sorted(p.name for p in self.home.iterdir() if p.name.startswith(".installed")), [])
         (self.home / "installed.json").write_text(json.dumps({"x y": {}, "ok": {"version": 1, "dir": "rel"},
-                                                              "example": {"version": 5, "dir": "/abs"}}))
+                                                              "example": {"version": 5,
+                                                                          "dir": str(self.install_dir)}}))
         self.assertEqual(list(kitshare.load_installed()), ["example"])
 
     def test_update_all_updates_two_kits_and_survives_a_bad_signature(self):
-        other_dir = self.tmp / "other"
+        other_dir = self.tmp / "claude" / "skills" / "other"
         other_dir.mkdir()
         (other_dir / "o.py").write_text("old other")
-        gone = self.tmp / "gone"
+        gone = self.tmp / "claude" / "skills" / "third"
         self.publish({"example": self.entry(4, {"common/tool.py": ("new", "tool.py")}),
                       "other": self.entry(2, {"other/o.py": ("new other", "o.py")}),
                       "third": self.entry(9, {"third/t.py": ("t", "t.py")})})
@@ -1488,6 +1492,215 @@ class SubfolderUpdateTests(KitTestCase):
         self.assertEqual(code, 0)
         self.assertIn("installed: example version 3", out)
 
+
+
+@needs_ssh_keygen
+class UpdatePathFixTests(KitTestCase):
+    """One test per fix of card C8-fix (update-path attack review). Each failed on the code before the fix."""
+
+    def setUp(self):
+        super().setUp()
+        self.do_setup()
+        self.claude = self.tmp / "claude"
+        self.kit_dir = self.claude / "skills" / "example"
+        self.kit_dir.mkdir(parents=True)
+        for name in ("a.py", "b.py", "c.py"):
+            (self.kit_dir / name).write_text("old " + name)
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+        self.now = datetime.datetime(2026, 12, 6, 10, tzinfo=datetime.timezone.utc)
+
+    def publish(self, version, files, kit="example", extra=None):
+        """files: {target: content}; one manifest with one kit (plus `extra` entries)."""
+        listed = {}
+        for target, content in files.items():
+            repo_path = "src/" + kit + "/" + target
+            (self.raw / repo_path).parent.mkdir(parents=True, exist_ok=True)
+            (self.raw / repo_path).write_text(content)
+            listed[repo_path] = {"sha256": sha256_text(content), "to": target}
+        manifest = {kit: {"version": version, "notes": "n", "files": listed}}
+        manifest.update(extra or {})
+        (self.raw / "releases").mkdir(exist_ok=True)
+        data = json.dumps(manifest).encode()
+        (self.raw / "releases" / "manifest.json").write_bytes(data)
+        (self.raw / "releases" / "manifest.json.sig").write_bytes(sign_bytes(data))
+
+    def at(self, hours):
+        return mock.patch.object(kitshare, "_now", return_value=self.now + datetime.timedelta(hours=hours))
+
+    def update_all(self, hours=0):
+        with self.at(hours):
+            return self.quiet(kitshare.update_all)
+
+    def read(self, rel):
+        return (self.kit_dir / rel).read_text()
+
+    def write_installed(self, rows):
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "installed.json").write_text(json.dumps(rows))
+
+    def hold_lock(self):
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "update.lock").write_text("other process")
+
+    # 1: one updater at a time
+    def test_c8_01_lock_makes_others_skip_as_busy(self):
+        kitshare.record_install("example", 3, str(self.kit_dir))
+        self.publish(4, {"a.py": "new a"})
+        self.hold_lock()
+        results, out = self.update_all()
+        self.assertEqual(results, {"example": "busy"}, out)
+        with self.at(0):
+            self.assertEqual(self.quiet(kitshare.check_update, "example", 3, str(self.kit_dir))[0], "busy")
+        self.assertEqual(self.read("a.py"), "old a.py")
+        self.assertFalse((self.home / "backup").exists())
+        (self.home / "update.lock").unlink()
+        results, out = self.update_all()
+        self.assertEqual(results, {"example": "updated"}, out)
+        self.assertFalse((self.home / "update.lock").exists())
+        # rollback also skips while another updater holds the lock
+        self.hold_lock()
+        code, out = self.quiet(kitshare.rollback, "example")
+        self.assertNotEqual(code, 0)
+        self.assertIn("busy", out)
+        self.assertEqual(self.read("a.py"), "new a")
+
+    def test_c8_01_existing_backup_is_kept_and_interrupted_update_is_restored_first(self):
+        kitshare.record_install("example", 3, str(self.kit_dir))
+        self.publish(4, {"a.py": "new a", "b.py": "new b", "c.py": "new c"})
+        real = os.replace
+        writes = []
+
+        def killed(src, dst, *args, **kwargs):
+            name = os.path.basename(str(dst))
+            if name in ("a.py", "b.py", "c.py") and str(src).find(".kitshare-") >= 0:
+                writes.append(name)
+                if len(writes) == 2:
+                    raise SystemExit("killed")
+            return real(src, dst, *args, **kwargs)
+        with mock.patch.object(kitshare.os, "replace", side_effect=killed):
+            with self.assertRaises(SystemExit):
+                self.update_all()
+        self.assertEqual(sum(self.read(n).startswith("new") for n in ("a.py", "b.py", "c.py")), 1)
+        backup = self.home / "backup" / "example-3"
+        self.assertEqual(sorted(p.name for p in (self.home / "backup").iterdir() if p.name.endswith(".in-progress")),
+                         ["example-3.in-progress"])
+        # The next run first restores from the backup; a broken new release then changes nothing more.
+        self.publish(4, {"a.py": "new a"})
+        (self.raw / "src" / "example" / "a.py").write_text("tampered")
+        results, out = self.update_all(hours=25)
+        self.assertEqual(results, {"example": "failed"}, out)
+        for name in ("a.py", "b.py", "c.py"):
+            self.assertEqual(self.read(name), "old " + name)
+            self.assertEqual((backup / name).read_text(), "old " + name)
+        self.assertEqual([p.name for p in (self.home / "backup").iterdir() if p.name.endswith(".in-progress")], [])
+        # A complete backup for the same old version is never rebuilt: edits made since stay out of it.
+        (self.kit_dir / "a.py").write_text("edited after the crash")
+        self.publish(4, {"a.py": "new a", "b.py": "new b"})
+        results, out = self.update_all(hours=50)
+        self.assertEqual(results, {"example": "updated"}, out)
+        self.assertEqual((backup / "a.py").read_text(), "old a.py")
+
+    def test_c8_01_rollback_never_deletes_a_file_missing_from_the_backup(self):
+        kitshare.record_install("example", 3, str(self.kit_dir))
+        self.publish(4, {"a.py": "new a", "b.py": "new b", "d.py": "added d"})
+        self.assertEqual(self.update_all()[0], {"example": "updated"})
+        backup = self.home / "backup" / "example-3"
+        (backup / "b.py").unlink()
+        code, out = self.quiet(kitshare.rollback, "example")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read("a.py"), "old a.py")
+        self.assertEqual(self.read("b.py"), "new b")
+        self.assertFalse((self.kit_dir / "d.py").exists())
+        self.assertIn("b.py", out)
+
+    # 2: the install folder is not taken on trust
+    def test_c8_02_installed_json_dir_must_be_the_kits_own_folder(self):
+        other = self.claude / "skills" / "other"
+        other.mkdir()
+        (other / "o.py").write_text("other's file")
+        linked = self.claude / "skills" / "linked"
+        os.symlink(str(self.outside), str(linked))
+        self.publish(4, {"evil.py": "x"}, extra={
+            "other": {"version": 9, "notes": "n", "files": {"src/example/evil.py": {
+                "sha256": sha256_text("x"), "to": "o.py"}}},
+            "linked": {"version": 9, "notes": "n", "files": {"src/example/evil.py": {
+                "sha256": sha256_text("x"), "to": "authorized_keys"}}}})
+        rows = {"example": {"version": 3, "dir": str(self.tmp)},
+                "other": {"version": 1, "dir": str(self.kit_dir)},
+                "linked": {"version": 1, "dir": str(linked)},
+                "big": {"version": 10 ** 30, "dir": str(self.claude / "skills" / "big")},
+                "text": {"version": "5", "dir": str(self.claude / "skills" / "text")},
+                "flag": {"version": True, "dir": str(self.claude / "skills" / "flag")}}
+        self.write_installed(rows)
+        self.assertEqual(kitshare.load_installed(), {})
+        results, out = self.update_all()
+        self.assertEqual(results, {}, out)
+        self.assertFalse((self.tmp / "evil.py").exists())
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertEqual((other / "o.py").read_text(), "other's file")
+        code, out = self.quiet(kitshare.status)
+        self.assertIn("ignored installed.json rows: 6", out)
+        # Two kits naming one folder: only the kit whose own folder it is keeps its row.
+        self.write_installed({"example": {"version": 3, "dir": str(self.kit_dir)},
+                              "other": {"version": 1, "dir": str(self.kit_dir / ".")}})
+        self.assertEqual(list(kitshare.load_installed()), ["example"])
+        # usage-gate may also live in <claude home>/usage-gate; CLAUDE_CONFIG_DIR sets the claude home.
+        gate = self.claude / "usage-gate"
+        gate.mkdir()
+        kitshare.record_install("usage-gate", 2, str(gate))
+        kitshare.record_install("example", 1000000, str(self.kit_dir))
+        self.assertEqual(sorted(kitshare.load_installed()), ["example", "usage-gate"])
+        bad = [("example", 3, str(self.tmp)), ("example", 3, str(other)), ("linked", 3, str(linked)),
+               ("example", 1000001, str(self.kit_dir)), ("other", 3, str(gate))]
+        for args in bad:
+            with self.assertRaises(ValueError, msg=repr(args)):
+                kitshare.record_install(*args)
+
+    # 3: no gap between the check and the write
+    def test_c8_03_folder_swapped_for_a_symlink_after_the_check_is_not_written_through(self):
+        for fd_writes in (True, False):
+            if fd_writes and not kitshare.DIR_FD_WRITES:
+                continue
+            shutil.rmtree(str(self.home / "backup"), ignore_errors=True)
+            sub = self.kit_dir / "sub"
+            if os.path.islink(str(sub)):
+                os.unlink(str(sub))
+            sub.mkdir(exist_ok=True)
+            (sub / "f.py").write_text("old f")
+            for leftover in self.outside.iterdir():
+                leftover.unlink()
+            kitshare.record_install("example", 3, str(self.kit_dir))
+            self.publish(4, {"sub/f.py": "new f"})
+            real = os.replace
+
+            def swapping(src, dst, *args, **kwargs):
+                # The moment of the write itself: every check has already run.
+                if os.path.basename(str(dst)) == "f.py" and ".kitshare-" in str(src) and not os.path.islink(str(sub)):
+                    shutil.rmtree(str(sub))
+                    os.symlink(str(self.outside), str(sub))
+                return real(src, dst, *args, **kwargs)
+            with mock.patch.object(kitshare, "DIR_FD_WRITES", fd_writes), \
+                    mock.patch.object(kitshare.os, "replace", side_effect=swapping):
+                results, out = self.update_all(hours=fd_writes * 100)
+            self.assertEqual(results, {"example": "failed"}, (fd_writes, out))
+            self.assertEqual(list(self.outside.iterdir()), [], fd_writes)
+
+    def test_c8_03_symlinked_backup_root_or_kit_backup_folder_is_refused(self):
+        kitshare.record_install("example", 3, str(self.kit_dir))
+        self.publish(4, {"a.py": "new a"})
+        os.symlink(str(self.outside), str(self.home / "backup"))
+        results, out = self.update_all()
+        self.assertEqual(results, {"example": "failed"}, out)
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertEqual(self.read("a.py"), "old a.py")
+        os.unlink(str(self.home / "backup"))
+        (self.home / "backup").mkdir()
+        os.symlink(str(self.outside), str(self.home / "backup" / "example-3"))
+        results, out = self.update_all(hours=25)
+        self.assertEqual(results, {"example": "failed"}, out)
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertEqual(self.read("a.py"), "old a.py")
 
 
 @needs_ssh_keygen

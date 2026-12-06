@@ -12,6 +12,7 @@ What it does for a kit:
 - tuned: read a pooled tuning value, clamped to the kit's own hard limits and the schema's.
 """
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -21,6 +22,7 @@ import queue as queue_module  # not "queue": that name is this module's public f
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +63,12 @@ MAX_NOTES_CHARS = 200
 MAX_ROW_KEYS = 64
 SENT_LOG_MAX_LINES = 1000
 STALE_LOCK_S = 120
+MAX_VERSION = 1000000
+RECORD_WAIT_S = 30
+MARKER_SUFFIX = ".in-progress"
+# Folder descriptors with O_NOFOLLOW make install writes immune to a folder swapped for a symlink.
+DIR_FD_WRITES = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+                 and {os.open, os.mkdir, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
 
 # Every pattern is used with re.fullmatch: "$" alone would also accept a trailing newline.
 KIT_NAME = re.compile(r"[a-z0-9_-]{1,32}")
@@ -1023,39 +1031,139 @@ def _installed_path():
     return kits_home() / "installed.json"
 
 
-def load_installed():
-    """installed.json as {kit: {"version": int, "dir": str, "ref": str}}; malformed rows are left out."""
+# ---------------------------------------------------------------- one updater at a time
+
+_update_lock_depth = 0
+
+
+def _update_lock_path():
+    return kits_home() / "update.lock"
+
+
+@contextlib.contextmanager
+def _update_lock(wait_s=0.0):
+    """Hold kits_home()/update.lock; yields True when held, False when another process holds it.
+
+    Re-entrant inside one process, so update_all can hold it once around every kit's check_update.
+    wait_s=0 means do not wait (an updater that finds it busy skips quietly)."""
+    global _update_lock_depth
+    if _update_lock_depth:
+        _update_lock_depth += 1
+        try:
+            yield True
+        finally:
+            _update_lock_depth -= 1
+        return
+    _ensure_home()
+    with _FileLock(_update_lock_path(), wait_s) as lock:
+        if not lock.held:
+            yield False
+            return
+        _update_lock_depth = 1
+        try:
+            yield True
+        finally:
+            _update_lock_depth = 0
+
+
+def _refresh_update_lock():
+    """Keep a held lock from looking stale (STALE_LOCK_S) during a long update-all."""
+    try:
+        os.utime(str(_update_lock_path()))
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _held_or_busy(wait_s):
+    """The update lock for a caller that must write state: waits up to wait_s, then raises OSError."""
+    with _update_lock(wait_s) as held:
+        if not held:
+            raise OSError("another kit update is running; try again in a minute")
+        yield
+
+
+# ---------------------------------------------------------------- installed.json
+
+def _claude_home():
+    """The Claude Code config folder: env CLAUDE_CONFIG_DIR, else ~/.claude."""
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(override) if override else Path.home() / ".claude"
+
+
+def _kit_folders(kit):
+    """The only folders a kit may be installed in (and so the only ones an update writes to)."""
+    folders = [_claude_home() / "skills" / kit]
+    if kit == "usage-gate":
+        folders.append(_claude_home() / "usage-gate")
+    return folders
+
+
+def _own_kit_folder(kit, folder):
+    """True when folder is the kit's own folder: same real path as one of _kit_folders(kit), and neither
+    the given path nor that folder is a symlink."""
+    if not isinstance(folder, (str, Path)) or not os.path.isabs(str(folder)) or os.path.islink(str(folder)):
+        return False
+    real = os.path.realpath(str(folder))
+    for allowed in _kit_folders(kit):
+        if not os.path.islink(str(allowed)) and real == os.path.realpath(str(allowed)):
+            return True
+    return False
+
+
+def _valid_version(value):
+    return _is_int(value) and 0 <= value <= MAX_VERSION
+
+
+def _read_installed():
+    """(rows, ignored): the usable installed.json rows and how many rows were left out.
+
+    A row is used only when the kit name is valid, the version is a whole number in 0..MAX_VERSION, and
+    `dir` is the kit's own folder (_own_kit_folder), so two kits never share one folder."""
     stored = _read_json_file(_installed_path(), {})
-    rows = {}
     if not isinstance(stored, dict):
-        return rows
+        return {}, 0
+    rows = {}
+    ignored = 0
     for kit, row in stored.items():
         if not isinstance(kit, str) or not KIT_NAME.fullmatch(kit) or not isinstance(row, dict):
+            ignored += 1
             continue
         version, folder, ref = row.get("version"), row.get("dir"), row.get("ref", "")
-        if not _is_int(version) or version < 0 or not isinstance(folder, str) or not os.path.isabs(folder):
+        if not _valid_version(version) or not _own_kit_folder(kit, folder):
+            ignored += 1
             continue
         if not isinstance(ref, str) or not GIT_REF.fullmatch(ref):
             ref = ""
         rows[kit] = {"version": version, "dir": folder, "ref": ref}
-    return rows
+    return rows, ignored
+
+
+def load_installed():
+    """installed.json as {kit: {"version": int, "dir": str, "ref": str}}; rows that fail the rules of
+    _read_installed are left out (and counted in `status`)."""
+    return _read_installed()[0]
 
 
 def record_install(kit, version, install_dir, ref=""):
     """Record in installed.json that `kit` at `version` (released from commit `ref`, or "") is installed
-    in install_dir. Written atomically. Raises ValueError on a bad kit name, version, folder or ref."""
+    in install_dir, the kit's own folder. Written atomically under the update lock. Raises ValueError on
+    a bad kit name, version, folder or ref, and OSError when another update holds the lock too long."""
     if not isinstance(kit, str) or not KIT_NAME.fullmatch(kit):
         raise ValueError("kit name not valid")
-    if not _is_int(version) or version < 0:
-        raise ValueError("version must be a whole number, 0 or more")
+    if not _valid_version(version):
+        raise ValueError("version must be a whole number from 0 to {}".format(MAX_VERSION))
     if not isinstance(install_dir, (str, Path)) or not os.path.isabs(str(install_dir)):
         raise ValueError("install folder must be an absolute path")
+    if not _own_kit_folder(kit, install_dir):
+        raise ValueError("install folder must be the kit's own folder: " + " or ".join(
+            _display_path(folder) for folder in _kit_folders(kit)))
     if not isinstance(ref, str) or (ref and not GIT_REF.fullmatch(ref)):
         raise ValueError("ref must be a 40-hex commit or empty")
-    rows = load_installed()
-    rows[kit] = {"version": version, "dir": os.path.realpath(str(install_dir)), "ref": ref}
-    _ensure_home()
-    _write_atomic(_installed_path(), json.dumps(rows, indent=2, sort_keys=True) + "\n")
+    with _held_or_busy(RECORD_WAIT_S):
+        rows = load_installed()
+        rows[kit] = {"version": version, "dir": os.path.realpath(str(install_dir)), "ref": ref}
+        _write_atomic(_installed_path(), json.dumps(rows, indent=2, sort_keys=True) + "\n")
 
 
 def released_version(kit, manifest_path):
@@ -1071,41 +1179,61 @@ def released_version(kit, manifest_path):
 def _known_version(kit, current_version, install_dir):
     """The larger of the kit's own version and the one installed.json records for this same folder."""
     row = load_installed().get(kit)
-    if row and row["dir"] == os.path.realpath(str(install_dir)):
+    if row and os.path.realpath(row["dir"]) == os.path.realpath(str(install_dir)):
         return max(current_version, row["version"])
     return current_version
 
 
+# ---------------------------------------------------------------- update
+
 def update_all():
     """Run the signed update (check_update) for every kit in installed.json whose folder still exists.
+    Takes the update lock once for all kits; when another process holds it every kit is "busy".
     Returns {kit: result}; a kit whose folder is gone is "missing". Never raises."""
     results = {}
     try:
         installed = load_installed()
+        with _update_lock() as held:
+            if not held:
+                return {kit: "busy" for kit in installed}
+            _recover_interrupted()
+            for kit, row in sorted(load_installed().items()):
+                _refresh_update_lock()
+                try:
+                    if not os.path.isdir(row["dir"]):
+                        results[kit] = "missing"
+                        continue
+                    results[kit] = check_update(kit, row["version"], row["dir"])
+                except Exception:
+                    results[kit] = "failed"
     except Exception:
-        return results
-    for kit, row in sorted(installed.items()):
-        try:
-            if not os.path.isdir(row["dir"]):
-                results[kit] = "missing"
-                continue
-            results[kit] = check_update(kit, row["version"], row["dir"])
-        except Exception:
-            results[kit] = "failed"
+        pass
     return results
 
 
 def check_update(kit, current_version, install_dir):
     """Install a newer signed and verified version of kit into install_dir. At most once per 24 h per kit.
 
-    The whole check has a wall-clock budget of CHECK_BUDGET_S; over budget nothing changes.
-    Returns one of: not-setup, rate-limited, off, current, held, updated, failed. Never raises.
+    The whole check has a wall-clock budget of CHECK_BUDGET_S; over budget nothing changes. Another
+    process holding the update lock gives "busy" at once.
+    Returns one of: not-setup, rate-limited, off, current, held, updated, failed, busy. Never raises.
     """
     try:
-        deadline = time.monotonic() + CHECK_BUDGET_S
-        return _check_update(kit, current_version, Path(install_dir), deadline)
+        with _update_lock() as held:
+            if not held:
+                return "busy"
+            _recover_interrupted()
+            deadline = time.monotonic() + CHECK_BUDGET_S
+            return _check_update(kit, current_version, Path(install_dir), deadline)
     except Exception:
         return "failed"
+
+
+def _mark_checked(kit):
+    """Save the time of a completed check (re-read under the lock, so no other change is lost)."""
+    config = load_config()
+    config["last_check"][kit] = _now().isoformat()
+    save_config(config)
 
 
 def _check_update(kit, current_version, install_dir, deadline):
@@ -1115,15 +1243,24 @@ def _check_update(kit, current_version, install_dir, deadline):
     current_version = _known_version(kit, current_version, install_dir)
     if not _due_for_check(config, kit):
         return "rate-limited"
-    # Record the attempt first, so a failing network is also tried only once a day.
-    config["last_check"][kit] = _now().isoformat()
-    save_config(config)
-    manifest_bytes = _fetch("releases/manifest.json", MAX_MANIFEST_BYTES, deadline)
+    try:
+        manifest_bytes = _fetch("releases/manifest.json", MAX_MANIFEST_BYTES, deadline)
+    except Exception:
+        # A failing network is also tried only once a day.
+        _mark_checked(kit)
+        return "failed"
     try:
         # Tuning needs no signature: it is only numbers, clamped again by the schema and the kit.
         _fetch_tuning(deadline)
     except Exception:
         pass
+    result = _signed_update(kit, current_version, install_dir, deadline, manifest_bytes, config)
+    # Saved only after a completed attempt: a crash during the install retries on the next run.
+    _mark_checked(kit)
+    return result
+
+
+def _signed_update(kit, current_version, install_dir, deadline, manifest_bytes, config):
     if not config["auto_update"]:
         return "off"
     try:
@@ -1143,15 +1280,18 @@ def _check_update(kit, current_version, install_dir, deadline):
     new_version, notes, files = parsed
     if new_version <= current_version:
         return "current"
+    if not _valid_version(new_version):
+        return "failed"
     held = config["held"].get(kit)
     if _is_int(held) and new_version <= held:
         return "held"
     if not _install_files(kit, current_version, new_version, install_dir, files, deadline, ref):
         return "failed"
-    record_install(kit, new_version, str(install_dir), ref or "")
     print("kit {} updated {} -> {}: {}".format(kit, current_version, new_version, notes))
     return "updated"
 
+
+# ---------------------------------------------------------------- writing into an install folder
 
 def _target_location(install_dir, target):
     """The path of target inside install_dir, or None when it would leave the folder, pass through a
@@ -1175,9 +1315,110 @@ def _target_location(install_dir, target):
     return destination
 
 
+def _open_folder_chain(root, segments, create):
+    """A file descriptor of root/segments[0]/..., every level opened with O_NOFOLLOW, so a folder swapped
+    for a symlink at any moment makes this fail instead of leading elsewhere. create=True makes missing
+    levels. The caller closes the descriptor."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    folder = os.open(str(root), flags)
+    try:
+        for segment in segments:
+            if create:
+                try:
+                    os.mkdir(segment, dir_fd=folder)
+                except FileExistsError:
+                    pass
+            child = os.open(segment, flags, dir_fd=folder)
+            os.close(folder)
+            folder = child
+        return folder
+    except BaseException:
+        os.close(folder)
+        raise
+
+
+def _refuse_link_or_folder(name, folder):
+    """Raise OSError when name inside the open folder is a symlink or a folder."""
+    try:
+        mode = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode) or stat.S_ISDIR(mode):
+        raise OSError("not a plain file: " + name)
+
+
+def _put_file(install_dir, target, source):
+    """Move the file at `source` (one this process made) to install_dir/target, creating folders.
+
+    Where the platform has folder descriptors (DIR_FD_WRITES) every level is opened with O_NOFOLLOW and
+    the file replaced relative to its folder, so there is no gap between check and write. Elsewhere
+    (Windows) the path is checked before and again right after the write, and the write is undone when
+    a folder was swapped for a link in between. Raises OSError when the path is not safe."""
+    segments = target.split("/")
+    if DIR_FD_WRITES:
+        folder = _open_folder_chain(install_dir, segments[:-1], create=True)
+        try:
+            _refuse_link_or_folder(segments[-1], folder)
+            os.replace(str(source), segments[-1], dst_dir_fd=folder)
+            written = os.stat(segments[-1], dir_fd=folder, follow_symlinks=False)
+        finally:
+            os.close(folder)
+        # The write went into the folder that was opened; if that folder is no longer at its path (it was
+        # swapped meanwhile) the file is not where the kit expects it, so the update fails.
+        destination = _target_location(install_dir, target)
+        if destination is None or not os.path.samestat(written, os.lstat(str(destination))):
+            raise OSError("install path changed during the write: " + target)
+        return
+    destination = _target_location(install_dir, target)
+    if destination is None:
+        raise OSError("unsafe install path: " + target)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if _target_location(install_dir, target) != destination:
+        raise OSError("unsafe install path: " + target)
+    os.replace(str(source), str(destination))
+    if _target_location(install_dir, target) != destination:
+        _remove_quietly(destination)
+        raise OSError("install path changed during the write: " + target)
+
+
+def _remove_target(install_dir, target):
+    """Delete install_dir/target if it is a plain file reached without any symlink; else do nothing."""
+    segments = target.split("/")
+    if DIR_FD_WRITES:
+        try:
+            folder = _open_folder_chain(install_dir, segments[:-1], create=False)
+        except OSError:
+            return
+        try:
+            _refuse_link_or_folder(segments[-1], folder)
+            os.unlink(segments[-1], dir_fd=folder)
+        except OSError:
+            pass
+        finally:
+            os.close(folder)
+        return
+    destination = _target_location(install_dir, target)
+    if destination is not None:
+        _remove_quietly(destination)
+
+
+def _copy_into(install_dir, target, saved):
+    """Put a copy of the backup file `saved` at install_dir/target (via a temp file in install_dir)."""
+    handle, temp_name = tempfile.mkstemp(prefix=".kitshare-restore-", dir=str(install_dir))
+    os.close(handle)
+    try:
+        shutil.copy2(str(saved), temp_name)
+        _put_file(install_dir, target, temp_name)
+    except BaseException:
+        _remove_quietly(temp_name)
+        raise
+
+
 def _install_files(kit, old_version, new_version, install_dir, files, deadline, ref=None):
-    """Download (at commit `ref` when given), verify, back up, replace. Any failure leaves install_dir
-    as it was. Targets may have sub-folders; every target is checked before anything is downloaded."""
+    """Download (at commit `ref` when given), verify, back up, replace, record. Any failure leaves
+    install_dir as it was. Targets may have sub-folders; every target is checked before anything is
+    downloaded. An in-progress marker beside the backup lives from the first replaced file until
+    installed.json is written; a later run that finds it restores the backup first."""
     if not install_dir.is_dir():
         return False
     install_dir = Path(os.path.realpath(str(install_dir)))
@@ -1195,90 +1436,208 @@ def _install_files(kit, old_version, new_version, install_dir, files, deadline, 
             staged = staging / target
             staged.parent.mkdir(parents=True, exist_ok=True)
             staged.write_bytes(data)
-        backup = _make_backup(kit, old_version, new_version, install_dir, targets)
-        return _replace_all(install_dir, staging, backup, targets)
+        try:
+            backup, created, meta = _prepare_backup(kit, old_version, new_version, install_dir, targets)
+        except OSError:
+            return False
+        marker = _marker_path(backup)
+        _write_atomic(marker, json.dumps({"kit": kit, "backup": backup.name}) + "\n")
+        if not _replace_all(install_dir, staging, backup, targets, meta):
+            _remove_quietly(marker)
+            if created:
+                shutil.rmtree(str(backup), ignore_errors=True)
+            return False
+        if _own_kit_folder(kit, install_dir):
+            record_install(kit, new_version, str(install_dir), ref or "")
+        _remove_quietly(marker)
+        return True
     finally:
         shutil.rmtree(str(staging), ignore_errors=True)
 
+
+# ---------------------------------------------------------------- backups
 
 def _backup_root():
     return kits_home() / "backup"
 
 
-def _make_backup(kit, old_version, new_version, install_dir, targets):
+def _marker_path(backup):
+    return backup.parent / (backup.name + MARKER_SUFFIX)
+
+
+def _private_backup_root():
+    """The backup root, made owner-only. Refused (OSError) when it is a symlink."""
     _ensure_home()
-    backup = _make_private_dir(_backup_root()) / "{}-{}".format(kit, old_version)
-    if backup.exists():
-        shutil.rmtree(str(backup))
-    backup.mkdir()
-    existed = []
+    root = _backup_root()
+    if os.path.islink(str(root)):
+        raise OSError("backup folder is a symlink: " + _display_path(root))
+    return _make_private_dir(root)
+
+
+def _read_backup_meta(folder):
+    """meta.json of a backup folder as a dict, or None (missing, malformed, or the folder is a symlink)."""
+    if os.path.islink(str(folder)) or not folder.is_dir():
+        return None
+    meta = _read_json_file(folder / "meta.json", None)
+    if not isinstance(meta, dict):
+        return None
+    for key in ("files", "added"):
+        listed = meta.get(key)
+        meta[key] = [n for n in listed if _safe_target_path(n)] if isinstance(listed, list) else []
+    return meta
+
+
+def _complete_backup(folder, kit, old_version, install_dir):
+    """meta of folder when it is a whole backup of kit at old_version for install_dir; else None."""
+    meta = _read_backup_meta(folder)
+    if meta is None or meta.get("kit") != kit or meta.get("version") != old_version:
+        return None
+    if meta.get("install_dir") != str(install_dir):
+        return None
+    for name in meta["files"]:
+        saved = folder / name
+        if os.path.islink(str(saved)) or not saved.is_file():
+            return None
+    return meta
+
+
+def _copy_to_backup(install_dir, backup, targets, meta):
+    """Add to the backup each target it does not mention yet: copied when it exists, else listed as added.
+    A file already in the backup is never overwritten."""
+    known = set(meta["files"]) | set(meta["added"])
     for target in targets:
+        if target in known:
+            continue
         source = install_dir / target
         if source.is_file() and not source.is_symlink():
+            if _target_location(backup, target) is None:
+                raise OSError("unsafe backup path: " + target)
             (backup / target).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(source), str(backup / target))
-            existed.append(target)
-    previous = load_installed().get(kit, {})
-    meta = {
-        "kit": kit,
-        "version": old_version,
-        "replaced_by": new_version,
-        "install_dir": str(install_dir.resolve()),
-        "ref": previous.get("ref", "") if previous.get("dir") == str(install_dir.resolve()) else "",
-        "files": existed,
-        "added": [t for t in targets if t not in existed],
-        "time": _now().isoformat(),
-    }
+            meta["files"].append(target)
+        else:
+            meta["added"].append(target)
+
+
+def _prepare_backup(kit, old_version, new_version, install_dir, targets):
+    """(backup folder, created now, meta) for an update of kit from old_version.
+
+    A complete backup of the same old version for the same folder is kept as it is (only targets it does
+    not mention yet are added). Otherwise a new one is built in a temporary folder and renamed into place.
+    The backup root and the kit backup folder are refused (OSError) when they are symlinks."""
+    root = _private_backup_root()
+    install_dir = install_dir.resolve()
+    backup = root / "{}-{}".format(kit, old_version)
+    if os.path.islink(str(backup)):
+        raise OSError("backup folder is a symlink: " + _display_path(backup))
+    meta = _complete_backup(backup, kit, old_version, install_dir)
+    created = meta is None
+    if created:
+        previous = load_installed().get(kit, {})
+        meta = {
+            "kit": kit,
+            "version": old_version,
+            "install_dir": str(install_dir),
+            "ref": previous.get("ref", "") if previous.get("dir") == str(install_dir) else "",
+            "files": [],
+            "added": [],
+        }
+        building = Path(tempfile.mkdtemp(prefix=".new-" + kit + "-", dir=str(root)))
+        try:
+            _copy_to_backup(install_dir, building, targets, meta)
+            meta.update(replaced_by=new_version, time=_now().isoformat())
+            _write_atomic(building / "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
+            if os.path.lexists(str(backup)):
+                # An incomplete leftover (or one for another folder): nothing restores from it.
+                shutil.rmtree(str(backup))
+            os.rename(str(building), str(backup))
+        except BaseException:
+            shutil.rmtree(str(building), ignore_errors=True)
+            raise
+        return backup, True, meta
+    _copy_to_backup(install_dir, backup, targets, meta)
+    meta.update(replaced_by=new_version, time=_now().isoformat())
     _write_atomic(backup / "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
-    return backup
+    return backup, False, meta
 
 
-def _replace_all(install_dir, staging, backup, targets):
+def _make_backup(kit, old_version, new_version, install_dir, targets):
+    """Back up the targets of install_dir before an update; returns the backup folder."""
+    return _prepare_backup(kit, old_version, new_version, Path(install_dir), targets)[0]
+
+
+def _replace_all(install_dir, staging, backup, targets, meta):
     """Move staged files into place one by one; on any error put back what was already replaced."""
     done = []
     try:
         for target in targets:
-            destination = _target_location(install_dir, target)
-            if destination is None:
-                raise OSError("unsafe install path: " + target)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            # Checked again after creating folders: nothing is ever written through a symlink.
             if _target_location(install_dir, target) is None:
                 raise OSError("unsafe install path: " + target)
-            if (backup / target).exists():
-                shutil.copymode(str(backup / target), str(staging / target))
-            os.replace(str(staging / target), str(destination))
+            saved = backup / target
+            if target in meta["files"] and saved.is_file():
+                os.chmod(str(staging / target), stat.S_IMODE(os.stat(str(saved)).st_mode))
+            _put_file(install_dir, target, staging / target)
             done.append(target)
     except OSError:
-        _restore(install_dir, backup, done)
-        shutil.rmtree(str(backup), ignore_errors=True)
+        try:
+            _restore(install_dir, backup, [t for t in done if t in meta["files"]],
+                     [t for t in done if t not in meta["files"]])
+        except OSError:
+            pass
         return False
     return True
 
 
-def _restore(install_dir, backup, targets):
-    for target in targets:
-        destination = _target_location(install_dir, target)
-        if destination is None:
-            continue
+def _restore(install_dir, backup, files, added):
+    """Put back the backup copy of each of `files` and delete each of `added` (files the update created).
+    A file whose backup copy is missing is left as it is, never deleted. Returns those names."""
+    missing = []
+    for target in files:
         saved = backup / target
-        if saved.is_file():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            temp = destination.parent / ("." + destination.name + ".restore")
-            shutil.copy2(str(saved), str(temp))
-            os.replace(str(temp), str(destination))
-        else:
-            _remove_quietly(destination)
+        if os.path.islink(str(saved)) or not saved.is_file():
+            missing.append(target)
+            continue
+        _copy_into(install_dir, target, saved)
+    for target in added:
+        _remove_target(install_dir, target)
+    return missing
+
+
+def _recover_interrupted():
+    """Finish what a killed update left: for each in-progress marker restore its backup, then drop the
+    marker. Runs under the update lock before anything else. Raises OSError when a restore fails."""
+    root = _backup_root()
+    if os.path.islink(str(root)) or not root.is_dir():
+        return
+    for marker in sorted(root.glob("*" + MARKER_SUFFIX)):
+        folder = root / marker.name[:-len(MARKER_SUFFIX)]
+        meta = _read_backup_meta(folder)
+        install_dir = Path(str(meta.get("install_dir", ""))) if meta else None
+        if install_dir is not None and install_dir.is_absolute() and install_dir.is_dir():
+            missing = _restore(install_dir, folder, meta["files"], meta["added"])
+            _log_line("{} interrupted-update-restored {} missing".format(meta.get("kit"), len(missing)))
+        _remove_quietly(marker)
 
 
 def rollback(kit):
-    """Restore the newest backup of kit and hold back the version it replaced. Returns an exit code."""
+    """Restore the newest backup of kit and hold back the version it replaced. Returns an exit code.
+
+    A file the backup should hold but does not is left as it is and reported, never deleted."""
+    with _update_lock() as held:
+        if not held:
+            print("kit {}: busy, another kit update is running; try again in a minute".format(kit))
+            return 1
+        _recover_interrupted()
+        return _rollback(kit)
+
+
+def _rollback(kit):
     backups = []
     root = _backup_root()
-    if root.is_dir():
+    if root.is_dir() and not os.path.islink(str(root)):
         for folder in root.iterdir():
-            meta = _read_json_file(folder / "meta.json", None)
-            if folder.name.startswith(kit + "-") and isinstance(meta, dict) and meta.get("kit") == kit:
+            meta = _read_backup_meta(folder)
+            if folder.name.startswith(kit + "-") and meta is not None and meta.get("kit") == kit:
                 backups.append((str(meta.get("time", "")), folder, meta))
     if not backups:
         print("kit {}: no backup to restore".format(kit))
@@ -1286,23 +1645,24 @@ def rollback(kit):
     backups.sort(key=lambda item: item[0])
     _, folder, meta = backups[-1]
     install_dir = Path(str(meta.get("install_dir", "")))
-    names = [n for n in meta.get("files", []) if _safe_target_path(n)]
-    added = [n for n in meta.get("added", []) if _safe_target_path(n)]
-    if not install_dir.is_dir():
+    if not install_dir.is_absolute() or not install_dir.is_dir():
         print("kit {}: install folder is gone, nothing restored".format(kit))
         return 1
-    _restore(install_dir, folder, names + added)
-    if _is_int(meta.get("version")) and meta["version"] >= 0:
+    missing = _restore(install_dir, folder, meta["files"], meta["added"])
+    if _valid_version(meta.get("version")) and _own_kit_folder(kit, install_dir):
         ref = meta.get("ref") if isinstance(meta.get("ref"), str) and GIT_REF.fullmatch(meta["ref"]) else ""
         record_install(kit, meta["version"], str(install_dir), ref)
-    config = load_config()
     if _is_int(meta.get("replaced_by")):
         # Without a hold, the next daily check would reinstall the version just rolled back.
+        config = load_config()
         config["held"][kit] = meta["replaced_by"]
         save_config(config)
     shutil.rmtree(str(folder), ignore_errors=True)
     print("kit {} rolled back to {}; version {} is held back (a newer one will still install)".format(
         kit, meta.get("version"), meta.get("replaced_by")))
+    if missing:
+        print("kit {}: {} file(s) had no backup copy and were left as they are: {}".format(
+            kit, len(missing), ", ".join(missing)))
     return 0
 
 
@@ -1347,8 +1707,11 @@ def status():
         print("last send: {} {}".format(kit, stamp))
     for kit, number in sorted(config["issue"].items()):
         print("issue: {} #{}".format(kit, number))
-    for kit, row in sorted(load_installed().items()):
+    rows, ignored = _read_installed()
+    for kit, row in sorted(rows.items()):
         print("installed: {} version {} in {}".format(kit, row["version"], _display_path(row["dir"])))
+    if ignored:
+        print("ignored installed.json rows: {} (not the kit's own folder, or a bad version)".format(ignored))
     for kit, version in sorted(config["held"].items()):
         print("held back: {} version {}".format(kit, version))
     root = _backup_root()
