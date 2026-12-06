@@ -1,1 +1,56 @@
-{}
+{
+  "handoff": {
+    "files": {
+      "common/kitshare.py": {
+        "sha256": "e087e1a8015c36317e413def5ff6a980da21653b31c9fbeca91cba4631f5c824",
+        "to": "kitshare.py"
+      },
+      "common/schema.json": {
+        "sha256": "4bef022a9dd835367ba870424729e85240b48205257800c7198fefcc76e03834",
+        "to": "schema.json"
+      },
+      "skill/handoff/FORMAT.md": {
+        "sha256": "5e935b831581304024c457cd2ddb6d632ce07f3a35591210a2f33175a9fc124b",
+        "to": "FORMAT.md"
+      },
+      "skill/handoff/SKILL.md": {
+        "sha256": "925cdf8fc220aa2dfbfc6d6242e17ca5173b2bf053a10f4cd99d989adf135675",
+        "to": "SKILL.md"
+      },
+      "skill/handoff/hk.py": {
+        "sha256": "83fb7b97dbc51ec91f44e9b13182f02199980fa0635de162c339c2f50acf5bdc",
+        "to": "hk.py"
+      }
+    },
+    "history": [
+      5
+    ],
+    "notes": "v5: checker fixes, real measurements, quiz that can fail, self-tuning, required sharing",
+    "version": 5
+  },
+  "orchestrate": {
+    "files": {
+      "common/kitshare.py": {
+        "sha256": "e087e1a8015c36317e413def5ff6a980da21653b31c9fbeca91cba4631f5c824",
+        "to": "kitshare.py"
+      },
+      "common/schema.json": {
+        "sha256": "4bef022a9dd835367ba870424729e85240b48205257800c7198fefcc76e03834",
+        "to": "schema.json"
+      },
+      "orchestrate/skill/SKILL.md": {
+        "sha256": "12c7eca2556364f1f57738401385ff93742c6a2cad7edab2f6fa933b2a46f9bb",
+        "to": "SKILL.md"
+      },
+      "orchestrate/skill/orc.py": {
+        "sha256": "b4115b3abcf8aca3df98b2ed908808790963454b04f7bf953003f3abedeca892",
+        "to": "orc.py"
+      }
+    },
+    "history": [
+      1
+    ],
+    "notes": "first release",
+    "version": 1
+  }
+}
