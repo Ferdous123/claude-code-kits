@@ -181,5 +181,54 @@ class InstallersRecordTests(InstallAllCase):
         self.assertEqual(kitshare.released_version("handoff", self.tmp / "none.json"), (0, ""))
 
 
+class ResearchWorkflowCopyTests(InstallAllCase):
+    """Card C8-fix item 6: research-workflow is copied from git-tracked files only; without git, secrets
+    and hidden files stay behind. These failed before the fix."""
+
+    def make_source(self, root):
+        skill = root / "research-workflow" / "skill"
+        for rel in ("SKILL.md", "scripts/a.py", ".env", ".env.local", "sub/.envrc", ".hidden/x.md",
+                    "k.key", "c.pem", "scripts/__pycache__/a.cpython.pyc"):
+            (skill / rel).parent.mkdir(parents=True, exist_ok=True)
+            (skill / rel).write_text("x")
+        return skill
+
+    def copied(self, dest):
+        return sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
+
+    def test_zip_download_skips_hidden_and_secret_files_and_says_so(self):
+        source = self.tmp / "zip"
+        self.make_source(source)
+        dest = self.tmp / "dest"
+        with mock.patch.object(install_all, "REPO", source):
+            code, out = install_all.copy_research_workflow(dest)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.copied(dest), ["SKILL.md", "scripts/a.py"])
+        self.assertEqual(len([line for line in out.splitlines() if "not a git checkout" in line]), 1, out)
+
+    def test_git_checkout_copies_tracked_files_only(self):
+        source = self.tmp / "clone"
+        skill = self.make_source(source)
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        dest = self.tmp / "dest"
+        with mock.patch.object(install_all, "REPO", source):
+            code, out = install_all.copy_research_workflow(dest)
+        self.assertNotEqual(code, 0, out)
+        self.assertFalse(dest.exists())
+        subprocess.run(["git", "-C", str(source), "add", "--", str(skill / "SKILL.md")], check=True)
+        with mock.patch.object(install_all, "REPO", source):
+            code, out = install_all.copy_research_workflow(dest)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.copied(dest), ["SKILL.md"])
+        self.assertNotIn("not a git checkout", out)
+
+    def test_usage_gate_installer_never_reaches_the_keychain_in_tests(self):
+        self.assertEqual(os.environ.get("USAGE_GATE_NO_KEYCHAIN"), "1")
+        done = subprocess.run([sys.executable, str(ROOT / "usage-gate" / "install.py")], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("no keychain here", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

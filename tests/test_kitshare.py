@@ -1702,6 +1702,55 @@ class UpdatePathFixTests(KitTestCase):
         self.assertEqual(list(self.outside.iterdir()), [])
         self.assertEqual(self.read("a.py"), "old a.py")
 
+    # 4: state files are read-modify-write under the update lock; last_check only after a completed attempt
+    def test_c8_04_config_changes_are_locked_and_last_check_waits_for_a_completed_attempt(self):
+        kitshare.record_install("example", 3, str(self.kit_dir))
+        self.publish(4, {"a.py": "new a", "b.py": "new b"})
+        real = os.replace
+
+        def killed(src, dst, *args, **kwargs):
+            if os.path.basename(str(dst)) == "b.py" and ".kitshare-" in str(src):
+                raise SystemExit("killed")
+            return real(src, dst, *args, **kwargs)
+        with mock.patch.object(kitshare.os, "replace", side_effect=killed):
+            with self.assertRaises(SystemExit):
+                self.update_all()
+        self.assertNotIn("example", kitshare.load_config()["last_check"])
+        # An hour later the update is not rate-limited: it restores the backup and installs again.
+        results, out = self.update_all(hours=1)
+        self.assertEqual(results, {"example": "updated"}, out)
+        self.assertEqual((self.read("a.py"), self.read("b.py")), ("new a", "new b"))
+        # A change another process saved while a check ran is not lost when the check saves last_check.
+        self.publish(5, {"a.py": "newer a"})
+
+        def other_process_saves(deadline):
+            stored = json.loads((self.home / "config.json").read_text())
+            stored["issue"]["example"] = 42
+            (self.home / "config.json").write_text(json.dumps(stored))
+        with mock.patch.object(kitshare, "_fetch_tuning", side_effect=other_process_saves):
+            results, out = self.update_all(hours=30)
+        self.assertEqual(results, {"example": "updated"}, out)
+        self.assertEqual(kitshare.load_config()["issue"], {"example": 42})
+        self.assertIn("example", kitshare.load_config()["last_check"])
+        # While an update holds the lock, config and installed.json writers wait, then give up unchanged.
+        self.hold_lock()
+        with mock.patch.object(kitshare, "RECORD_WAIT_S", 0.2):
+            code, out = self.quiet(kitshare.main, ["update", "off"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("another kit update is running", out)
+            with self.assertRaises(OSError):
+                kitshare.record_install("example", 7, str(self.kit_dir))
+        self.assertTrue(kitshare.load_config()["auto_update"])
+        self.assertEqual(kitshare.load_installed()["example"]["version"], 5)
+
+    # 8
+    def test_c8_08_spec_describes_lock_backups_and_install_folder_rule(self):
+        text = (ROOT / "docs" / "SHARE-SPEC.md").read_text()
+        for words in ("update.lock", "busy", ".in-progress", "never rebuilt or overwritten", "left as it is",
+                      "CLAUDE_CONFIG_DIR", "<claude home>/usage-gate", "1,000,000", "ignored installed.json rows",
+                      "O_NOFOLLOW", "dst_dir_fd", "mode 120000", "before the first push"):
+            self.assertIn(words, text)
+
 
 @needs_ssh_keygen
 class ReleaseAllAndShipTests(KitTestCase):
@@ -1863,6 +1912,43 @@ class ReleaseAllAndShipTests(KitTestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("nothing to release", out)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+
+    def test_c8_05_symlinks_refused_one_bad_kit_fails_alone_and_ship_checks_before_pushing(self):
+        # Defects of card C8-fix item 5; each failed on the code before the fix.
+        self.first_releases()
+        self.assertEqual(self.release("rw", "--notes", "n", "--add-dir", "rw/skill=.")[0], 0)
+        self.commit_release()
+        os.symlink("../../kit_a/a.py", str(self.repo / "rw" / "skill" / "link.py"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "link")
+        git(self.repo, "push", "-q")
+        code, out = self.release("rw2", "--notes", "n", "--add-dir", "rw/skill=.")
+        self.assertNotEqual(code, 0)
+        self.assertIn("symlink", out)
+        code, out = self.release("kit-c", "--notes", "n", "--file", "rw/skill/link.py")
+        self.assertNotEqual(code, 0)
+        self.assertIn("symlink", out)
+        # --all: rw fails (the symlink), kit-b fails (its listed file was deleted), kit-a still releases.
+        git(self.repo, "rm", "-q", "kit_b/b.py")
+        commit_change(self.repo, {"kit_a/a.py": "a2"})
+        code, out = self.release("--all")
+        self.assertNotEqual(code, 0)
+        self.assertIn("kit-a: released 2", out)
+        self.assertEqual(self.manifest()["kit-a"]["version"], 2)
+        self.assertEqual(self.manifest()["kit-b"]["version"], 5)
+        failed = [line for line in out.splitlines() if line.startswith(("rw:", "kit-b:")) and "unchanged" not in line]
+        self.assertEqual(len(failed), 2, out)
+        self.assertIn("symlink", " ".join(failed))
+        # ship stops before its first push when any kit has a problem.
+        git(self.repo, "checkout", "-q", "--", "releases")
+        commit_change(self.repo, {"kit_a/a.py": "a3"}, push=False)
+        remote = self.remote_head()
+        code, out = self.ship()
+        self.assertNotEqual(code, 0)
+        self.assertIn("kit-b", out)
+        self.assertIn("nothing was pushed", out)
+        git(self.repo, "fetch", "-q")
+        self.assertEqual(self.remote_head(), remote)
 
     def test_ship_default_key_lives_in_the_kits_home(self):
         self.assertEqual(ship.default_key_path(), self.home / "release_key")

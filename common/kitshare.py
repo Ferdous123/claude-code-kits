@@ -65,6 +65,7 @@ SENT_LOG_MAX_LINES = 1000
 STALE_LOCK_S = 120
 MAX_VERSION = 1000000
 RECORD_WAIT_S = 30
+CONFIG_FILL_WAIT_S = 1.0
 MARKER_SUFFIX = ".in-progress"
 # Folder descriptors with O_NOFOLLOW make install writes immune to a folder swapped for a symlink.
 DIR_FD_WRITES = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
@@ -241,13 +242,29 @@ def load_config():
         for key, value in stored.items():
             config.setdefault(key, value)
     if changed:
-        save_config(config)
+        # Filled-in defaults are saved only under the update lock and only when nobody changed the file
+        # meanwhile; otherwise this copy stays in memory and the other writer's file wins.
+        with _update_lock(CONFIG_FILL_WAIT_S) as held:
+            if held and _read_json_file(path, None) == stored:
+                save_config(config)
     return config
 
 
 def save_config(config):
+    """Write config.json as given. State changes go through _change_config (read-modify-write locked)."""
     _ensure_home()
     _write_atomic(kits_home() / "config.json", json.dumps(config, indent=2, sort_keys=True) + "\n")
+
+
+def _change_config(change, wait_s=None):
+    """Read config.json, apply change(config), save it, all under the update lock (the same lock every
+    update holds), so two processes never lose each other's changes. Returns the saved config.
+    Raises OSError when another update holds the lock longer than wait_s (default RECORD_WAIT_S)."""
+    with _held_or_busy(RECORD_WAIT_S if wait_s is None else wait_s):
+        config = load_config()
+        change(config)
+        save_config(config)
+        return config
 
 
 def _install_short(config):
@@ -294,9 +311,20 @@ def _gh_logged_in(gh):
 def setup():
     """Print what is shared, check the GitHub CLI login, and record the result. Returns an exit code."""
     print(CONSENT_TEXT.format(repo=REPOSITORY))
-    config = load_config()
     gh = _find_gh()
-    if gh is None or not _gh_logged_in(gh):
+    passed = gh is not None and _gh_logged_in(gh)
+
+    def record(stored):
+        # A failed run never undoes a completed setup or any choice the user made.
+        stored["setup_done"] = passed
+        if passed:
+            stored["consented"] = True
+    try:
+        config = _change_config(record)
+    except OSError as error:
+        print("kitshare: {}".format(error))
+        return 1
+    if not passed:
         if gh is None:
             print("The GitHub CLI (gh) is not installed. Install it from https://cli.github.com, then run:")
         else:
@@ -306,13 +334,7 @@ def setup():
             print("Then run setup again. The earlier completed setup stays in force.")
         else:
             print("Then run setup again. The kits cannot be used, nothing is sent and nothing updates until then.")
-        # A failed run never undoes a completed setup or any choice the user made.
-        config["setup_done"] = False
-        save_config(config)
         return 1
-    config["setup_done"] = True
-    config["consented"] = True
-    save_config(config)
     print("Setup done. Sharing is on (required) and automatic updates are {}.".format(
         _on_off(config["auto_update"])))
     return 0
@@ -350,8 +372,7 @@ def ensure_setup():
             return True
         today = _now().date().isoformat()
         if config.get("setup_nag_day") != today:
-            config["setup_nag_day"] = today
-            save_config(config)
+            _change_config(lambda stored: stored.update(setup_nag_day=today), wait_s=1.0)
             print("kitshare: sharing and updates are not set up; with the user, run: " + _setup_command())
         return False
     except Exception:
@@ -582,8 +603,7 @@ def flush(background=True):
             return
         if not _waited(config, "send_scheduled", SEND_SCHEDULED_FOR):
             return
-        config["send_scheduled"] = _now().isoformat()
-        save_config(config)
+        _change_config(lambda stored: stored.update(send_scheduled=_now().isoformat()), wait_s=1.0)
         _spawn_detached([sys.executable, str(Path(__file__).resolve()), "_send"])
     except Exception:
         return
@@ -773,13 +793,13 @@ def _send_batch():
     _log_send(kit, ok, len(batch))
     if not ok:
         return
-    config = load_config()
-    config["last_send"][kit] = _now().isoformat()
-    if not _is_int(issue_number):
-        match = re.search(rb"/issues/(\d{1,9})\s*$", output)
+    match = None if _is_int(issue_number) else re.search(rb"/issues/(\d{1,9})\s*$", output)
+
+    def sent(stored):
+        stored["last_send"][kit] = _now().isoformat()
         if match:
-            config["issue"][kit] = int(match.group(1))
-    save_config(config)
+            stored["issue"][kit] = int(match.group(1))
+    _change_config(sent)
     sent_ids = {row["row"] for row in batch}
     # Never rewrite the outbox unlocked. If the lock stays busy the rows stay and are sent again later;
     # the pool drops the duplicates by row id.
@@ -1231,9 +1251,8 @@ def check_update(kit, current_version, install_dir):
 
 def _mark_checked(kit):
     """Save the time of a completed check (re-read under the lock, so no other change is lost)."""
-    config = load_config()
-    config["last_check"][kit] = _now().isoformat()
-    save_config(config)
+    stamp = _now().isoformat()
+    _change_config(lambda stored: stored["last_check"].update({kit: stamp}))
 
 
 def _check_update(kit, current_version, install_dir, deadline):
@@ -1654,9 +1673,7 @@ def _rollback(kit):
         record_install(kit, meta["version"], str(install_dir), ref)
     if _is_int(meta.get("replaced_by")):
         # Without a hold, the next daily check would reinstall the version just rolled back.
-        config = load_config()
-        config["held"][kit] = meta["replaced_by"]
-        save_config(config)
+        _change_config(lambda stored: stored["held"].update({kit: meta["replaced_by"]}))
     shutil.rmtree(str(folder), ignore_errors=True)
     print("kit {} rolled back to {}; version {} is held back (a newer one will still install)".format(
         kit, meta.get("version"), meta.get("replaced_by")))
@@ -1722,9 +1739,11 @@ def status():
 
 
 def _set_auto_update(value):
-    config = load_config()
-    config["auto_update"] = value == "on"
-    save_config(config)
+    try:
+        _change_config(lambda stored: stored.update(auto_update=value == "on"))
+    except OSError as error:
+        print("kitshare: {}".format(error))
+        return 1
     print("auto-update: {}".format(value))
     return 0
 

@@ -95,7 +95,27 @@ def load_settings(path):
         raise SystemExit("error: {} is not valid JSON; fix it first, nothing changed".format(path))
     if not isinstance(data, dict):
         raise SystemExit("error: {} is not a JSON object; nothing changed".format(path))
+    problem = hooks_shape_problem(data)
+    if problem:
+        raise SystemExit("error: {}: {}; fix it first, nothing changed".format(path, problem))
     return data
+
+
+def hooks_shape_problem(settings):
+    """A short reason when the "hooks" part of settings has a shape this installer cannot merge into
+    safely (it must be {event: [{"matcher": ..., "hooks": [{...}, ...]}, ...]}); None when it is fine."""
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return '"hooks" is not an object'
+    for event in ("PreToolUse", SESSION_EVENT):
+        entries = hooks.get(event, [])
+        if not isinstance(entries, list):
+            return '"hooks.{}" is not a list'.format(event)
+        for entry in entries:
+            inner = entry.get("hooks", []) if isinstance(entry, dict) else None
+            if not isinstance(inner, list) or not all(isinstance(hook, dict) for hook in inner):
+                return '"hooks.{}" has an entry of an unexpected shape'.format(event)
+    return None
 
 
 def record_version(dest):
@@ -103,7 +123,10 @@ def record_version(dest):
     sys.path.insert(0, str(REPO / "common"))
     import kitshare
     version, ref = kitshare.released_version("orchestrate", REPO / "releases" / "manifest.json")
-    kitshare.record_install("orchestrate", version, str(dest), ref)
+    try:
+        kitshare.record_install("orchestrate", version, str(dest), ref)
+    except (ValueError, OSError) as error:
+        print("orchestrate: installed version not recorded ({})".format(error))
 
 
 def main(argv=None):
@@ -120,14 +143,19 @@ def main(argv=None):
     base = claude_dir(args.project)
     dest = base / "skills" / "orchestrate"
     prefix = "would " if args.dry_run else ""
+    settings_path = base / "settings.json"
+    if args.hook:
+        try:
+            settings = load_settings(settings_path)
+        except SystemExit as stop:
+            print(stop.code)
+            return 1
     for name, source in SOURCES.items():
         print("{}copy {} -> {}".format(prefix, source.relative_to(REPO).as_posix(), dest / name))
         if not args.dry_run:
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(source), str(dest / name))
     if args.hook:
-        settings_path = base / "settings.json"
-        settings = load_settings(settings_path)
         result = merge_hook(settings, hook_command(dest))
         print("{}hook {} in {}: PreToolUse {} -> {}".format(
             prefix, result, settings_path, HOOK_MATCHER, hook_command(dest)))

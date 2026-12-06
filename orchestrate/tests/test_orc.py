@@ -1643,6 +1643,29 @@ class InstallTests(OrcCase):
         self.assertEqual(ours["hooks"][0]["timeout"], 10)
         self.assertRegex(ours["hooks"][0]["command"], r'^python3? ".*/orc\.py" hook-session$')
 
+    def test_settings_with_unexpected_hook_shapes_are_refused_unchanged(self):
+        # Card C8-fix item 7: these crashed with a traceback before the fix.
+        target = self.tmp / "target"
+        settings = target / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        shapes = ['{"hooks": []}', '{"hooks": {"SessionStart": {"x": 1}}}',
+                  '{"hooks": {"SessionStart": [{"hooks": "str"}]}}', '{"hooks": {"PreToolUse": ["text"]}}',
+                  '{"hooks": {"PreToolUse": [{"hooks": [7]}]}}']
+        for text in shapes:
+            settings.write_text(text)
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+                try:
+                    code = self.install.main(["--hook", "--project", str(target)])
+                except SystemExit as stop:
+                    code = stop.code
+                    buffer.write(str(stop.code))
+            self.assertNotEqual(code, 0, text)
+            self.assertNotIn("Traceback", buffer.getvalue())
+            self.assertIn("nothing changed", buffer.getvalue(), text)
+            self.assertEqual(len(buffer.getvalue().strip().splitlines()), 1, buffer.getvalue())
+            self.assertEqual(settings.read_text(), text)
+
     def test_session_hook_is_updated_in_place(self):
         target = self.tmp / "target"
         settings = target / ".claude" / "settings.json"

@@ -35,6 +35,7 @@ SIGNATURE = Path("releases") / "manifest.json.sig"
 MAX_HISTORY = 100
 SIGN_TIMEOUT_S = 300
 GIT_TIMEOUT_S = 60
+SYMLINK_MODE = "120000"
 
 
 class ReleaseError(Exception):
@@ -60,6 +61,11 @@ def _repo_file(root, repo_path):
     """Resolve a repo path, refusing anything that leaves the repo or is not a plain file."""
     if not kitshare.SAFE_REPO_PATH.fullmatch(repo_path) or ".." in repo_path.split("/"):
         raise ReleaseError("unsafe repo path: " + repo_path)
+    current = root
+    for segment in repo_path.split("/"):
+        current = current / segment
+        if current.is_symlink():
+            raise ReleaseError("symlink, never released: " + repo_path)
     path = (root / repo_path).resolve()
     if root.resolve() not in path.parents or not path.is_file():
         raise ReleaseError("not a file in the repo: " + repo_path)
@@ -102,6 +108,13 @@ def refuse_unreleasable(root, repo_paths):
         raise ReleaseError("HEAD is not on any remote branch: push first")
 
 
+def refuse_symlink_at_ref(root, ref, repo_path):
+    """Refuse a path git records as a symlink (mode 120000) at commit ref: its bytes are only the link text."""
+    code, out = _git(root, ["ls-tree", "-z", ref, "--", repo_path])
+    if code == 0 and out.split(" ", 1)[0] == SYMLINK_MODE:
+        raise ReleaseError("symlink, never released: " + repo_path)
+
+
 def file_at_ref(root, ref, repo_path):
     """The bytes of repo_path at commit ref (`git show <ref>:<path>`)."""
     if not kitshare.SAFE_REPO_PATH.fullmatch(repo_path) or ".." in repo_path.split("/"):
@@ -133,12 +146,20 @@ def _parse_dir_spec(spec):
 
 
 def tracked_files(root, repo_dir, ref="HEAD"):
-    """Every file git tracks under repo_dir at commit ref (sorted repo paths)."""
-    code, out = _git(root, ["ls-tree", "-r", "--name-only", "-z", ref, "--", repo_dir + "/"])
-    files = sorted(name for name in out.split("\0") if name) if code == 0 else []
+    """Every file git tracks under repo_dir at commit ref (sorted repo paths). A symlink is refused."""
+    code, out = _git(root, ["ls-tree", "-r", "-z", ref, "--", repo_dir + "/"])
+    files = []
+    for line in (out.split("\0") if code == 0 else []):
+        if not line:
+            continue
+        # "<mode> <type> <object>\t<path>"
+        info, _, name = line.partition("\t")
+        if info.split(" ", 1)[0] == SYMLINK_MODE:
+            raise ReleaseError("symlink, never released: " + name)
+        files.append(name)
     if not files:
         raise ReleaseError("no files tracked by git under " + repo_dir)
-    return files
+    return sorted(files)
 
 
 def _dir_file_specs(root, dirs, ref="HEAD"):
@@ -176,6 +197,7 @@ def build_entry(root, version, notes, file_specs, ref=None):
             sha = _sha256_file(_repo_file(root, repo_path))
         else:
             _repo_file(root, repo_path)
+            refuse_symlink_at_ref(root, ref, repo_path)
             sha = hashlib.sha256(file_at_ref(root, ref, repo_path)).hexdigest()
         files[repo_path] = {"sha256": sha, "to": target}
     entry = {"version": version, "notes": notes, "files": files}
@@ -255,38 +277,62 @@ def release(root, kit, version, notes, file_specs, key_path, dir_specs=()):
     print("released {} version {} ({} files), signed".format(kit, entry["version"], len(entry["files"])))
 
 
+def _plan_all(root, notes):
+    """(manifest, changed, unchanged, failed) for --all at HEAD. changed: [(kit, new entry, repo paths)];
+    unchanged: [kit]; failed: ["<kit>: <problem>"], one per kit whose entry cannot be built."""
+    manifest = _load_manifest(root)
+    ref = head_commit(root)
+    changed, unchanged, failed = [], [], []
+    for kit, old in sorted(manifest.items()):
+        try:
+            if not kitshare.KIT_NAME.fullmatch(kit) or kitshare.parse_manifest_entry(old) is None:
+                raise ReleaseError("manifest entry not valid")
+            file_specs, dirs = _entry_lists(old)
+            entry = _next_entry(root, old, None, notes, file_specs, dirs, ref)
+        except ReleaseError as error:
+            failed.append("{}: {}".format(kit, error))
+            continue
+        if entry["files"] == old["files"]:
+            unchanged.append(kit)
+            continue
+        paths = [_parse_file_spec(spec)[0] for spec in file_specs] + list(dirs)
+        changed.append((kit, entry, paths))
+    return manifest, changed, unchanged, failed
+
+
+def problems_all(root, notes=""):
+    """The "<kit>: <problem>" lines --all would fail with, changing nothing (ship runs it before pushing)."""
+    return _plan_all(root, notes or "update")[3]
+
+
 def release_all(root, notes, key_path, dry_run=False):
     """Release every kit in the manifest whose files at HEAD differ from its release (same file list,
     folders listed again, version + 1). Prints one line per kit; signs once. Returns [(kit, version)]
-    of the kits released (or that would be, with dry_run)."""
+    of the kits released (or that would be, with dry_run). A problem in one kit fails that kit only:
+    the others are released, then ReleaseError lists one line per failed kit."""
     if not dry_run and not key_path:
         raise ReleaseError("give the signing key with --key or env KITS_RELEASE_KEY")
-    notes = notes or "update"
-    manifest = _load_manifest(root)
-    ref = head_commit(root)
-    changed = []
-    lines = []
-    for kit, old in sorted(manifest.items()):
-        if not kitshare.KIT_NAME.fullmatch(kit) or kitshare.parse_manifest_entry(old) is None:
-            raise ReleaseError("{}: manifest entry not valid".format(kit))
-        file_specs, dirs = _entry_lists(old)
-        entry = _next_entry(root, old, None, notes, file_specs, dirs, ref)
-        if entry["files"] == old["files"]:
-            lines.append("{}: unchanged".format(kit))
-            continue
-        changed.append((kit, entry, file_specs, dirs))
-        lines.append("{}: {} {}".format(kit, "would release" if dry_run else "released", entry["version"]))
-    if changed and not dry_run:
-        paths = []
-        for _, _, file_specs, dirs in changed:
-            paths += [_parse_file_spec(spec)[0] for spec in file_specs] + list(dirs)
-        refuse_unreleasable(root, paths)
-        for kit, entry, _, _ in changed:
+    manifest, changed, unchanged, failed = _plan_all(root, notes or "update")
+    ready = []
+    for kit, entry, paths in changed:
+        if not dry_run:
+            try:
+                refuse_unreleasable(root, paths)
+            except ReleaseError as error:
+                failed.append("{}: {}".format(kit, error))
+                continue
+        ready.append((kit, entry))
+    if ready and not dry_run:
+        for kit, entry in ready:
             manifest[kit] = entry
         _write_signed(root, manifest, key_path)
-    for line in lines:
-        print(line)
-    return [(kit, entry["version"]) for kit, entry, _, _ in changed]
+    for kit in unchanged:
+        print("{}: unchanged".format(kit))
+    for kit, entry in ready:
+        print("{}: {} {}".format(kit, "would release" if dry_run else "released", entry["version"]))
+    if failed:
+        raise ReleaseError("{} kit(s) not released:\n".format(len(failed)) + "\n".join(failed))
+    return [(kit, entry["version"]) for kit, entry in ready]
 
 
 def check(root):

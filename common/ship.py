@@ -3,7 +3,8 @@
 
   python3 common/ship.py [--dry-run] [--key <private key>] [--notes "one line"]
 
-1. Refuses while the working tree has uncommitted or untracked changes.
+1. Refuses while the working tree has uncommitted or untracked changes, or while any kit cannot be
+   released (a deleted listed file, an unsafe name, a symlink): nothing is pushed then.
 2. `git push` (releases are fetched from a commit that is on the remote).
 3. `release.py --all`: every kit whose files changed since its release gets version + 1, signed with the
    key from --key, env KITS_RELEASE_KEY, or the default <kits home>/release_key (~/.claude/kits/release_key).
@@ -51,7 +52,11 @@ def dry_run(root, key, notes):
     print("  signing key: {} ({})".format(kitshare._display_path(key), "found" if key.is_file() else "missing"))
     print("  1. git push")
     print("  2. release.py --all:")
-    release.release_all(root, notes, None, dry_run=True)
+    try:
+        release.release_all(root, notes, None, dry_run=True)
+    except release.ReleaseError as error:
+        print("  a real run stops before pushing: " + str(error))
+        return 1
     print("  3. commit releases/ if it changed (\"Release: <kit> <n>, ...\"), then git push")
     print("  4. release.py --check")
     return 0
@@ -64,6 +69,9 @@ def ship(root, key, notes):
     if not key.is_file():
         raise ShipError("signing key not found: {} (give --key or env KITS_RELEASE_KEY)".format(
             kitshare._display_path(key)))
+    problems = release.problems_all(root, notes)
+    if problems:
+        raise ShipError("a kit cannot be released, nothing was pushed:\n" + "\n".join(problems))
     _git_ok(root, ["push", "-q"], "git push")
     released = release.release_all(root, notes, str(key))
     if released:

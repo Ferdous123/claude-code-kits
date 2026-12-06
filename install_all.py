@@ -5,7 +5,8 @@
 
 In order: the handoff installer (install.py), the orchestrate installer with --hook, usage-gate/install.py,
 and research-workflow (git-tracked files of research-workflow/skill/ copied to
-~/.claude/skills/research-workflow/, sub-folders kept). After each kit it records the kit's version and
+~/.claude/skills/research-workflow/, sub-folders kept; without git, every file except hidden ones, .env*,
+*.key, *.pem and __pycache__). After each kit it records the kit's version and
 release commit from releases/manifest.json in ~/.claude/kits/installed.json (0 and empty when the kit is
 not released yet), so the daily signed update keeps it current. It stops at the first failure and shows
 that installer's output. It uses no network. Standard library only.
@@ -26,8 +27,12 @@ KITS = ["handoff", "orchestrate", "usage-gate", "research-workflow"]
 MANIFEST = REPO / "releases" / "manifest.json"
 RW_SOURCE = "research-workflow/skill"
 SETUP_COMMAND = "python3 ~/.claude/skills/handoff/kitshare.py setup"
-# Files never copied when git cannot list the tracked ones (a download without git history).
-JUNK_NAMES = {"__pycache__", ".DS_Store"}
+# Without git (a zip download) everything is copied except hidden files and folders (.env* among them),
+# key files and caches.
+SKIPPED_SUFFIXES = (".key", ".pem", ".pyc")
+SKIPPED_FOLDERS = {"__pycache__"}
+NOT_GIT_NOTE = ("research-workflow: not a git checkout, so every file was copied except hidden files, "
+                ".env*, *.key, *.pem and __pycache__")
 
 
 def install_dir(kit):
@@ -59,22 +64,39 @@ def run_command(command):
     return done.returncode, done.stdout.decode("utf-8", errors="replace")
 
 
-def research_files():
-    """Repo paths (relative to research-workflow/skill/) of the files to copy: the git-tracked ones."""
+def _git(args):
+    """(exit code, stdout bytes) of git in REPO; (1, b"") when git is missing."""
     try:
-        done = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", RW_SOURCE + "/"],
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        names = [n for n in done.stdout.decode("utf-8").split("\0") if n] if done.returncode == 0 else []
+        done = subprocess.run(["git", "-C", str(REPO)] + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
-        names = []
-    if names:
+        return 1, b""
+    return done.returncode, done.stdout
+
+
+def is_git_checkout():
+    """True when REPO is the top of a git checkout (not, for example, an unpacked zip download)."""
+    code, out = _git(["rev-parse", "--show-toplevel"])
+    return code == 0 and Path(out.decode("utf-8").strip()).resolve() == REPO.resolve()
+
+
+def _skipped_without_git(parts):
+    name = parts[-1]
+    return (any(part.startswith(".") for part in parts) or bool(SKIPPED_FOLDERS & set(parts))
+            or name.endswith(SKIPPED_SUFFIXES))
+
+
+def research_files():
+    """Repo paths (relative to research-workflow/skill/) of the files to copy: in a git checkout only the
+    git-tracked ones; otherwise every file except hidden ones, .env*, *.key, *.pem and caches."""
+    if is_git_checkout():
+        code, out = _git(["ls-files", "-z", "--", RW_SOURCE + "/"])
+        names = [n for n in out.decode("utf-8").split("\0") if n] if code == 0 else []
         return sorted(name[len(RW_SOURCE) + 1:] for name in names)
-    # No git (for example a downloaded zip): every file except caches.
     source = REPO / RW_SOURCE
     found = []
     for path in source.rglob("*"):
         parts = path.relative_to(source).parts
-        if path.is_file() and not JUNK_NAMES & set(parts) and path.suffix != ".pyc":
+        if path.is_file() and not path.is_symlink() and not _skipped_without_git(parts):
             found.append(path.relative_to(source).as_posix())
     return sorted(found)
 
@@ -95,12 +117,16 @@ def copy_research_workflow(destination):
         shutil.copyfile(str(source), str(temporary))
         os.replace(str(temporary), str(target))
         changed += 1
-    return 0, "research-workflow in {}: {} file(s) changed\n".format(destination, changed)
+    note = "" if is_git_checkout() else NOT_GIT_NOTE + "\n"
+    return 0, note + "research-workflow in {}: {} file(s) changed\n".format(destination, changed)
 
 
 def record(kit):
     version, ref = kitshare.released_version(kit, MANIFEST)
-    kitshare.record_install(kit, version, str(install_dir(kit)), ref)
+    try:
+        kitshare.record_install(kit, version, str(install_dir(kit)), ref)
+    except (ValueError, OSError) as error:
+        print("{}: installed version not recorded ({})".format(kit, error))
     return version
 
 
@@ -176,6 +202,8 @@ def main(argv=None):
             print("install_all: {} failed (exit {}); stopped. Its output:".format(kit, code))
             print(output.rstrip())
             return 1
+        if NOT_GIT_NOTE in output:
+            print(NOT_GIT_NOTE)
         version = record(kit)
         print("{}: installed in {} (version {})".format(kit, kitshare._display_path(install_dir(kit)), version))
     for line in ending(kits):
