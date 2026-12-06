@@ -436,8 +436,16 @@ class TestQuiz(V5Case):
         out = self.hk_ok("quiz")
         self.assertRegex(out.split("\n")[0], r"^QUIZ seed \d+:")
 
+    def true_answers(self, seed):
+        """A careful reader's answers (git's view), computed in-process so no key is ever printed."""
+        root, cfg = hk.setup(self.p.work)
+        picked = hk.quiz_pick(hk.quiz_facts(root, cfg), seed)
+        return "\n".join("%d. %s" % (n, fact[2]) for n, fact in enumerate(picked, start=1)) + "\n"
+
     def test_key_answers_grade_full_marks_and_record_takes_the_grade(self):
-        key = self.hk_ok("key", "--seed", "7")
+        # fix 2, item 8: the grade needs a stored quiz and answers not taken from a printed key.
+        self.hk_ok("quiz", "--seed", "7")
+        key = self.true_answers(7)
         out = self.hk_ok("grade", self.answers_file(key), "--seed", "7")
         self.assertEqual(out.strip().split("\n")[-1], "GRADE 8/8")
         self.hk_ok("record", "--coldstart", "8/8", "--coldstart-model", "smallest")
@@ -446,6 +454,7 @@ class TestQuiz(V5Case):
                           row["coldstart_model"]), ("8/8", "8", "8", "smallest"))
 
     def test_grading_ignores_case_spacing_and_backticks(self):
+        self.hk_ok("quiz", "--seed", "7")
         key = self.hk_ok("key", "--seed", "7")
         messy = "\n".join("%s  `%s` " % (l.split(". ", 1)[0] + ".", l.split(". ", 1)[1].upper())
                           for l in key.strip().split("\n"))
@@ -456,6 +465,7 @@ class TestQuiz(V5Case):
         code, _, err = self.p.hk("record", "--coldstart", "6/6")
         self.assertEqual(code, 2, err)
         self.assertIn("hk grade", err)
+        self.hk_ok("quiz", "--seed", "7")
         self.hk_ok("grade", self.answers_file("1. wrong\n"), "--seed", "7")
         code, _, err = self.p.hk("record", "--coldstart", "8/8")
         self.assertEqual(code, 2, err)
@@ -467,6 +477,7 @@ class TestQuiz(V5Case):
     def test_e8_false_state_fact_and_stale_step_1_score_below_full_marks(self):
         """E8: a careful reader answering from a handoff with a false State commit and a merged step-1
         branch must score below full marks, because the key comes from git and the ledger."""
+        self.hk_ok("quiz", "--seed", "1")
         clean = self.hk_ok("key", "--seed", "1", "--as-written")
         out = self.hk_ok("grade", self.answers_file(clean), "--seed", "1")
         self.assertIn("GRADE 8/8", out)
@@ -478,6 +489,7 @@ class TestQuiz(V5Case):
         self.p.git("merge", "-q", "--no-edit", "--no-ff", "task-1")
         self.p.push()
         self.p.replace("docs/HANDOFF.md", "Main: main @ %s" % self.p.s1, "Main: main @ %s" % self.p.s2)
+        self.hk_ok("quiz", "--seed", "1")
         written = self.hk_ok("key", "--seed", "1", "--as-written")
         out = self.hk_ok("grade", self.answers_file(written), "--seed", "1")
         self.assertIn("GRADE 6/8", out)
@@ -535,7 +547,8 @@ class TestTuneApply(V5Case):
         self.assertEqual(self.metrics_rows()[-1]["tune_applied"], "1")
 
     def test_apply_drops_a_read_when_row_never_fetched(self):
-        self.write_metrics([{}] * 6)
+        # Six rows that measured their fetches with hooks on (fix 2, item 1).
+        self.write_metrics([{"hooks": "yes", "fetched_count": "0"}] * 6)
         out = self.hk_ok("tune", "--apply")
         self.assertIn("APPLIED drop Read-when row docs/lessons/core.md", out)
         self.assertNotIn("docs/lessons/core.md", self.p.read("docs/HANDOFF.md"))
@@ -811,7 +824,8 @@ class TestSharing(V5Case):
         self.assertIn("reinstall the kit with install.py", out)
 
     def test_tasks_changed_is_a_metrics_column(self):
-        self.assertEqual(hk.METRICS_COLUMNS[-1], "tasks_changed")
+        # Columns are only appended, so tasks_changed keeps the place it was added at.
+        self.assertEqual(hk.METRICS_COLUMNS.index("tasks_changed"), 33)
         self.hk_ok("record")
         self.assertRegex(self.metrics_rows()[-1]["tasks_changed"], r"^\d+$")
 
@@ -850,6 +864,103 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.decode("utf-8", "replace")
 
+
+# ------------------------------------------------------------------ fix 2: the real-project replay
+
+class TestReplayFixes(V5Case):
+    """Card C2-fix2: each test was red before its fix."""
+
+    def test_fix1_drop_without_hook_evidence_stays_a_proposal(self):
+        """1: v4-style rows ('-'), hooks=no rows, or rows without fetched_count never drop a Read-when row."""
+        before = self.p.read("docs/HANDOFF.md")
+        for rows in ([{}] * 6,
+                     [{"hooks": "no", "fetched_count": "0"}] * 6,
+                     [{"hooks": "yes", "fetched_count": "0"}] * 5 + [{"hooks": "yes"}]):
+            self.write_metrics(rows)
+            out = self.hk_ok("tune", "--apply")
+            self.assertIn("PROPOSE drop Read-when row docs/lessons/core.md", out)
+            self.assertEqual(before, self.p.read("docs/HANDOFF.md"))
+
+    def test_fix1_hook_read_counts_as_a_fetch(self):
+        """1: a Read-tool read of a Read-when file seen by the hook counts as fetching that ref."""
+        self.hook("hook-read", self.read_event("docs/lessons/core.md"))
+        self.hk_ok("record")
+        row = self.metrics_rows()[-1]
+        self.assertIn("docs/lessons/core.md", row["fetched"].split(";"))
+        self.assertEqual(row["fetched_count"], str(len(row["fetched"].split(";"))))
+
+    def test_fix2_apply_never_adds_secret_ignored_untracked_or_hk_files(self):
+        """2: tune --apply adds no environment, secret-looking, ignored, untracked or .hk/ file."""
+        self.p.write(".env", "SECRET_KEY=abc\n")
+        self.p.write(".gitignore", ".hk/\n.env\n")
+        self.p.write("config/api_token.txt", "x\n")
+        self.p.commit_push("ignore env, tracked token file")
+        self.p.write(".hk/ledger.tsv", "")
+        self.p.write("notes.md", "untracked\n")
+        names = ".env;.hk/ledger.tsv;notes.md;config/api_token.txt"
+        self.write_metrics([{"offmap": names}, {"offmap": names}])
+        self.hk_ok("tune", "--apply")
+        text = self.p.read("docs/HANDOFF.md")
+        for name in names.split(";"):
+            self.assertNotIn("`%s`" % name, text)
+
+    def test_fix3_tune_apply_waits_for_the_archive(self):
+        """3: tune --apply never edits the recorded handoff before it is archived, so C18 stays clean."""
+        self.write_metrics([{"boot_chars": "1000"}, {"boot_chars": "2000"},
+                            {"boot_chars": "3000", "commit": self.p.s2}])
+        self.p.commit_push("metrics rows")
+        before = self.p.read("docs/HANDOFF.md")
+        out = self.hk_ok("tune", "--apply")
+        self.assertIn("PROPOSE trim Read first", out)
+        self.assertIn("archive", out)
+        self.assertEqual(before, self.p.read("docs/HANDOFF.md"))
+        self.archive_current()
+        out = self.hk_ok("tune", "--apply")
+        self.assertIn("APPLIED trim Read first", out)
+        self.p.commit_push("archive, then tune the new handoff")
+        self.assertOk()
+
+    def init_project(self):
+        """A fresh repository with the hk init files committed and pushed."""
+        fresh = TestInit.fresh_project(self)
+        fresh.hk("init")
+        fresh.commit_push("hk init")
+        return fresh
+
+    def test_fix4_skeleton_is_never_the_anchor_baseline(self):
+        """4: filling the hk init skeleton's TODO Anchor lines needs no invented Anchor change."""
+        fresh = self.init_project()
+        fresh.write("docs/HANDOFF.md", fresh.read("docs/HANDOFF.md").replace("TODO", "Filled"))
+        fresh.commit_push("first real handoff")
+        code, out = fresh.check()
+        self.assertNotIn("FAIL C4 ", out)
+
+    def test_fix4_a_todo_left_in_the_handoff_fails(self):
+        """4: any TODO left in a handoff is a FAIL (C19)."""
+        self.p.replace("docs/HANDOFF.md", "Mac only.", "TODO this machine.")
+        self.p.commit_push("todo")
+        out = self.assertFails("C19")
+        self.assertIn("line", out)
+
+    def test_fix4_fresh_skeleton_fails_only_on_its_todos(self):
+        """4: the untouched skeleton shows the empty-ledger checks as NOT RUN with a fix hint, not as FAILs."""
+        fresh = self.init_project()
+        code, out = fresh.check()
+        self.assertEqual(set(re.findall(r"^FAIL (C\d+) ", out, re.M)), set(["C19"]), out)
+        for check_id in ("C9", "C13"):
+            line = [l for l in out.split("\n") if l.startswith("WARN %s NOT RUN" % check_id)]
+            self.assertTrue(line and " | fix: " in line[0], out)
+
+    def test_fix4_init_adds_no_sample_brief_beside_existing_briefs(self):
+        """4: hk init on a project that already has briefs adds no first-step brief."""
+        fresh = TestInit.fresh_project(self)
+        fresh.write("docs/briefs/real-task.md", "# Brief: real-task\n")
+        fresh.commit_push("existing brief")
+        code, out, err = fresh.hk("init")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("first-step", out)
+        self.assertFalse(os.path.exists(fresh.path("docs/briefs/first-step.md")))
+        self.assertNotIn("first-step.md", fresh.read("docs/HANDOFF.md"))
 
 if __name__ == "__main__":
     unittest.main()

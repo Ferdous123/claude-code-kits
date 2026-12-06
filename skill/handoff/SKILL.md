@@ -38,11 +38,13 @@ The only part that comes from this session's memory. `.hk/delta.md`, 40 lines at
 2. Lessons: one line per mistake with its area. Keep the newest 30 in the lessons file; move older lines to the area files. A lesson seen twice becomes a check or a test, noted as a next step. Offer lessons that apply beyond this project for the assistant's persistent memory.
 3. Machines file: update this machine's entry if anything changed.
 4. Decision log: this session's decisions, with ids.
-5. Tune: run `hk learned` and follow its notes, then `hk tune --apply`. It applies the read-map proposals itself (each logged as a learned row with its evidence) and prints the rest, at most 12, each with its evidence. Apply by hand only those that change the context map or a learned-notes file. Changes to `hk.py`, `SKILL.md` or `FORMAT.md` follow section 10, never a tune proposal applied in place. Do not add a learned note without the evidence `hk tune` printed.
+5. Tune comes in section 5, after the old handoff is archived: `hk tune --apply` edits the new handoff and applies nothing while the recorded handoff is not in the archive.
 
 ## 5. Write the handoff from evidence
 
-Move the old handoff to `docs/handoffs/<date>.md`. Then:
+Move the old handoff to `docs/handoffs/<date>.md`. Then tune: run `hk learned` and follow its notes, then `hk tune --apply`. It applies the read-map proposals itself (each logged as a learned row with its evidence) and prints the rest, at most 12, each with its evidence. Apply by hand only those that change the context map or a learned-notes file. Changes to `hk.py`, `SKILL.md` or `FORMAT.md` follow section 10, never a tune proposal applied in place. Do not add a learned note without the evidence `hk tune` printed.
+
+Then write the new handoff:
 
 - If three or more tasks changed state this session, spawn one middle-model agent with a clean context. Give it only: the output of `hk facts`, the delta, the previous handoff, `FORMAT.md`. It writes the new handoff and the brief for row 1 of Next. Review its `git diff`, not the whole file; correct a fact only by pointing at evidence.
 - Otherwise edit the handoff yourself.

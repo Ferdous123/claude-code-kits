@@ -74,7 +74,9 @@ METRICS_COLUMNS = ["time", "machine", "commit", "boot_chars", "handoff_chars", "
                    # v5 part 3: session measurements
                    "check_runs", "check_seconds", "model", "session_tokens", "repo", "hooks",
                    # v5 sharing: Next, Parked and Exists rows changed since the previous recorded handoff
-                   "tasks_changed"]
+                   "tasks_changed",
+                   # v5 fix 2: how many refs were fetched (hk get or a hook-seen read); '-' means not measured
+                   "fetched_count"]
 METRICS_V4_WIDTH = 12
 # Why the working session found the previous handoff lacking (hk miss). A closed list, so it can be pooled.
 MISS_TAGS = ("missing_state", "wrong_next", "stale_ref", "missing_rule", "wrong_fact", "had_to_ask_owner")
@@ -110,6 +112,7 @@ CHECK_MEANINGS = {
     "C16": "a Questions or Findings cross-reference is wrong",
     "C17": "a State 'Merged' line names a commit that is not merged",
     "C18": "the previous handoff was replaced without being archived",
+    "C19": "a TODO placeholder is left in the handoff",
 }
 # One-line fix hint printed at the end of every FAIL line of that check.
 FIX_HINTS = {
@@ -131,6 +134,7 @@ FIX_HINTS = {
     "C16": "make Blocks name an existing Next row and Findings.File an existing path",
     "C17": "list only commits that are ancestors of the pushed tip on a Merged line",
     "C18": "copy the previously recorded handoff into the archive folder (git show <commit>:<handoff>)",
+    "C19": "replace every TODO in the handoff with the real text",
 }
 # What each check counts; a check that examined zero of these is NOT RUN, which fails the verdict.
 EXAMINED_ITEMS = {
@@ -139,10 +143,12 @@ EXAMINED_ITEMS = {
     "C8": "boot builds", "C9": "Exists rows", "C10": "Parked rows and remote branches",
     "C11": "CONTEXT_MAP rows", "C12": ".gitignore files", "C13": "ledger rows",
     "C14": "handoff files", "C15": "learned file locations", "C16": "Questions/Findings tables",
-    "C17": "State lines", "C18": "handoff versions",
+    "C17": "State lines", "C18": "handoff versions", "C19": "handoff files",
 }
 # Checks that need the handoff text; when it is missing C3 fails and these are not reported as NOT RUN.
-NEEDS_HANDOFF = {"C4", "C5", "C6", "C7", "C8", "C9", "C10", "C14", "C16", "C17", "C18"}
+NEEDS_HANDOFF = {"C4", "C5", "C6", "C7", "C8", "C9", "C10", "C14", "C16", "C17", "C18", "C19"}
+# Checks that may examine nothing while the handoff is still the untouched `hk init` skeleton.
+SKELETON_ZERO_OK = {"C9", "C13"}
 NAME_RE = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/-]*$")
 INT_KEYS = ["budget_handoff", "budget_boot", "read_budget", "inline_under", "budget_ref",
             "budget_pack", "inline_ref_max"]
@@ -186,6 +192,7 @@ PASS_CLAIM_RE = re.compile(r"(?i)\bpass(?:es|ed)?\b|\b\d+\s+tests?\b")
 DEPLOY_STATUS_RE = re.compile(r"(?i)\b(live|deployed)\b")
 DEPLOY_LABEL_RE = re.compile(r"(?i)deploy|live|release")
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+TODO_RE = re.compile(r"\bTODO\b")
 EVIDENCE_RE = re.compile(r"^(check:)?([0-9a-fA-F]{7,40})$")
 
 REPORT_SHAPE = """REPORT (20 lines at most)
@@ -1781,7 +1788,10 @@ def check_c4(ctx):
         if old_text is None:
             continue
         old_sections, _ = parse_handoff(old_text)
-        baseline = anchor_values(old_sections)
+        # A TODO placeholder (the hk init skeleton) is never a baseline for that key.
+        for key, value in anchor_values(old_sections).items():
+            if not TODO_RE.search(value):
+                baseline[key] = value
         if state_info(old_sections)["anchor_change"]:
             break
     changed = [key for key in FIXED_ANCHOR_KEYS
@@ -1950,8 +1960,8 @@ def check_c6(ctx):
         elif not valid_model(model):
             msgs.append("Next row %d Model '%s' is not smallest, middle, strongest or a model name"
                         % (number, model))
-        if brief_cell in ("", "-"):
-            continue
+        if brief_cell in ("", "-") or TODO_RE.search(brief_cell):
+            continue  # a TODO cell is reported by C19
         path = brief_path(cfg, brief_cell)
         text = read_at(root, path, tip)
         if text is None:
@@ -2346,6 +2356,37 @@ def check_c18(ctx):
     return msgs
 
 
+def check_c19(ctx):
+    """C19: a TODO placeholder (such as those `hk init` writes) is left in the handoff."""
+    if ctx["text"] is None:
+        return []
+    examined(ctx, "C19", 1)
+    numbers = [str(n) for n, line in enumerate(ctx["text"].split("\n"), start=1) if TODO_RE.search(line)]
+    if not numbers:
+        return []
+    more = " (+%d more)" % (len(numbers) - 5) if len(numbers) > 5 else ""
+    return ["TODO placeholder at handoff line %s%s" % (", ".join(numbers[:5]), more)]
+
+
+def init_handoff_text(cfg, branch, sha, brief_cell):
+    """Return the handoff skeleton `hk init` writes."""
+    return INIT_HANDOFF.format(branch=branch, sha=sha, brief=brief_cell, decisions=cfg["decisions"])
+
+
+def is_init_skeleton(text, cfg):
+    """True if a handoff text is the untouched `hk init` skeleton (any Main line, either Brief cell)."""
+    if text is None:
+        return False
+
+    def plain(value):
+        return re.sub(r"(?m)^Main: .*$", "Main: -", value.replace("\r\n", "\n")).strip()
+
+    for cell in ("`%s/first-step.md`" % cfg["briefs_dir"], INIT_BRIEF_TODO % cfg["briefs_dir"]):
+        if plain(text) == plain(init_handoff_text(cfg, "-", "-", cell)):
+            return True
+    return False
+
+
 def remote_url_is_local(root, remote):
     """True if the remote's URL is a folder on this machine (file:// or a plain path)."""
     rc, out, _ = git_run(root, ["remote", "get-url", "--", remote])
@@ -2366,7 +2407,8 @@ CHECKS = [("C1", check_c1), ("C2", check_c2), ("C3", check_c3), ("C4", check_c4)
           ("C5", check_c5), ("C6", check_c6), ("C7", check_c7), ("C8", check_c8),
           ("C9", check_c9), ("C10", check_c10), ("C11", check_c11),
           ("C12", check_c12), ("C13", check_c13), ("C14", check_c14),
-          ("C15", None), ("C16", check_c16), ("C17", check_c17), ("C18", check_c18)]
+          ("C15", None), ("C16", check_c16), ("C17", check_c17), ("C18", check_c18),
+          ("C19", check_c19)]
 
 
 def check_context(root, args):
@@ -2422,12 +2464,18 @@ def run_checks(ctx):
     """Run every check. Return (FAIL lines, failed ids); NOT RUN checks count as failures."""
     out = []
     failed_ids = []
+    skeleton = is_init_skeleton(ctx["text"], ctx["cfg"])
     for check_id, func in CHECKS:
         func = func or check_c15
         msgs = func(ctx)
         count = ctx["examined"].get(check_id, 0)
         skip_zero = check_id in ctx["cfg"]["zero_ok"] or (
             ctx["text"] is None and check_id in NEEDS_HANDOFF)
+        if not msgs and count == 0 and skeleton and check_id in SKELETON_ZERO_OK:
+            ctx["warns"].append("WARN %s NOT RUN: examined 0 %s (allowed only while the handoff is the "
+                                "untouched hk init skeleton) | fix: %s"
+                                % (check_id, EXAMINED_ITEMS[check_id], FIX_HINTS[check_id]))
+            continue
         if not msgs and count == 0 and not skip_zero:
             msgs = ["NOT RUN: examined 0 %s" % EXAMINED_ITEMS[check_id]]
         for msg in msgs:
@@ -2756,6 +2804,8 @@ def cmd_record(args):
     reads = read_tsv_rows(root, READS_LOG, 5)
     covered = covered_paths(root, cfg)
     handoff_path = norm_path(cfg["handoff"])
+    sections, _ = parse_handoff(handoff_text)
+    when_refs = [cells[-1] for cells in section_rows(sections, "Read when")]
     offmap = []
     fetched = []
     sessions = set()
@@ -2764,10 +2814,9 @@ def cmd_record(args):
         path = fields[3]
         if path not in covered and path != handoff_path and path not in offmap:
             offmap.append(path)
-        if fields[2] == "hk" and len(fields) > 5 and fields[5] and fields[5] not in fetched:
-            fetched.append(fields[5])
-    sections, _ = parse_handoff(handoff_text)
-    when_refs = [cells[-1] for cells in section_rows(sections, "Read when")]
+        for ref in refs_fetched_by(root, cfg, fields, when_refs):
+            if ref not in fetched:
+                fetched.append(ref)
     unused = len([r for r in when_refs if r not in fetched])
     level = 0
     for session in sessions:
@@ -2801,7 +2850,8 @@ def cmd_record(args):
            str(learned_active), str(learned_retired),
            str(tune.get("proposed", 0)), str(tune.get("applied", 0)),
            str(check_count), "%.1f" % check_secs, session_model_tier(), session_tokens(root),
-           repo, hooks_present(root), str(tasks_changed(root, cfg, previous))]
+           repo, hooks_present(root), str(tasks_changed(root, cfg, previous)),
+           str(len(fetched))]
     report = session_report(root, cfg, previous_rows)
     append_metrics_row(root, cfg, row)
     share_row(root, cfg, dict(zip(METRICS_COLUMNS, row)), {"handoffs_total": len(previous_rows) + 1})
@@ -2817,6 +2867,22 @@ def cmd_record(args):
     emit("\n".join(["recorded boot=%d handoff=%d first_fails=%s misses=%d" % (
         boot_total, len(handoff_text), first_fails, sum(misses.values()))] + report))
     return 0
+
+
+def refs_fetched_by(root, cfg, fields, when_refs):
+    """Return the refs one read-log row fetched: the ref of an `hk get`, or every Read-when ref
+    whose file a hook saw being read (a Read-tool read is a fetch too)."""
+    if fields[2] == "hk":
+        return [fields[5]] if len(fields) > 5 and fields[5] else []
+    return [ref for ref in when_refs if ref_path(root, cfg, ref) == fields[3]]
+
+
+def fetch_measured(row):
+    """True if a metrics row can show that a ref was NOT fetched: hooks were on and the fetched
+    list is complete. Rows written by v4, or with '-', never count as evidence of non-use."""
+    count = as_int(row.get("fetched_count"))
+    return (row.get("hooks") == "yes" and count is not None
+            and count == len(split_cell(row.get("fetched", "-"), ";")))
 
 
 def check_id_of(learned_id):
@@ -2846,7 +2912,10 @@ def tune_proposals(root, cfg, rows):
         for cells in section_rows(sections, "Read when"):
             ref = cells[-1]
             if all(ref not in split_cell(r["fetched"], ";") for r in last6):
-                out.append("drop Read-when row %s|not fetched in any of the last 6 rows" % ref)
+                why = "not fetched in any of the last 6 rows"
+                if not all(fetch_measured(r) for r in last6):
+                    why += " (not all measured with hooks=yes, so a proposal only)"
+                out.append("drop Read-when row %s|%s" % (ref, why))
     # T3
     learned_check_ids = set()
     learned_all = []
@@ -3228,11 +3297,28 @@ def first_heading_of(text):
     return None
 
 
+SECRET_NAME_RE = re.compile(r"(?i)(^\.env(\..*)?$|\.envrc$|secret|credential|passw|token|private"
+                            r"|\.pem$|\.key$|\.p12$|\.pfx$|^id_(rsa|dsa|ecdsa|ed25519))")
+
+
+def addable_path(root, cfg, path):
+    """True if tune --apply may add this file to Read when: a tracked, not ignored file that is not
+    under .hk/ and does not look like an environment or secret file."""
+    path = norm_path(path)
+    if path.startswith(".hk/") or "/.hk/" in path or SECRET_NAME_RE.search(path.split("/")[-1]):
+        return False
+    if not cfg["_git"]:
+        return False
+    if git_run(root, ["ls-files", "--error-unmatch", "--", path])[0] != 0:
+        return False
+    return git_run(root, ["check-ignore", "-q", "--no-index", "--", path])[0] != 0
+
+
 def apply_map_change(root, cfg, lines, kind, ref):
     """Apply one read-map change to the handoff lines in place. Return the learned Note, or None if not applicable."""
     if kind == "add":
         span = section_span(lines, "Read when")
-        if span is None or read_at(root, ref, None) is None:
+        if span is None or not addable_path(root, cfg, ref) or read_at(root, ref, None) is None:
             return None
         if table_row_index(lines, span, -1, ref) is not None:
             return None
@@ -3315,9 +3401,13 @@ def cmd_tune(args):
         proposals.append(item.split("|", 1))
     proposals = proposals[:12]
     applied = []
-    if args.apply and proposals:
-        applied = apply_proposals(root, cfg, proposals, len(rows))
     lines = []
+    waiting = unarchived_recorded_handoff(root, cfg, rows)
+    if args.apply and proposals and waiting:
+        lines.append("NOTE nothing applied: archive the handoff recorded at %s in %s/ first; "
+                     "tune --apply edits the new handoff" % (short(waiting), cfg["archive_dir"].rstrip("/")))
+    elif args.apply and proposals:
+        applied = apply_proposals(root, cfg, proposals, rows)
     for action, evidence in proposals:
         tag = "APPLIED" if action in applied else "PROPOSE"
         lines.append("%s %s — evidence: %s" % (tag, action, evidence))
@@ -3330,9 +3420,32 @@ def cmd_tune(args):
     return 0
 
 
-def apply_proposals(root, cfg, proposals, records):
+def unarchived_recorded_handoff(root, cfg, rows):
+    """Return the commit of the handoff the last metrics row recorded when no file in the working-tree
+    archive folder holds that text yet, else ''. Editing it before archiving would break C18."""
+    commits = [r["commit"] for r in rows if re.match(r"^[0-9a-f]{40}$", r["commit"])]
+    if not commits or not cfg["_git"] or not rev_parse(root, commits[-1]):
+        return ""
+    recorded = read_at(root, cfg["handoff"], commits[-1])
+    if recorded is None:
+        return ""
+    folder = os.path.join(root, *cfg["archive_dir"].rstrip("/").split("/"))
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    for name in names:
+        full = os.path.join(folder, name)
+        if name.endswith(".md") and os.path.isfile(full):
+            with open(full, "r", encoding="utf-8", newline="") as fh:
+                if fh.read().replace("\r\n", "\n").strip() == recorded.strip():
+                    return ""
+    return commits[-1]
+
+
+def apply_proposals(root, cfg, proposals, metrics):
     """Apply the read-map proposals to the working-tree handoff and log each in the project learned file.
-    Return the actions applied. A change that would break the learned file's caps is left as a proposal."""
+    Return the actions applied. A change that would break the learned file's caps is left as a proposal,
+    and so is a drop unless each of the last 6 metrics rows measured its fetches (fetch_measured)."""
+    records = len(metrics)
+    drop_proven = len(metrics) >= 6 and all(fetch_measured(r) for r in metrics[-6:])
     handoff_full = os.path.join(root, *cfg["handoff"].split("/"))
     with open(handoff_full, "r", encoding="utf-8", newline="") as fh:
         lines = fh.read().replace("\r\n", "\n").split("\n")
@@ -3342,6 +3455,8 @@ def apply_proposals(root, cfg, proposals, records):
     for action, evidence in proposals:
         target = appliable(action)
         if target is None or len(rows) >= LEARNED_MAX_ROWS:
+            continue
+        if target[0] == "drop" and not drop_proven:
             continue
         trial = list(lines)
         note = apply_map_change(root, cfg, trial, target[0], target[1])
@@ -3415,7 +3530,7 @@ Main: {branch} @ {sha} check:not-run
 ## Next
 | # | Step | Brief | Model | Done when |
 |---|---|---|---|---|
-| 1 | TODO first step | `{briefs}/first-step.md` | middle | TODO evidence |
+| 1 | TODO first step | {brief} | middle | TODO evidence |
 
 ## Questions
 | # | Question | Blocks |
@@ -3468,6 +3583,8 @@ Done when: `TODO command`
 TODO describe the first step.
 """
 
+INIT_BRIEF_TODO = "TODO name a brief in %s/"
+
 INIT_START_PROMPT = """# Start prompt
 
 1. Run `python3 <skill folder>/hk.py boot` and read nothing else.
@@ -3482,11 +3599,17 @@ def cmd_init(args):
     """hk init: create what a first handoff needs, never overwriting a file that exists. Print what was made."""
     root, cfg = setup()
     sha = (rev_parse(root, "HEAD") or "0000000") if cfg["_git"] else "0000000"
+    briefs_full = os.path.join(root, *cfg["briefs_dir"].split("/"))
+    has_briefs = os.path.isdir(briefs_full) and [n for n in os.listdir(briefs_full) if n.endswith(".md")]
+    # A project that already has briefs gets no sample brief; row 1 then asks for one of its own.
+    brief_cell = INIT_BRIEF_TODO % cfg["briefs_dir"] if has_briefs else "`%s/first-step.md`" % cfg["briefs_dir"]
     files = [
         ("hk.json", json.dumps({"doc_paths": ["docs/", "START_PROMPT.md", "hk.json", ".gitignore"]}, indent=2) + "\n"),
-        (cfg["handoff"], INIT_HANDOFF.format(branch=cfg["branch"], sha=short(sha), briefs=cfg["briefs_dir"],
-                                             decisions=cfg["decisions"])),
-        ("%s/first-step.md" % cfg["briefs_dir"], INIT_BRIEF),
+        (cfg["handoff"], init_handoff_text(cfg, cfg["branch"], short(sha), brief_cell)),
+    ]
+    if not has_briefs:
+        files.append(("%s/first-step.md" % cfg["briefs_dir"], INIT_BRIEF))
+    files += [
         (cfg["context_map"], "# Context map\n\n| Paths | Read | Lessons |\n|---|---|---|\n"
                              "| `docs/**` | `%s` | |\n" % cfg["decisions"]),
         (cfg["ledger"], "\t".join(LEDGER_COLUMNS) + "\n"),
