@@ -98,6 +98,9 @@ The release signing key exists on one machine only; without it, push and say "re
 ## Findings
 | Sev | Finding | File |
 |---|---|---|
+| med | hk record wrote first_fails `-` although the first `hk check` of this handoff printed 7 FAIL lines (the failing run is not counted once the handoff text is fixed) | skill/handoff/hk.py |
+| low | A pass row made today by the current hk is reported as "pre-v5 pass row" until the project has a v5 metrics row | skill/handoff/hk.py |
+| low | The start prompt's reading step includes `git pull`; a cold-start reader in an exported folder cannot run it (the quiz was answered from the boot output of the export) | usage-gate/START_PROMPT.md |
 | low | `claude` NEW_WORK regex misses leading space/newline, nohup/env/timeout, $( and full paths; catches '; claude' inside quoted text | usage-gate/gate.py |
 | low | blocked.md archive: 1 s name resolution; when listen, wait and timer all handle one /continue, later messages say none were refused | usage-gate/gate.py |
 | low | blocked.md trim past 200 lines rewrites in place (concurrent deny can be lost); post_tell not cleared on phase change | usage-gate/gate.py |
