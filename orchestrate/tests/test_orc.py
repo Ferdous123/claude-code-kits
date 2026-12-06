@@ -1296,7 +1296,7 @@ class AskOwnerTests(OrcCase):
         self.config({"ask_timeout_s": 3})
         self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 5)
         os.environ["ORC_ASK_TIMEOUT_S"] = "99999"
-        self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 1800)
+        self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 640)
         os.environ["ORC_ASK_TIMEOUT_S"] = "45"
         self.assertEqual(orc.ask_timeout_s(orc.Project(self.root)), 45)
 

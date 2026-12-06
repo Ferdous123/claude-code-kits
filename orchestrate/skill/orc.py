@@ -66,7 +66,7 @@ HARD_LIMITS = {
     "disk_warn_gb": (1, 1000),
     "similarity_threshold": (0.05, 0.95),
     "command_timeout_s": (10, 7200),
-    "ask_timeout_s": (5, 1800),
+    "ask_timeout_s": (5, 640),
 }
 TUNED_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines")
 INT_KEYS = ("max_parallel", "slice_max_tasks", "reuse_limit_tokens", "report_max_lines",
@@ -2695,7 +2695,7 @@ WINDOWS_ASK_SCRIPT = (
 
 def ask_timeout_s(project):
     """Seconds the owner has to answer: ORC_ASK_TIMEOUT_S, else orc.json ask_timeout_s, else 600,
-    always clamped to 5..1800."""
+    always clamped to 5..640 (the hook entry itself is limited to 660 s)."""
     value = os.environ.get("ORC_ASK_TIMEOUT_S", "").strip()
     if value:
         return clamp("ask_timeout_s", value)

@@ -65,7 +65,7 @@ the hook entry).
 
 The hook never blocks outright. When a spawn breaks a card rule it shows the owner a dialog with the
 one-line reason and two buttons, Block (the default) and Allow, that gives up after 10 minutes
-(`ask_timeout_s` in `orc.json` or env `ORC_ASK_TIMEOUT_S`, clamped to 5..1800 seconds). Allow lets
+(`ask_timeout_s` in `orc.json` or env `ORC_ASK_TIMEOUT_S`, clamped to 5..640 seconds, below the 660 s limit of the hook entry). Allow lets
 the spawn go ahead (for Fable it counts as the owner's yes, like a used `fable-ok` token); Block or no
 answer denies it, and the reason says which ("owner blocked" / "no answer in 10 minutes"). Every ask
 is counted (`hook_asks`, `hook_allowed`, `hook_blocked`, `hook_timeouts`) and logged as one line in
