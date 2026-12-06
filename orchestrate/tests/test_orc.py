@@ -1838,6 +1838,8 @@ class SayCheckTests(OrcCase):
         rules = (SKILL / "OUTPUT_RULES.md").read_text()
         self.assertEqual(orc.SAY_MAX_LINES, 5)
         self.assertIn("Five lines at most", rules)
+        # Only the numbered lines under "## Rules" are rules; the "Why" list above them is not.
+        rules = rules.split("## Rules", 1)[1]
         opener_rule = next(line for line in rules.splitlines() if line.startswith("1. "))
         import re
         for quoted in re.findall(r'"([^"]+)"', opener_rule):
@@ -1845,7 +1847,7 @@ class SayCheckTests(OrcCase):
         closer_rule = next(line for line in rules.splitlines() if line.startswith("6. "))
         for quoted in re.findall(r'"([^"]+)"', closer_rule):
             self.assertIn(quoted, orc.SAY_CLOSERS)
-        self.assertIn("no tables", rules)
+        self.assertIn("no tables", rules.lower())
 
 
 class DoctorAndCloseTests(OrcCase):

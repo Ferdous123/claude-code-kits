@@ -635,8 +635,8 @@ def cmd_status(project, args):
 # Kept in step with OUTPUT_RULES.md (a test checks that the file still states these).
 SAY_MAX_LINES = 5
 SAY_MAX_CHARS = 600
-SAY_OPENERS = ("Great", "Sure", "Let me", "I'll", "I will", "Now I", "First,", "Looking at")
-SAY_CLOSERS = ("let me know", "hope this helps", "anything else")
+SAY_OPENERS = ("Great", "Sure", "Let me", "I'll", "I will", "Now I", "First,", "Looking at", "To answer")
+SAY_CLOSERS = ("let me know", "hope this helps", "anything else", "happy to clarify", "feel free")
 TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 
 
