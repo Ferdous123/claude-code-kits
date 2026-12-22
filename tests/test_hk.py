@@ -1169,7 +1169,9 @@ class TestHooks(HookCase):
         self.assertEqual(data["hooks"]["SessionStart"][0]["matcher"], "compact")
         code, out, _ = self.p.hk("hook-install", "--project", target)
         self.assertEqual(code, 0)
-        self.assertEqual(out.count("already present"), 2)
+        self.assertEqual(out.count("already present"), 3)
+        self.assertEqual(len(data["hooks"]["SessionStart"]), 2)
+        self.assertEqual(data["hooks"]["SessionStart"][1]["matcher"], "startup|clear")
         with open(path, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), first)
 
@@ -1195,6 +1197,37 @@ class TestHooks(HookCase):
         self.assertNotEqual(code, 0)
         with open(path, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "{not json")
+
+    def test_hook_start_tells_a_new_session_to_boot_only_where_a_handoff_exists(self):
+        """hook-start prints the boot instruction in a handoff project and nothing elsewhere."""
+        import subprocess
+        code, out, err = self.hook("hook-start", {"cwd": self.p.work, "hook_event_name": "SessionStart"})
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("This project has a handoff. Before any other step", out)
+        self.assertRegex(out, r'python3? ".*hk\.py" boot')
+        self.assertIn("ASK FIRST", out)
+        other = os.path.join(self.tmp, "plain2")
+        os.makedirs(other)
+        subprocess.run(["git", "init", "-q", other], check=True)
+        self.assertIn("run the handoff skill yourself", out)
+        # A project with no handoff stays silent: its first handoff starts with the owner's /handoff.
+        self.assertEqual(self.hook("hook-start", {"cwd": other}), (0, "", ""))
+        self.assertFalse(os.path.exists(os.path.join(other, ".hk")))
+        # Outside git and outside any handoff folder (a plain chat): nothing at all.
+        loose = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, loose, True)
+        self.assertEqual(self.hook("hook-start", {"cwd": loose}), (0, "", ""))
+        self.assertEqual(self.hook("hook-start", raw=b"not json"), (0, "", ""))
+
+    def test_hook_start_says_when_the_last_session_ended_without_a_handoff(self):
+        """Work commits newer than the handoff are named, so the new session does not trust stale state."""
+        code, out, _ = self.hook("hook-start", {"cwd": self.p.work})
+        self.assertNotIn("ended without a handoff", out)
+        self.p.write("src_new.txt", "work\n")
+        self.p.git("add", "-A")
+        self.p.git("commit", "-q", "-m", "work after the handoff")
+        code, out, _ = self.hook("hook-start", {"cwd": self.p.work})
+        self.assertIn("The last session ended without a handoff: 1 work commit(s)", out)
 
     def test_hook_anchor_prints_anchor_and_row_1(self):
         """hook-anchor prints Anchor, the Main line, row 1 of Next and the reminder."""

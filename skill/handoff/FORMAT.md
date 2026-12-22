@@ -143,14 +143,15 @@ Written only by `hk run <label> --record -- <command>`. Never edit it: each row 
 
 ## Hooks
 
-Never written by hand. Once per machine: `hk hook-install` (the installers run it: `install.py --hook`, `install_all.py`). It adds two entries to the user's `~/.claude/settings.json`, pointing at the installed `hk.py`, keeps every other hook, and changes nothing when run again; `--project <dir>` writes `<dir>/.claude/settings.json` instead. `hk doctor` shows `hooks: yes` afterwards; a session that is already open picks them up after a restart.
+Never written by hand. Once per machine: `hk hook-install` (the installers run it: `install.py --hook`, `install_all.py`). It adds three entries to the user's `~/.claude/settings.json`, pointing at the installed `hk.py`, keeps every other hook, and changes nothing when run again; `--project <dir>` writes `<dir>/.claude/settings.json` instead. `hk doctor` shows `hooks: yes` afterwards; a session that is already open picks them up after a restart.
 
 | Event | Matcher | Runs |
 |---|---|---|
 | `PreToolUse` | `Read\|Grep\|Glob` | `hk hook-read` |
 | `SessionStart` | `compact` | `hk hook-anchor` |
+| `SessionStart` | `startup\|clear` | `hk hook-start` |
 
-The hooks run in every project and do nothing in one that has neither `hk.json` nor a handoff file. The first refuses Never-read paths, logs what is read, and tells the main session when its read budget is used up. The second prints the Anchor and the next step again after the conversation has been summarised. The budget notice only adds context; it never approves a read. Before the kitshare setup both hooks do nothing and exit 0.
+The hooks run in every project; the first two do nothing in one that has neither `hk.json` nor a handoff file. The third makes sessions start and end by themselves: in a project with a handoff it tells the new session to run `hk boot` first, says when work commits are newer than the handoff (the last session ended without one), and sets the rule to hand off at the end without being asked; in a project without a handoff, and outside git, it prints nothing (a project's first handoff starts when the owner ends a session with `/handoff`). The first refuses Never-read paths, logs what is read, and tells the main session when its read budget is used up. The second prints the Anchor and the next step again after the conversation has been summarised. The budget notice only adds context; it never approves a read. Before the kitshare setup both hooks do nothing and exit 0.
 
 ## Sharing (required)
 

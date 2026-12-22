@@ -66,7 +66,7 @@ Last: `hk record --coldstart <right>/<asked> --coldstart-model smallest` (only t
 
 These live in the project's fixed start prompt, not in the handoff.
 
-1. Start with `hk boot` and read nothing else. If it prints `ASK FIRST`, ask the owner those open questions before any other step, and record each answer at once. When the handoff turns out lacking, run `hk miss <tag>` at once (`missing_state`, `wrong_next`, `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`).
+1. Start with `hk boot` and read nothing else (the start hook says so by itself in a project with a handoff; a session never waits for the owner to type it). If it prints `ASK FIRST`, ask the owner those open questions before any other step, and record each answer at once. When the handoff turns out lacking, run `hk miss <tag>` at once (`missing_state`, `wrong_next`, `stale_ref`, `missing_rule`, `wrong_fact`, `had_to_ask_owner`).
 2. When a Read-when trigger fires or a step names a file, `hk get <ref>` for that section. Not the whole file.
 3. The orchestrator plans, briefs, reads verdicts and integrates. It does not explore: a question about the codebase goes to the code map if there is one, otherwise to an agent on the smallest model, answered in 15 lines at most with `file:line`.
 4. Every task is a brief file. The spawn prompt is three lines: run `hk pack <brief>`, do what it says, reply in its report shape. State the model on every spawn: smallest for mechanical work, middle for writing code, strongest for review and design.
@@ -74,7 +74,7 @@ These live in the project's fixed start prompt, not in the handoff.
 6. Long commands go through `hk run` (`hk run full` uses the project's `checks.full`). Read the tail it prints; search the log file if more is needed. A refusal from `machines_check` means a required machine is down: fix that, never skip it.
 7. Two failed acceptance runs move a task one model up, with the failing log attached. Never a third try on the same model. Note model and outcome in the session log.
 8. Before each step and after each merge, re-read the Anchor. Work the Next table does not call for goes to the backlog.
-9. Hand off at the next clean point when the owner says so, when the read-budget notice appears, after the conversation has been summarised once, or when a gate passes.
+9. Hand off without being asked, at the next clean point, when the owner signals the end of the session, when the read-budget notice appears, after the conversation has been summarised once, or when a gate passes.
 
 ## 9. Reply
 

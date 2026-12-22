@@ -4128,11 +4128,68 @@ def cmd_hook_anchor(args):
         return 0
 
 
+END_RULE = ("Standing rule for this session: when the owner signals the end (done for today, closing, "
+            "stop here, bye), or the read-budget notice appears, or the conversation has been summarised "
+            "once, finish what is running and then run the handoff skill yourself. Do not wait to be "
+            "asked for it: a session that ends without a pushed handoff leaves the next one blind.")
+
+
+def start_lines_with_handoff(root, cfg):
+    """Return what a new session is told in a project that has a handoff."""
+    python = "python" if os.name == "nt" else "python3"
+    script = os.path.abspath(__file__).replace("\\", "/")
+    lines = ["This project has a handoff. Before any other step, and before reading any file, run:",
+             '  %s "%s" boot' % (python, script),
+             "Read nothing else first. If it prints ASK FIRST, ask the owner those questions before any "
+             "other step. If the user's first message is only a greeting or a question that needs no "
+             "project state, answer it and boot before the first step of work."]
+    try:
+        behind = work_since_handoff(root, cfg) if cfg["_git"] else 0
+    except Exception:
+        behind = 0
+    if behind:
+        lines.append("The last session ended without a handoff: %d work commit(s) are newer than it. "
+                     "After the boot, read `git log` for those commits before trusting the Next table, "
+                     "and tell the owner in one line." % behind)
+    lines.append(END_RULE)
+    return lines
+
+
+def run_hook_start(data):
+    """Work of hk hook-start: tell a new session how to start and end in this project.
+
+    With a handoff: boot from it, and hand off again at the end without being asked. A project
+    without one gets nothing: its first handoff starts when the owner ends a session with /handoff.
+    The hook prints an instruction, not the boot text: boot output can be larger than what a hook may
+    add to a session, and `hk boot` itself must run so the boot is recorded and updates are checked."""
+    root, has_git = locate_root(data.get("cwd") or os.getcwd())
+    try:
+        cfg = load_config(root, has_git)
+        has_handoff = read_at(root, cfg["handoff"], None) is not None
+    except HkError:
+        has_handoff = False  # for example a repository with no commit yet: it cannot hold a handoff
+    if has_handoff:
+        emit("\n".join(start_lines_with_handoff(root, cfg)))
+    return 0
+
+
+def cmd_hook_start(args):
+    """hk hook-start: SessionStart (startup, clear) hook. Never fails the session."""
+    try:
+        data = read_hook_input()
+        if data is None or not share_setup()[0]:
+            return 0
+        return run_hook_start(data)
+    except Exception:
+        return 0
+
+
 # ------------------------------------------------------------- hook install
 
 # (event, matcher, hk command, timeout in seconds)
 HOOK_SPECS = [("PreToolUse", "Read|Grep|Glob", "hook-read", 10),
-              ("SessionStart", "compact", "hook-anchor", 10)]
+              ("SessionStart", "compact", "hook-anchor", 10),
+              ("SessionStart", "startup|clear", "hook-start", 10)]
 
 
 def hook_entry(script, name, timeout):
@@ -4170,7 +4227,7 @@ def hook_settings_problem(settings):
 
 
 def merge_hk_hooks(settings, script):
-    """Add or refresh the two handoff hooks in a settings dict. Return one line per hook.
+    """Add or refresh the handoff hooks in a settings dict. Return one line per hook.
 
     Every other hook is kept. An entry of ours that already matches is left alone, so running
     this twice changes nothing."""
@@ -4202,7 +4259,7 @@ def merge_hk_hooks(settings, script):
 
 
 def cmd_hook_install(args):
-    """hk hook-install: put hook-read and hook-anchor into a Claude settings file.
+    """hk hook-install: put hook-read, hook-anchor and hook-start into a Claude settings file.
 
     Default: the user's ~/.claude/settings.json, so the hooks run in every project (they do
     nothing where the kit is not used). --project <dir> writes <dir>/.claude/settings.json."""
@@ -4314,6 +4371,9 @@ def repo_id(root, cfg):
         return "-"
 
 
+HOOK_NAMES = ("hook-read", "hook-anchor", "hook-start")
+
+
 def settings_files(root):
     """Return the Claude settings files that may hold the hooks: project files first, then the user's."""
     home = os.path.expanduser("~")
@@ -4323,7 +4383,15 @@ def settings_files(root):
 
 
 def hooks_present(root):
-    """Return 'yes' if hook-read and hook-anchor are both configured in one of the settings files, else 'no'."""
+    """Return 'yes' if hook-read and hook-anchor are both configured in one of the settings files, else 'no'.
+
+    This is the `hooks` cell of a metrics row: it says whether reads were measured. hook-start is
+    not part of it; `hk doctor` reports that one through hooks_configured."""
+    return "yes" if {"hook-read", "hook-anchor"} <= hooks_configured(root) else "no"
+
+
+def hooks_configured(root):
+    """Return the set of this kit's hook names found in the settings files."""
     found = set()
     for path in settings_files(root):
         try:
@@ -4332,10 +4400,10 @@ def hooks_present(root):
         except (OSError, ValueError):
             continue
         hooks = json.dumps(data.get("hooks", {})) if isinstance(data, dict) else ""
-        for name in ("hook-read", "hook-anchor"):
+        for name in HOOK_NAMES:
             if name in hooks:
                 found.add(name)
-    return "yes" if found == {"hook-read", "hook-anchor"} else "no"
+    return found
 
 
 def tasks_changed(root, cfg, previous):
@@ -4395,7 +4463,7 @@ def share_row(root, cfg, row, extra):
 
 REINSTALL = "hk: kitshare.py or schema.json is missing or broken; reinstall the kit with install.py."
 # Commands that run before the kitshare setup: read-only information and the two hooks (which then do nothing).
-NO_SETUP_COMMANDS = ("version", "doctor", "hook-read", "hook-anchor", "hook-install")
+NO_SETUP_COMMANDS = ("version", "doctor", "hook-read", "hook-anchor", "hook-start", "hook-install")
 
 
 def share_setup():
@@ -4477,10 +4545,11 @@ def cmd_doctor(args):
     last_cold = rows[-1]["coldstart"] if rows else "-"
     if rows and rows[-1].get("coldstart_model", "-") != "-":
         last_cold += " (%s)" % rows[-1]["coldstart_model"]
-    present = hooks_present(root)
+    missing = [name for name in HOOK_NAMES if name not in hooks_configured(root)]
+    present = "yes" if not missing else "no"
     out = ["version: %s" % version_text(),
            "installed copy: %s" % installed_copy_state(),
-           "hooks: %s" % (present if present == "yes" else "no (run: hk hook-install)"),
+           "hooks: %s" % (present if present == "yes" else "no: %s missing (run: hk hook-install)" % ", ".join(missing)),
            "sharing: %s" % share,
            "last update check: %s" % last_check,
            "metrics rows: %d" % len(rows),
@@ -4586,7 +4655,9 @@ def build_parser():
     p.set_defaults(func=cmd_hook_read)
     p = sub.add_parser("hook-anchor", help="SessionStart (compact) hook")
     p.set_defaults(func=cmd_hook_anchor)
-    p = sub.add_parser("hook-install", help="add the two hooks to the user's Claude settings")
+    p = sub.add_parser("hook-start", help="SessionStart (startup, clear) hook: boot from the handoff")
+    p.set_defaults(func=cmd_hook_start)
+    p = sub.add_parser("hook-install", help="add the kit's hooks to the user's Claude settings")
     p.add_argument("--project", help="write <dir>/.claude/settings.json instead of the user's file")
     p.set_defaults(func=cmd_hook_install)
     return parser

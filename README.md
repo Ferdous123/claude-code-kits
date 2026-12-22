@@ -36,9 +36,14 @@ Send them this, to paste into Claude Code:
 
     Install the kits from <this repository's link>: clone it, read its README, run
     `python3 install_all.py`, then run the kitshare setup with me. I will run `gh auth login` myself.
-    From then on: start every session in a project with `hk boot`, end it with /handoff, and when the
-    handoff was missing something or a kit misbehaves, run `hk miss <tag>` and open an issue on that
-    repository with what you saw and the fix idea. No project text in the issue.
+    Then tell me to restart Claude Code.
+
+After that nothing is typed by hand. Every new session boots from the project's handoff by itself, uses the
+orchestrate workflow for larger tasks, and writes the handoff when the user says the session is over. A new
+project and a plain chat are left alone: a project's first handoff starts when the user ends a session with
+`/handoff`. Only usage-gate
+is switched on by hand (`/usage-gate`). When a handoff missed something or a kit misbehaves, the user says so
+and asks Claude to open an issue on this repository (no project text in it).
 
 They need Python 3.8+, git, and the GitHub CLI logged in to their own account. After that nothing more is
 needed from them: updates arrive signed, by themselves.
@@ -67,7 +72,8 @@ What is installed:
 | research-workflow | `~/.claude/skills/research-workflow/` |
 
 Settings entries added to `~/.claude/settings.json` (every other entry is kept): handoff adds a `PreToolUse`
-hook for `Read|Grep|Glob` (`hk.py hook-read`) and a `SessionStart` hook after compaction (`hk.py hook-anchor`);
+hook for `Read|Grep|Glob` (`hk.py hook-read`), a `SessionStart` hook after compaction (`hk.py hook-anchor`) and a
+`SessionStart` hook at start and clear (`hk.py hook-start`: boot from the handoff, hand off at the end);
 orchestrate adds a
 `SessionStart` hook (`orc.py hook-session`: the output rules, and the daily update of all kits) and a
 `PreToolUse` hook for `Agent|Task` (`orc.py hook-spawn`); usage-gate adds `PreToolUse` and `PostToolUse`
@@ -175,7 +181,8 @@ Details are in [docs/SPEC.md](docs/SPEC.md); file formats are in `skill/handoff/
 | `version` | Prints the tool version and a short hash of `hk.py`. |
 | `hook-read` | Hook for `PreToolUse` on `Read|Grep|Glob`: tracks reading against a budget. |
 | `hook-anchor` | Hook for `SessionStart` after compaction: re-prints the anchor and the next step. |
-| `hook-install` | Adds both hooks to the user's `~/.claude/settings.json` (or `--project <dir>`); keeps other hooks; safe to run again. |
+| `hook-start` | Hook for `SessionStart` at start and clear: tells the session to boot from the handoff and to hand off at the end. |
+| `hook-install` | Adds the three hooks to the user's `~/.claude/settings.json` (or `--project <dir>`); keeps other hooks; safe to run again. |
 
 ### What the checker cannot catch
 

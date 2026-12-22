@@ -212,7 +212,7 @@ def settings_lines(kits):
     lines = []
     if "handoff" in kits:
         lines.append("  handoff: PreToolUse hook for Read|Grep|Glob (read log and budget) and SessionStart"
-                     " hook after compaction (anchor)")
+                     " hooks (boot at start, anchor after compaction)")
     if "orchestrate" in kits:
         lines.append("  orchestrate: SessionStart hook (output rules; starts the daily signed update of all kits)"
                      " and PreToolUse hook for Agent|Task (spawn check)")

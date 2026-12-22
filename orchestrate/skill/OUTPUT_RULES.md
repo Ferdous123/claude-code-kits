@@ -57,6 +57,9 @@ the topic changes; if unsure whether they still apply, they do. Only "normal mod
 ## Before sending
 Delete: the first sentence if it announces what you are about to do; the last if it asks "anything else" or recaps; any "by the way"; empty hedges; idioms. Then check: from the first and the last line alone, does the reader know (a) what just happened and (b) what to do next? If yes, send.
 
+## Work default (always on)
+A task that needs more than one agent, or more than about three steps of work: invoke the `orchestrate` skill first and follow it (plan, task cards, models, proof). A smaller task: do it directly. A project's own rules and the owner's instruction win.
+
 Agents do not see these rules: every task card carries its own Output rules block.
 
 Adapted from the i-have-adhd skill by Ayoub Ghriss (github.com/ayghri/i-have-adhd, MIT), with the lean-chat rules of this kit.
