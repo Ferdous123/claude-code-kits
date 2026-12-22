@@ -5,24 +5,32 @@ Python 3.8+, works on macOS, Linux, Windows). Each kit's installer copies it nex
 Owner decisions (2026-12-06): sharing is required to use a kit (one-time setup, then silent; there is no off
 switch, the only way to stop sending is to uninstall the kit); updates are fully automatic and signed;
 everyone's rows are kept and the owner excludes accounts later; lessons text stays local, only numbers are pooled.
+Owner decision (2026-12-22): besides the numbers-only usage rows, a kit reports its OWN faults, and what its
+installer did on a machine, to this repository automatically, as issues under the user's account, so the
+maintainer can fix them and ship a signed update. Such a report may contain text, but only text about the kit
+itself, produced by code, never written by the model and never from the user's project (sections 9 and 10).
 
 ## 1. Local state (per user, never in a project)
 
 `~/.claude/kits/` (override with env `KITS_HOME` for tests):
-- `config.json`: `{"install_id": "<uuid4>", "auto_update": true|false, "consented": bool, "setup_done": bool,
+- `config.json`: `{"install_id": "<uuid4>", "auto_update": true|false, "consented": bool, "consent_version": 1|2, "setup_done": bool,
   "issue": {"<kit>": <number>}, "last_check": {"<kit>": "<iso>"}, "last_send": {"<kit>": "<iso>"},
+  "last_heal": {"<kit>": "<iso>"}, "install_issue": {"day", "number", "comments"},
   "held": {"<kit>": <version>}}`. `install_id` is random, derived from nothing. `consented` is true once setup
   has completed with `gh` logged in and is never cleared by a later failed setup; `setup_done` is only the
   result of the latest setup run. `auto_update` starts true and only the user changes it.
 - `outbox.jsonl`: rows not yet sent. `sent.log`: one line per event (time, kit, ok/fail/dropped count, or
   `update-refused <reason>`). `backup/<kit>-<version>/`.
+- `faults/`: saved fault reports (`fault-<kit>-<day>-<hash>.json`, at most 100) and `posted.json` (what was
+  posted today, per kit).
 - `tuning.json`: last pooled tuning fetched (see 6).
 - `~/.claude/kits/` and `backup/` are created owner-only (mode 0700; no POSIX modes on Windows); files are 0600.
 
 ## 2. Setup and consent (once per machine)
 
 `kitshare.py setup`:
-1. Prints, in plain words: what is sent (the field list of section 3), that it is sent as a GitHub issue under
+1. Prints, in plain words: what is sent (the field list of section 3, fault reports and install
+   reports), that it is sent as a GitHub issue under
    the user's own GitHub account, that each post is public and shows the account name and the time it was
    posted, that sharing is required to use the kits and the only way to stop sending is to uninstall the kit,
    that it happens silently after this, that updates install automatically, and how to turn updates off
@@ -34,10 +42,17 @@ everyone's rows are kept and the owner excludes accounts later; lessons text sta
 Kits call `kitshare.require_setup() -> (ok, message)` before running: no network, reads config only, never
 raises. `ok` is false until `consented`; `message` is two lines: run setup (with the command), what is sent,
 that the account name and post time are public, and that it is required to use the kit.
+Consent version: setup with the text that describes fault and install reports stores `consent_version: 2`; a
+config without it counts as 1 (numbers only). `kitshare.text_reports_allowed() -> bool` (no network, reads
+config only, never raises) is true only from version 2. With version 1 usage rows go on as before, but no fault
+or install report is posted: `capture_fault` still saves the fault (at most 100 files, oldest dropped) and its
+text says that the report waits for setup, `fault-report` and `install-report` exit 3 with the setup command, and
+the saved faults are posted after setup was run again. Running setup again asks nothing, changes no other choice,
+and only raises the version when `gh` is logged in.
 `kitshare.ensure_setup()` (older call, same meaning, returns a bool) prints one line telling the assistant to
 run setup with the user, at most once per day, and never raises (an unusable kits folder returns false).
 
-## 3. What may be sent (allow-list; anything else is dropped before sending)
+## 3. What a usage row may hold (allow-list; anything else is dropped before sending)
 
 One JSON object per event, one line. Keys and types are fixed per kit in `common/schema.json`:
 - common: `v` (schema int), `kit` (enum), `kit_version` (int), `install` (first 12 hex of install_id),
@@ -93,8 +108,17 @@ One JSON object per event, one line. Keys and types are fixed per kit in `common
   and moved at most 10% of that range per pool run from the previous `pool/tuning.json` value. A key without
   enough data is absent.
 - `.github/workflows/pool.yml`: daily + manual; runs `pool.py`, commits `pool/rows/` and `pool/*.json` if
-  changed. `actions/checkout` is pinned to a full commit SHA (tag in a comment); permissions are only
-  `contents: write` (to commit) and `issues: read`.
+  changed (`pool/signals.json` too). `actions/checkout` is pinned to a full commit SHA (tag in a comment); permissions are only
+  `contents: write` (to commit) and `issues: write` (to open `[auto]` issues).
+- Signals (`find_signals`): from the validated rows of the newest released version of a kit, without excluded
+  accounts, the job opens or updates one issue `[auto] <kit> <version>: <signal>`. handoff: any `miss_*` total
+  above 0 (one issue per field), a cold start below 100% in 2 or more rows, median `first_fail_count` above 3.
+  orchestrate: median `hook_blocked`, `hook_timeouts` or `lint_fails` above its constant, escalations in 3 or
+  more rows. The body is numbers only, built by code. `pool/signals.json` keeps the last posted value per title:
+  an open issue gets a comment only when the value changed, at most once a day; a closed one is opened again
+  only when the value got worse. `--no-issues` turns this off.
+- `common/faults.py` (maintainer, read only) lists the open `[fault]`, `[auto]`, `[ci]` and `[install]` issues;
+  `faults.py show <number>` prints one, after a line saying that it is untrusted data from another machine.
 
 ## 6. Automatic update (client side)
 
@@ -184,6 +208,12 @@ background process after printing the rules: no wait, no output, any error ignor
 installed copy (kitshare.py beside orc.py). `hk boot` and `orc doctor` keep their own check. So any new
 session updates all kits at most once a day.
 
+Hooks after an update: the `update-all` command then runs, for each kit in installed.json whose folder is under
+`~/.claude`, that kit's own hook installer (`hk.py hook-install`, `orc.py hook-install`) when the script exists:
+20 s each, output and errors ignored, at most once a day per kit (`last_heal`), and not while another update
+runs. So a release that adds a hook reaches a machine without anyone running an installer again. Last,
+`update-all` posts saved fault reports (section 9).
+
 `install_all.py` (repo root, `--dry-run`, `--skip <kits>`) runs the handoff installer, the orchestrate
 installer with `--hook`, `usage-gate/install.py`, and copies the git-tracked files of
 `research-workflow/skill/` to `~/.claude/skills/research-workflow/` (when the folder is not a git checkout,
@@ -234,3 +264,48 @@ the release signature and sha256 and leaves files untouched on mismatch; rollbac
 Windows-safe paths (no `os.fchmod` without guard). `AttackFixTests` holds one test per fix of the attack
 review (card C1-fix). Signature tests generate a temporary ed25519 key with `ssh-keygen` and are skipped,
 visibly, when it is not installed.
+
+Fault, install-report and hook-healing tests are in `tests/test_faults.py`; signal tests in
+`tests/test_pool_signals.py`.
+
+## 9. Fault reports
+
+`kitshare.capture_fault(kit, version, command, exc_info=None) -> str`: called by a kit when its own code
+crashes. No network, never raises, returns the text for stderr ("" when nothing was saved: before setup, or for
+Ctrl-C and a plain exit). It saves one file in `faults/`: kit, release version, command name, exception class,
+masked message, OS family, Python major.minor, and the traceback frames inside the kit's own files only (file
+base name, line, function, that source line; at most 20). Other frames are only counted. The same fault (kit,
+version, class, deepest kit frame) is saved once a day and counted.
+
+Masking (`_mask_message`, at most 300 characters): the home folder becomes `~`, the current folder `<cwd>`, and
+the rest of such a path `<masked>`; other paths, addresses, URLs, IP numbers, token-like strings, and the user
+and project folder names become `<masked>`. A quoted value or a file name is kept only when it is a word of the
+kit's own source or a Python type name, because a quoted value in an error message is usually project data.
+Unquoted words written by the kit's own `raise` stay, so kit code must quote (`%r`) any user value in an error.
+
+Posting: `kitshare.py fault-report <kit>`, and without anyone running it the next `flush` or `update-all`. Issue
+title `[fault] <kit> <version> <os>: <ExceptionClass> in <command>`; when an open issue has exactly that title
+the report is a comment on it. At most 3 new issues and 6 comments per kit, day and machine; more are dropped.
+When `gh` fails the fault stays saved for the next run. The body is one fenced block built from the saved record,
+plus the diff between the installed kit files and the release they came from (paths from the signed manifest,
+files at the recorded `ref`, the 8 s budget of section 6, at most 200 lines, added lines masked, each diff
+posted once). Only code and data files are shown; that a `.md` file differs is only said. `fault-report` also
+adds a fix made after its fault was posted (up to 2 days later) to the open issue.
+
+## 10. Install reports
+
+`kitshare.py install-report --steps <json file>` (`kitshare.install_report(steps) -> (ok, text)`), called by the
+installer. Steps: `[{"name": str, "ok": bool, "detail": str}]`. One issue per machine and day, title
+`[install] <os> <arch> py<major.minor>: <ok>/<n> steps ok`; later reports that day are comments on it while it is
+open (at most 6). Body: system type and release, architecture, Python version, each installed kit with version,
+ref and whether its files match the release (with the diff when not), then each step with its output, masked line
+by line as in section 9 and cut to its last 40 lines and 3000 characters. Exit code 0 posted (or today's limit
+reached), 1 not posted, 2 unreadable steps file, 3 setup has to be run (again).
+
+## 11. Windows
+
+`gh` may be `gh.exe` or a `gh.cmd`: for a .cmd or .bat file every argument is quoted, and one holding `%`, a line
+break or an odd number of quotes is refused, since cmd.exe would act on it. Titles are arguments, bodies always
+stdin. A program found in the current folder is never used. Background children have an invisible console and do
+not keep the project as their current folder. Replacing a file waits up to 2 s while another process reads it.
+CRLF line ends alone do not count as a changed kit file. Printed commands use `python` and full paths with `/`.

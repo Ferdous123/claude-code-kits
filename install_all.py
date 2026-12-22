@@ -28,7 +28,16 @@ import kitshare  # noqa: E402
 KITS = ["handoff", "orchestrate", "usage-gate", "research-workflow"]
 MANIFEST = REPO / "releases" / "manifest.json"
 RW_SOURCE = "research-workflow/skill"
-SETUP_COMMAND = "python3 ~/.claude/skills/handoff/kitshare.py setup"
+def setup_command(kit="handoff"):
+    """The setup line to show. On Windows: `python`, no `~`, forward slashes, so it runs in cmd,
+    PowerShell and Git Bash alike."""
+    if os.name == "nt":
+        script = (Path.home() / ".claude" / "skills" / kit / "kitshare.py").as_posix()
+        return 'python "{}" setup'.format(script)
+    return "python3 ~/.claude/skills/{}/kitshare.py setup".format(kit)
+
+
+SETUP_COMMAND = setup_command()
 # Without git (a zip download) everything is copied except hidden files and folders (.env* among them),
 # key files and caches.
 SKIPPED_SUFFIXES = (".key", ".pem", ".pyc")
@@ -227,7 +236,7 @@ def ending(kits):
     lines = ["", "Next, once per machine and with the user (it needs their own `gh auth login`):",
              "  " + SETUP_COMMAND]
     if "handoff" not in kits:
-        lines[-1] = "  python3 ~/.claude/skills/orchestrate/kitshare.py setup"
+        lines[-1] = "  " + setup_command("orchestrate")
     entries = settings_lines(kits)
     lines.append("Settings entries added to ~/.claude/settings.json:" if entries else
                  "No settings entries were added.")

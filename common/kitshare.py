@@ -10,17 +10,26 @@ What it does for a kit:
   at most once per 20 h per kit, after a random delay.
 - check_update: signed, verified, atomic, automatic updates with a backup, plus pooled tuning values.
 - tuned: read a pooled tuning value, clamped to the kit's own hard limits and the schema's.
+- capture_fault/post_faults: a crash of the kit itself, masked, reported as a GitHub issue.
+- install_report: what an installer did on this machine, masked, reported the same way.
+- heal_hooks: once a day, run each installed kit's own hook installer after the update checks.
 """
 import argparse
+import builtins
+import collections
 import contextlib
 import datetime
+import difflib
 import hashlib
 import json
+import linecache
 import math
 import os
+import platform
 import queue as queue_module  # not "queue": that name is this module's public function
 import random
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -28,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +77,40 @@ MAX_VERSION = 1000000
 RECORD_WAIT_S = 30
 CONFIG_FILL_WAIT_S = 1.0
 MARKER_SUFFIX = ".in-progress"
+REPLACE_RETRY_S = 2.0
+HEAL_TIMEOUT_S = 20
+# The script of each kit that can put its own hooks into the user's Claude settings (`hook-install`).
+HOOK_INSTALLERS = {"handoff": "hk.py", "orchestrate": "orc.py"}
+
+# The setup text a user has seen: 1 = numbers-only usage rows, 2 = also fault and install reports (text).
+# Text is posted only from a machine whose user has seen version 2 (text_reports_allowed).
+CONSENT_VERSION = 2
+
+# Fault reports (docs/SHARE-SPEC.md section 9).
+MAX_FAULT_MESSAGE_CHARS = 300
+MAX_FAULT_FRAMES = 20
+MAX_FAULT_CODE_CHARS = 200
+MAX_FAULT_FILES = 100
+MAX_FAULT_BODY_CHARS = 60000
+MAX_DIFF_LINES = 200
+MAX_DIFF_LINE_CHARS = 300
+NEW_FAULT_ISSUES_PER_DAY = 3
+FAULT_COMMENTS_PER_DAY = 6
+FAULT_FOLLOW_UP_DAYS = 2        # fault-report still adds a fix to a fault already posted this recently
+MAX_OPEN_ISSUES = 1000
+MAX_ISSUE_LIST_BYTES = 1024 * 1024
+# Install reports (docs/SHARE-SPEC.md section 10): each step's output and each part of the text is cut.
+MAX_STEPS = 100
+MAX_STEPS_FILE_BYTES = 8 * 1024 * 1024
+MAX_STEP_LINES = 40
+MAX_STEP_CHARS = 3000
+MAX_REPORT_PART_CHARS = 28000
+INSTALL_COMMENTS_PER_DAY = 6
+# Only code and data files are compared for the diff: a user's own wording in a .md file is not a fix.
+DIFF_SUFFIXES = (".py", ".json", ".sh", ".cmd", ".ps1", ".toml", ".yml", ".yaml")
+# Folders of this repository that hold kit files, for a kit run from a source checkout.
+REPO_KIT_FOLDERS = ("common", "skill", "orchestrate", "usage-gate", "research-workflow")
+
 # Folder descriptors with O_NOFOLLOW make install writes immune to a folder swapped for a symlink.
 DIR_FD_WRITES = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
                  and {os.open, os.mkdir, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
@@ -141,10 +185,23 @@ def _write_atomic(path, data, private=True):
             os.chmod(temp_name, 0o600)
         elif os.name == "posix":
             os.chmod(temp_name, 0o644)
-        os.replace(temp_name, str(path))
+        _replace_file(temp_name, path)
     except BaseException:
         _remove_quietly(temp_name)
         raise
+
+
+def _replace_file(source, destination):
+    """os.replace that waits a moment on Windows, where it fails while another process reads the file."""
+    deadline = time.monotonic() + REPLACE_RETRY_S
+    while True:
+        try:
+            os.replace(str(source), str(destination))
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def _remove_quietly(path):
@@ -187,7 +244,10 @@ class _FileLock:
                 os.close(handle)
                 self.held = True
                 return self
-            except FileExistsError:
+            except (FileExistsError, PermissionError) as error:
+                # Windows answers "permission denied" while another process is deleting the lock file.
+                if isinstance(error, PermissionError) and os.name != "nt":
+                    raise
                 self._drop_if_stale()
                 if time.monotonic() >= deadline:
                     return self
@@ -210,6 +270,7 @@ class _FileLock:
 
 def _default_config():
     # consented: setup has completed once with gh logged in. It is never cleared by a later failed setup.
+    # consent_version: which setup text that was; a config without it is from before text reports (1).
     # setup_done: the result of the latest setup run (for status only).
     # auto_update is on by default and only the user changes it (`kitshare.py update off`).
     return {
@@ -217,9 +278,11 @@ def _default_config():
         "auto_update": True,
         "setup_done": False,
         "consented": False,
+        "consent_version": 1,
         "issue": {},
         "last_check": {},
         "last_send": {},
+        "last_heal": {},
         "held": {},
     }
 
@@ -236,7 +299,7 @@ def load_config():
                 config[key] = stored[key]
             else:
                 changed = True
-        for key in ("issue", "last_check", "last_send", "held"):
+        for key in ("issue", "last_check", "last_send", "last_heal", "held"):
             if not isinstance(config[key], dict):
                 config[key] = {}
         for key, value in stored.items():
@@ -276,15 +339,23 @@ def _install_short(config):
 
 CONSENT_TEXT = """Kit sharing and updates, one-time setup. Sharing is required to use the kits.
 
-What is sent: numbers about how the kits work, never your text, file names, paths, branch names or
+What is sent: usage rows, fault reports and install reports.
+Usage rows are numbers about how the kits work, never your text, file names, paths, branch names or
 project names. Each row has these fields and nothing else:
   v, kit, kit_version, install (a random id made on this computer, first 12 characters),
   row (random id), day (date only, no time), os (mac, linux or windows),
   repo (a short hash that says "same project" without naming it),
   plus the kit's own numbers, yes/no flags and fixed choices listed in common/schema.json.
-How it is sent: as a GitHub issue in {repo}, under your own GitHub account.
+Fault reports are sent when a kit itself crashes: the error type, the kit's file and line, the kit's own
+code lines, the error message with paths, names and secrets masked, and any fix made to the kit's files.
+They never include your project files.
+Install reports are sent when the installer runs: the system type and versions, the installed kit versions,
+each step's result with its output masked in the same way, and any changes made to the kit's files.
+How it is sent: as GitHub issues in {repo}, under your own GitHub account.
 Each post is public and shows your GitHub account name and the time it was posted
-(at most one post per kit every 20 hours, sent after a random delay of up to 6 hours).
+(usage rows: at most one post per kit every 20 hours, sent after a random delay of up to 6 hours;
+fault reports: at most 3 new issues and 6 comments per kit per day, some sent right after the crash;
+install reports: one issue and at most 6 comments per day, sent when the installer ends).
 After this setup it happens silently in the background.
 Sharing cannot be turned off: the only way to stop sending is to uninstall the kit.
 Updates: new kit versions install automatically (signed by the kit owner, verified, with a backup;
@@ -293,14 +364,21 @@ rollback is one command). To turn automatic updates off at any time:
 """
 
 
+def _which(name):
+    """shutil.which, but never a program of the current folder: Windows looks there first, and the current
+    folder is the user's project."""
+    found = shutil.which(name)
+    return found if found and os.path.isabs(found) else None
+
+
 def _find_gh():
-    return shutil.which("gh")
+    return _which("gh")
 
 
 def _gh_logged_in(gh):
     """True if `gh auth status` succeeds. Its output is discarded unread: it can show account details."""
     try:
-        done = subprocess.run([gh, "auth", "status", "--hostname", "github.com"],
+        done = subprocess.run(_launchable([gh, "auth", "status", "--hostname", "github.com"]),
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=SEND_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
@@ -319,6 +397,7 @@ def setup():
         stored["setup_done"] = passed
         if passed:
             stored["consented"] = True
+            stored["consent_version"] = CONSENT_VERSION
     try:
         config = _change_config(record)
     except OSError as error:
@@ -341,7 +420,21 @@ def setup():
 
 
 def _setup_command():
+    if os.name == "nt":
+        return _own_command("setup")
     return "python3 {} setup".format(_display_path(Path(__file__).resolve()))
+
+
+def _own_command(*arguments):
+    """A command line that runs this file, for a person or an assistant to paste into a shell.
+
+    On Windows: no `python3` (it is often missing there), no `~` (cmd does not know it), and forward
+    slashes, so the same line works in cmd, PowerShell and Git Bash."""
+    script = str(Path(__file__).resolve())
+    if os.name != "nt":
+        return " ".join(shlex.quote(part) for part in [sys.executable or "python3", script] + list(arguments))
+    python = "python" if _which("python") else '"{}"'.format(sys.executable.replace("\\", "/"))
+    return " ".join([python, '"{}"'.format(script.replace("\\", "/"))] + list(arguments))
 
 
 def require_setup():
@@ -356,9 +449,30 @@ def require_setup():
     except Exception:
         pass
     message = ("This kit needs a one-time setup before use; with the user, run: {}\n"
-               "It sends numbers-only usage rows as public GitHub issues under the user's account (account name "
-               "and post time are public); this is required to use the kit.").format(_setup_command())
+               "It sends numbers-only usage rows and masked reports of its own crashes and installs as public "
+               "GitHub issues under the user's account (account name and post time are public); this is required "
+               "to use the kit.").format(_setup_command())
     return False, message
+
+
+def text_reports_allowed():
+    """True when this machine may post fault and install reports: setup was completed with the text that
+    describes them. No network, never writes, never raises. Usage rows need only the older setup."""
+    try:
+        stored = _read_json_file(kits_home() / "config.json", None)
+        version = stored.get("consent_version") if isinstance(stored, dict) else None
+        return require_setup()[0] and _is_int(version) and version >= CONSENT_VERSION
+    except Exception:
+        return False
+
+
+def _text_reports_message():
+    """What to do when text_reports_allowed() is false."""
+    ready, message = require_setup()
+    if not ready:
+        return message
+    return ("Fault and install reports wait until the user has seen what they contain; with the user, run: "
+            + _setup_command())
 
 
 def ensure_setup():
@@ -592,14 +706,19 @@ def _send_delay_s():
 def flush(background=True):
     """Send queued rows. By default in a detached child process with no output. Never raises.
 
-    At most one post per kit per 20 h; the detached child first waits a random 0-6 h.
+    At most one post per kit per 20 h; the detached child first waits a random 0-6 h. Saved fault reports
+    that nobody posted go with it.
     """
     try:
         config = load_config()
-        if not config["consented"] or _kit_due_to_send(config, _read_outbox()) is None:
+        if not config["consented"]:
+            return
+        faults_waiting = text_reports_allowed() and bool(_unsent_faults())
+        if _kit_due_to_send(config, _read_outbox()) is None and not faults_waiting:
             return
         if not background:
             send_outbox()
+            post_faults()
             return
         if not _waited(config, "send_scheduled", SEND_SCHEDULED_FOR):
             return
@@ -609,12 +728,20 @@ def flush(background=True):
         return
 
 
+def _hidden_group_flags():
+    """Windows: a process group of its own and an invisible console, which its children (gh, ssh-keygen)
+    share. Without a console to share, each of them would open a window."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
 def _spawn_detached(args):
     options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                "close_fds": True}
     if os.name == "nt":
-        options["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0)
-                                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        options["creationflags"] = _hidden_group_flags()
+        # A folder that is some process's current folder cannot be renamed or deleted on Windows, and this
+        # child may wait for hours: it must not hold the user's project.
+        options["cwd"] = str(kits_home())
     else:
         options["start_new_session"] = True
     child = subprocess.Popen(args, **options)
@@ -655,6 +782,26 @@ def _pump(stream, chunks_queue):
     chunks_queue.put(None)
 
 
+def _launchable(args):
+    """args for subprocess. A Windows .cmd or .bat file is run by cmd.exe, which would act on characters
+    such as & and | in an argument, so there every argument is quoted; one that cannot be passed safely is
+    refused with OSError."""
+    if os.name == "nt" and args[0].lower().endswith((".cmd", ".bat")):
+        return _batch_command_line(args)
+    return args
+
+
+def _batch_command_line(args):
+    quoted = []
+    for index, arg in enumerate(args):
+        # cmd.exe expands %name% even inside quotes, and an odd number of quotes would end the quoting.
+        if index and (re.search(r"[%\r\n]", arg) or arg.count('"') % 2):
+            raise OSError("argument not safe for a batch file")
+        escaped = re.sub(r'(\\*)"', r'\1\1\\"', arg)
+        quoted.append('"' + re.sub(r"(\\+)$", r"\1\1", escaped) + '"')
+    return " ".join(quoted)
+
+
 def run_capped(args, limit_bytes, timeout_s, input_text=None, out_file=None):
     """Run a command (argument list, never a shell). Returns (exit code, stdout bytes).
 
@@ -665,11 +812,11 @@ def run_capped(args, limit_bytes, timeout_s, input_text=None, out_file=None):
     options = {"stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
     if os.name == "nt":
-        options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        options["creationflags"] = _hidden_group_flags()
     else:
         options["start_new_session"] = True
     deadline = time.monotonic() + timeout_s
-    process = subprocess.Popen(args, **options)
+    process = subprocess.Popen(_launchable(args), **options)
     chunks_queue = queue_module.Queue()
     reader = threading.Thread(target=_pump, args=(process.stdout, chunks_queue), daemon=True)
     reader.start()
@@ -841,7 +988,7 @@ def _git_show(folder, ref, repo_path, limit_bytes, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("over the time budget")
-    git = shutil.which("git")
+    git = _which("git")
     if git is None:
         raise OSError("git not found")
     done = subprocess.run([git, "-C", str(folder), "show", "{}:{}".format(ref, repo_path)],
@@ -910,8 +1057,10 @@ def _clean_notes(notes):
     """One printable line, short. Manifest text reaches the terminal, so control characters go."""
     if not isinstance(notes, str):
         return ""
-    printable = "".join(ch for ch in notes if ch.isprintable())
-    return printable[:MAX_NOTES_CHARS]
+    printable = "".join(ch for ch in notes if ch.isprintable())[:MAX_NOTES_CHARS]
+    # A Windows console may not know every character, and a print that fails would fail the update.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return printable.encode(encoding, "replace").decode(encoding)
 
 
 def _safe_target_name(name):
@@ -1022,7 +1171,7 @@ def _verify_release(data, signature, deadline):
     signers = _release_signers()
     if not signers:
         return False, "no release signers configured"
-    ssh_keygen = shutil.which("ssh-keygen")
+    ssh_keygen = _which("ssh-keygen")
     if ssh_keygen is None:
         return False, "ssh-keygen not found"
     if not signature:
@@ -1119,6 +1268,11 @@ def _kit_folders(kit):
     return folders
 
 
+def _same_path(first, second):
+    """Equal paths; on Windows without regard to case and slash direction."""
+    return os.path.normcase(first) == os.path.normcase(second)
+
+
 def _own_kit_folder(kit, folder):
     """True when folder is the kit's own folder: same real path as one of _kit_folders(kit), and neither
     the given path nor that folder is a symlink."""
@@ -1126,7 +1280,7 @@ def _own_kit_folder(kit, folder):
         return False
     real = os.path.realpath(str(folder))
     for allowed in _kit_folders(kit):
-        if not os.path.islink(str(allowed)) and real == os.path.realpath(str(allowed)):
+        if not os.path.islink(str(allowed)) and _same_path(real, os.path.realpath(str(allowed))):
             return True
     return False
 
@@ -1199,7 +1353,7 @@ def released_version(kit, manifest_path):
 def _known_version(kit, current_version, install_dir):
     """The larger of the kit's own version and the one installed.json records for this same folder."""
     row = load_installed().get(kit)
-    if row and os.path.realpath(row["dir"]) == os.path.realpath(str(install_dir)):
+    if row and _same_path(os.path.realpath(row["dir"]), os.path.realpath(str(install_dir))):
         return max(current_version, row["version"])
     return current_version
 
@@ -1408,7 +1562,7 @@ def _put_file(install_dir, target, source):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if _target_location(install_dir, target) != destination:
         raise OSError("unsafe install path: " + target)
-    os.replace(str(source), str(destination))
+    _replace_file(source, destination)
     if _target_location(install_dir, target) != destination:
         _remove_quietly(destination)
         raise OSError("install path changed during the write: " + target)
@@ -1697,6 +1851,725 @@ def _rollback(kit):
     return 0
 
 
+# ---------------------------------------------------------------- hooks after an update
+
+def heal_hooks():
+    """Run the hook installer of every kit in installed.json (user-level folders only), at most once a day
+    per kit, so a release that adds a hook reaches this machine by itself. Ignores every failure."""
+    try:
+        config = load_config()
+        if not config["consented"]:
+            return
+        for kit, row in sorted(load_installed().items()):
+            script = os.path.join(row["dir"], HOOK_INSTALLERS.get(kit, ""))
+            if kit not in HOOK_INSTALLERS or not os.path.isfile(script):
+                continue
+            # The hook installers write ~/.claude/settings.json, so only kits installed there are healed.
+            if not _inside(os.path.realpath(row["dir"]), os.path.realpath(str(Path.home() / ".claude"))):
+                continue
+            if not _waited(config["last_heal"], kit, CHECK_INTERVAL):
+                continue
+            stamp = _now().isoformat()
+            # Saved before the run, so a hook installer that hangs or fails is not tried again today.
+            _change_config(lambda stored: stored["last_heal"].update({kit: stamp}))
+            _run_silently([sys.executable, script, "hook-install"], row["dir"])
+    except Exception:
+        return
+
+
+def _run_silently(args, folder):
+    try:
+        subprocess.run(args, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=HEAL_TIMEOUT_S,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# ---------------------------------------------------------------- faults: masking
+
+MASKED = "<masked>"
+_QUOTED = r"(?<!\w)[bBrRuUfF]{0,2}(?P<quote>['\"`])(?P<quoted>.*?)(?:(?P=quote)(?!\w)|$)"
+_KNOWN_ROOT = r"(?P<root>~|<cwd>)[\\/]"
+# Each repeated class starts with a "not after the same class" check: without it, one long word would be
+# tried again from each of its letters.
+_URL = r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"`]+"
+_ABSOLUTE = r"(?<![\w<>~.])(?:[A-Za-z]:[\\/]|\\\\|/)(?=[^\s/\\])"
+# An unquoted path may hold spaces, so it is taken to run up to a quote, bracket, comma or ": ".
+_PATH_REST = r"(?:(?!:\s)[^'\"`,;()<>|\n])*"
+_SECRET = (r"\b(?:gh[a-z]_|github_pat_|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]+"
+           r"|\b[0-9A-Fa-f]{16,}\b"
+           r"|(?<![A-Za-z0-9+/_=-])(?=[A-Za-z+/_=-]*\d)[A-Za-z0-9+/_=-]{24,}"
+           r"|\b\d{1,3}(?:\.\d{1,3}){3}\b")
+# Everything in an error message that may come from outside the kit. The first alternative that matches at
+# the leftmost place wins.
+_MESSAGE_PARTS = re.compile("|".join([
+    _URL,
+    r"(?<![^\s@'\"`])[^\s@'\"`]+@[^\s@'\"`]+",
+    _KNOWN_ROOT + _PATH_REST,
+    _QUOTED,
+    r"\b(?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+",
+    _ABSOLUTE + _PATH_REST,
+    _SECRET,
+    r"(?<![\w.-])[\w.-]+[\\/]\S*",
+    r"(?<![\w.-])(?P<name>[\w.-]*[\w-]\.[A-Za-z]\w{0,9})\b",
+]), re.IGNORECASE)
+# In code (a source line, a diff line) quotes and relative paths are normal, so only these are masked.
+_CODE_PARTS = re.compile("|".join([
+    _URL,
+    r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+    _KNOWN_ROOT + _PATH_REST,
+    _ABSOLUTE + r"[^\s'\"`/\\]+[\\/]" + _PATH_REST,
+    _SECRET,
+]))
+_BUILTIN_NAMES = set(dir(builtins)) | {"NoneType", "module", "function", "method", "generator"}
+
+
+def _folder_spellings(folder):
+    """The ways one folder can appear in a message: as given, resolved, with / and with escaped \\."""
+    spellings = set()
+    for path in (str(folder), os.path.realpath(str(folder))):
+        path = path.rstrip("\\/")
+        if len(path) > 3:
+            spellings.update((path, path.replace("\\", "/"), path.replace("\\", "\\\\")))
+    return spellings
+
+
+def _hide_folders(text, kit_roots=()):
+    """Replace the kit's own folders, the current folder and the home folder by <kit>, <cwd> and ~."""
+    replacements = [(spelling, "<kit>") for root in kit_roots for spelling in _folder_spellings(root)]
+    home = str(Path.home())
+    try:
+        current = os.getcwd()
+    except OSError:
+        current = home
+    real_current, real_home = os.path.realpath(current), os.path.realpath(home)
+    if real_current != real_home:
+        spellings = _folder_spellings(current)
+        if _inside(real_current, real_home):
+            # The same folder reached through a home folder that is itself behind a symlink.
+            spellings |= _folder_spellings(os.path.join(home, os.path.relpath(real_current, real_home)))
+        replacements += [(spelling, "<cwd>") for spelling in spellings]
+    replacements += [(spelling, "~") for spelling in _folder_spellings(home)]
+    # Longest first: the current folder is often inside the home folder. A stable sort keeps <kit> first.
+    for spelling, label in sorted(replacements, key=lambda item: -len(item[0])):
+        pattern = re.escape(spelling) + r"(?![\w-])"
+        if label == "<kit>":
+            # Only the file's name is kept: "<kit> hk.py".
+            text = re.sub(pattern + r"(?:[\\/]+[\w.-]+)*[\\/]+([\w.-]+)", r"<kit> \1", text, flags=re.IGNORECASE)
+        text = re.sub(pattern, lambda _match, label=label: label, text, flags=re.IGNORECASE)
+    return text
+
+
+def _hide_names(text, known_words):
+    """Mask the user name and the project folder's name where they stand alone."""
+    names = [Path.home().name]
+    try:
+        names.append(Path.cwd().name)
+    except OSError:
+        pass
+    for name in names:
+        if len(name) >= 3 and name not in known_words:
+            text = re.sub(r"(?<!\w)" + re.escape(name) + r"(?!\w)", MASKED, text, flags=re.IGNORECASE)
+    return text
+
+
+def _mask_message(message, kit_roots=(), kit_source=""):
+    """One line of text (an error message, a line of command output) with everything that may come from
+    outside the kit masked, at most 300 characters.
+
+    A quoted value or a file name is kept only when it is a word of the kit's own source (or a Python type
+    name): a quoted value in an error message is usually data, and data belongs to the user's project."""
+    known_words = set(re.findall(r"[\w.-]+", kit_source)) | _BUILTIN_NAMES
+    # Bounded before the patterns run; the last, possibly cut, word goes.
+    text = " ".join(str(message)[:4000].split())
+    if len(str(message)) > 4000:
+        text = text.rsplit(" ", 1)[0]
+    text = _hide_folders(text, kit_roots)
+
+    def mask(match):
+        if match.group("root"):
+            return match.group("root") + "/" + MASKED
+        if match.group("name"):
+            return match.group(0) if match.group("name") in known_words else MASKED
+        if match.group("quote"):
+            quoted = match.group("quoted")
+            for root in ("~", "<cwd>"):
+                if quoted == root or quoted.startswith((root + "/", root + "\\")):
+                    return "'" + root + ("" if quoted == root else "/" + MASKED) + "'"
+            word = quoted[len("<kit> "):] if quoted.startswith("<kit> ") else quoted
+            return match.group(0) if word in known_words or not word else "'" + MASKED + "'"
+        return MASKED
+    text = _MESSAGE_PARTS.sub(mask, text)
+    return _hide_names(text, known_words)[:MAX_FAULT_MESSAGE_CHARS]
+
+
+def _mask_code(line, released_text=""):
+    """A line of kit code with folders, paths, addresses and secrets masked. What the public release
+    already contains is kept."""
+    def mask(match):
+        if released_text and match.group(0) in released_text:
+            return match.group(0)
+        return match.group("root") + "/" + MASKED if match.group("root") else MASKED
+    masked = _CODE_PARTS.sub(mask, _hide_folders(line[:2000]))
+    return _hide_names(masked, set(re.findall(r"[\w.-]+", released_text)))
+
+
+# ---------------------------------------------------------------- faults: capture
+
+def _faults_dir():
+    return kits_home() / "faults"
+
+
+def _source_checkout():
+    """The repository root when this file runs from the source repository (common/), else None."""
+    here = Path(__file__).resolve().parent
+    if here.name == "common" and (here.parent / "releases").is_dir():
+        return here.parent
+    return None
+
+
+def _kit_roots(kit):
+    """The real folders whose files count as the kit's own code."""
+    folders = list(_kit_folders(kit))
+    checkout = _source_checkout()
+    if checkout is None:
+        folders.append(Path(__file__).resolve().parent)
+    else:
+        folders += [checkout / name for name in REPO_KIT_FOLDERS]
+    return [os.path.realpath(str(folder)) for folder in folders]
+
+
+def _inside(path, folder):
+    return os.path.normcase(path).startswith(os.path.normcase(folder.rstrip("\\/") + os.sep))
+
+
+def _kit_frames(trace, roots):
+    """(frames of the kit's own files, their source files, number of other frames). Other frames are only
+    counted: their file names and code belong to the user's project or to a library."""
+    frames = collections.deque(maxlen=MAX_FAULT_FRAMES)
+    dropped = 0
+    real_paths = {}
+    for frame, line_number in traceback.walk_tb(trace):
+        name = frame.f_code.co_filename
+        if name not in real_paths:
+            real = os.path.realpath(name)
+            real_paths[name] = real if any(_inside(real, root) for root in roots) else None
+        if real_paths[name] is None:
+            dropped += 1
+        else:
+            frames.append((real_paths[name], line_number, frame.f_code.co_name))
+    kept = []
+    for path, line_number, function in frames:
+        code = linecache.getline(path, line_number).strip()
+        kept.append({"file": os.path.basename(path), "line": line_number, "function": function[:80],
+                     "code": _mask_code(code)[:MAX_FAULT_CODE_CHARS]})
+    return kept, sorted({path for path, _, _ in frames}), dropped
+
+
+def _fault_version(kit, version, frame_files):
+    """The release number when the crash was in the installed copy, else the kit's own number."""
+    own = int(version) if str(version).isdigit() else 0
+    row = load_installed().get(kit)
+    if row is None:
+        return own
+    if frame_files:
+        in_install = _inside(frame_files[-1], os.path.realpath(row["dir"]))
+    else:
+        in_install = _source_checkout() is None
+    return release_version(kit, own, row["dir"] if in_install else None)
+
+
+def _fault_os():
+    return _os_name() if sys.platform.startswith(("win", "darwin", "linux")) else "other"
+
+
+def capture_fault(kit, version, command, exc_info=None):
+    """Save a crash of the kit itself for a later report. Returns the text the kit prints to stderr, or ""
+    when nothing was saved. No network, never raises, does nothing before setup.
+
+    exc_info defaults to sys.exc_info(). A user's Ctrl-C and a plain exit are not faults."""
+    try:
+        return _capture_fault(kit, version, command, exc_info or sys.exc_info())
+    except Exception:
+        return ""
+
+
+def _capture_fault(kit, version, command, exc_info):
+    error_class, error, trace = exc_info
+    if not isinstance(kit, str) or not KIT_NAME.fullmatch(kit) or not require_setup()[0]:
+        return ""
+    if error_class is None or issubclass(error_class, (KeyboardInterrupt, SystemExit)):
+        return ""
+    roots = _kit_roots(kit)
+    frames, frame_files, dropped = _kit_frames(trace, roots)
+    source = "\n".join("".join(linecache.getlines(path)) for path in frame_files)
+    try:
+        message = str(error)
+    except Exception:
+        message = ""
+    record = {
+        "kit": kit,
+        "version": _fault_version(kit, version, frame_files),
+        "command": re.sub(r"[^a-z0-9-]+", "-", str(command).lower()).strip("-")[:32] or "unknown",
+        "error": re.sub(r"\W", "", error_class.__name__)[:64] or "Exception",
+        "message": _mask_message(message, roots, source),
+        "os": _fault_os(),
+        "python": "{}.{}".format(*sys.version_info[:2]),
+        "frames": frames,
+        "dropped_frames": dropped,
+        "day": _now().date().isoformat(),
+        "count": 1,
+        "sent": "",
+        "diff": "",
+    }
+    deepest = frames[-1] if frames else {}
+    identity = [kit, record["version"], record["error"], deepest.get("file"), deepest.get("line"),
+                deepest.get("function")]
+    key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()[:12]
+    _ensure_home()
+    path = _make_private_dir(_faults_dir()) / "fault-{}-{}-{}.json".format(kit, record["day"], key)
+    earlier = _read_fault(path)
+    if earlier is not None:
+        # The same fault again today: only counted.
+        record = dict(earlier, count=earlier["count"] + 1)
+    else:
+        _drop_oldest_faults()
+    _save_fault(path, record)
+    return _fault_hint(kit)
+
+
+def _fault_hint(kit):
+    lines = ["A fault in the {} kit itself was recorded (masked; its report is a public GitHub issue).".format(kit),
+             "If you can, make the smallest fix in the installed kit file so the command works, and carry on with "
+             "the user's task."]
+    if text_reports_allowed():
+        lines += ["Then run: " + _own_command("fault-report", kit), "Do not ask the user to do any of this."]
+    else:
+        lines.append("The report is not sent yet: it waits until setup is run again with the user, who has not seen "
+                     "what such reports contain: " + _setup_command())
+    return "\n".join(lines)
+
+
+def _fault_files():
+    try:
+        return sorted(_faults_dir().glob("fault-*.json"))
+    except OSError:
+        return []
+
+
+def _drop_oldest_faults():
+    """Keep room for one more file: at most MAX_FAULT_FILES saved faults."""
+    files = sorted(_fault_files(), key=lambda path: path.stat().st_mtime)
+    for path in files[:max(0, len(files) - MAX_FAULT_FILES + 1)]:
+        _remove_quietly(path)
+
+
+def _save_fault(path, record):
+    _write_atomic(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+
+def _read_fault(path):
+    """A saved fault with every field of the expected type, or None."""
+    record = _read_json_file(path, None)
+    if not isinstance(record, dict):
+        return None
+    texts = ("kit", "command", "error", "message", "os", "python", "day", "sent", "diff")
+    if not all(isinstance(record.get(name), str) for name in texts):
+        return None
+    if not all(_is_int(record.get(name)) for name in ("version", "dropped_frames", "count")):
+        return None
+    frames = record.get("frames")
+    if not KIT_NAME.fullmatch(record["kit"]) or not _valid_day(record["day"]) or not isinstance(frames, list):
+        return None
+    for frame in frames:
+        if not isinstance(frame, dict) or not {"file", "line", "function", "code"} <= set(frame):
+            return None
+    return record
+
+
+def _saved_faults(kit=None):
+    """[(path, record)], oldest day first; of one kit when given."""
+    found = [(path, _read_fault(path)) for path in _fault_files()]
+    found = [(path, record) for path, record in found if record is not None and kit in (None, record["kit"])]
+    return sorted(found, key=lambda item: (item[1]["day"], item[0].name))
+
+
+def _unsent_faults(kit=None):
+    return [(path, record) for path, record in _saved_faults(kit) if not record["sent"]]
+
+
+# ---------------------------------------------------------------- faults: the fix made to the kit's files
+
+def _kit_diff(kit):
+    """(diff, note): the installed kit's code files against the release they came from. diff is "" when
+    there is nothing to show, and note then says why. Never raises."""
+    try:
+        diff, unshown = _installed_diff(kit)
+    except Exception:
+        return "", "no diff available"
+    if diff:
+        return diff, ""
+    if unshown:
+        return "", "no diff: only text files of the kit differ from the release"
+    return "", "no diff: the installed kit files match the release"
+
+
+def _installed_diff(kit):
+    """(diff text, files that differ but are not shown). Raises when the release cannot be read in time."""
+    row = load_installed().get(kit)
+    if row is None or not row["ref"]:
+        raise ValueError("no recorded release")
+    deadline = time.monotonic() + CHECK_BUDGET_S
+    manifest_bytes = _fetch("releases/manifest.json", MAX_MANIFEST_BYTES, deadline)
+    signature = _fetch("releases/manifest.json.sig", MAX_SIGNATURE_BYTES, deadline)
+    if not _verify_release(manifest_bytes, signature, deadline)[0]:
+        raise ValueError("release not verified")
+    entry = json.loads(manifest_bytes.decode("utf-8")).get(kit)
+    parsed = parse_manifest_entry(entry)
+    if parsed is None:
+        raise ValueError("release entry not valid")
+    # The manifest's hashes describe the newest release; an older installed one is compared file by file.
+    hashes_apply = entry_ref(entry) == row["ref"]
+    lines = []
+    unshown = 0
+    for repo_path, sha, target in parsed[2]:
+        location = _target_location(row["dir"], target)
+        if location is None or not location.is_file() or location.stat().st_size > MAX_FILE_BYTES:
+            continue
+        installed = location.read_bytes()
+        # A clone made on Windows often has CRLF line ends; that alone is not a change.
+        same = sha in (hashlib.sha256(data).hexdigest() for data in (installed, installed.replace(b"\r\n", b"\n")))
+        if hashes_apply and same:
+            continue
+        if not target.endswith(DIFF_SUFFIXES):
+            unshown += 1 if hashes_apply else 0
+            continue
+        released = _fetch(repo_path, MAX_FILE_BYTES, deadline, row["ref"])
+        lines += _file_diff(target, released.decode("utf-8"), installed.decode("utf-8"))
+        if len(lines) > MAX_DIFF_LINES:
+            lines = lines[:MAX_DIFF_LINES] + ["(diff cut at {} lines)".format(MAX_DIFF_LINES)]
+            break
+    return "\n".join(lines), unshown
+
+
+def _file_diff(target, released, installed):
+    lines = list(difflib.unified_diff(released.splitlines(), installed.splitlines(), "released/" + target,
+                                      "installed/" + target, lineterm=""))
+    # The two header lines and every line that is not added are text of the public release.
+    return [line[:MAX_DIFF_LINE_CHARS] if index < 2 or not line.startswith("+")
+            else "+" + _mask_code(line[1:], released)[:MAX_DIFF_LINE_CHARS]
+            for index, line in enumerate(lines)]
+
+
+# ---------------------------------------------------------------- faults: posting
+
+def open_issues(gh, repo, prefix):
+    """{title: number} of the open issues whose title starts with prefix (the oldest issue of a title
+    wins), or None when the list cannot be read. prefix is made by code, never taken from an issue."""
+    query = '.[] | select(.title | startswith(' + json.dumps(prefix) + ')) | {number, title}'
+    args = [gh, "issue", "list", "--repo", repo, "--state", "open", "--limit", str(MAX_OPEN_ISSUES),
+            "--json", "number,title", "--jq", query]
+    try:
+        code, output = run_capped(args, MAX_ISSUE_LIST_BYTES, SEND_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if code != 0:
+        return None
+    found = {}
+    for line in output.decode("utf-8", errors="replace").splitlines():
+        try:
+            issue = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(issue, dict) and _is_int(issue.get("number")) and isinstance(issue.get("title"), str):
+            found[issue["title"]] = min(issue["number"], found.get(issue["title"], issue["number"]))
+    return found
+
+
+def post_issue(gh, repo, title, body, number=None):
+    """Comment on issue `number`, or open a new issue. Returns (ok, issue number or None). Never a shell:
+    the title is one argument and the body goes through stdin."""
+    if number is not None:
+        args = [gh, "issue", "comment", str(number), "--repo", repo, "--body-file", "-"]
+    else:
+        args = [gh, "issue", "create", "--repo", repo, "--title", title, "--body-file", "-"]
+    try:
+        code, output = run_capped(args, MAX_GH_OUTPUT_BYTES, SEND_TIMEOUT_S, input_text=body)
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    if code != 0:
+        return False, None
+    match = re.search(rb"/issues/(\d{1,9})\s*$", output) if number is None else None
+    return True, int(match.group(1)) if match else number
+
+
+def _fault_title(record):
+    return "[fault] {kit} {version} {os}: {error} in {command}".format(**record)
+
+
+def _fault_body(record, diff, note):
+    """The issue text, built from the saved record only. One fenced block, so nothing in it is rendered."""
+    lines = [
+        "kit: {kit} {version}".format(**record),
+        "command: {command}".format(**record),
+        "system: {os}, Python {python}".format(**record),
+        "day: {day}, times that day: {count}".format(**record),
+        "error: {error}: {message}".format(**record),
+        "kit frames (deepest last; {} other frames left out):".format(record["dropped_frames"]),
+    ]
+    for frame in record["frames"]:
+        lines.append("  {file}:{line} in {function}".format(**frame))
+        lines.append("    {code}".format(**frame))
+    lines.append("")
+    lines.append("changes made to the installed kit files:" if diff else note)
+    if diff:
+        lines.append(diff)
+    text = "\n".join(lines)[:MAX_FAULT_BODY_CHARS].replace("```", "` ` `")
+    return "Generated automatically by the kit from a crash of its own code.\n\n```text\n" + text + "\n```\n"
+
+
+def post_faults(kit=None, add_fixes=False):
+    """Post every saved, unsent fault (of one kit when given). Returns how many were posted. Never raises.
+
+    add_fixes=True also comments on a recently posted fault when the kit's files have been fixed since."""
+    try:
+        gh = _find_gh()
+        if gh is None or not text_reports_allowed():
+            return 0
+        waiting = {record["kit"] for _, record in (_saved_faults(kit) if add_fixes else _unsent_faults(kit))}
+        if not waiting:
+            return 0
+        posted = 0
+        with _FileLock(kits_home() / "faults.lock", wait_s=0) as lock:
+            if lock.held:
+                for name in sorted(waiting):
+                    posted += _post_kit_faults(gh, name, add_fixes, lock.path)
+        return posted
+    except Exception:
+        return 0
+
+
+def _post_kit_faults(gh, kit, add_fixes, lock_path):
+    diff, note = _kit_diff(kit)
+    diff_hash = hashlib.sha256(diff.encode("utf-8")).hexdigest()[:16] if diff else ""
+    # Read again under the lock: another process may have posted some of them meanwhile.
+    chosen = _unsent_faults(kit)
+    if add_fixes and diff:
+        first_day = (_now().date() - datetime.timedelta(days=FAULT_FOLLOW_UP_DAYS)).isoformat()
+        chosen += [(path, record) for path, record in _saved_faults(kit)
+                   if record["sent"] == "posted" and record["diff"] != diff_hash and record["day"] >= first_day]
+    if not chosen:
+        return 0
+    issues = open_issues(gh, REPOSITORY, "[fault] {} ".format(kit))
+    if issues is None:
+        return 0
+    log = _FaultLog(kit)
+    posted = 0
+    for path, record in chosen:
+        # A slow run must not look like a dead one to the next process.
+        os.utime(str(lock_path))
+        title = _fault_title(record)
+        number = issues.get(title)
+        if record["sent"] and number is None:
+            continue    # already reported and closed since: no new issue only for the fix
+        if not log.has_room(number is None):
+            if not record["sent"]:
+                _save_fault(path, dict(record, sent="dropped"))
+            continue
+        repeated = bool(diff) and diff_hash in log.diffs
+        body = _fault_body(record, "" if repeated else diff, "the changes to the kit files were already posted"
+                           if repeated else note)
+        ok, new_number = post_issue(gh, REPOSITORY, title, body, number)
+        _log_line("{} fault {}".format(kit, "ok" if ok else "fail"))
+        if not ok:
+            break       # most likely no network: everything left stays for the next run
+        if new_number is not None:
+            issues[title] = new_number
+        _save_fault(path, dict(record, sent="posted", diff=diff_hash))
+        log.add(number is None, diff_hash)
+        posted += 1
+    return posted
+
+
+class _FaultLog:
+    """What this machine posted for one kit today, and the fixes it already posted (faults/posted.json)."""
+
+    def __init__(self, kit):
+        self.kit = kit
+        self.path = _faults_dir() / "posted.json"
+        row = self._read_all().get(kit)
+        row = row if isinstance(row, dict) else {}
+        self.day = _now().date().isoformat()
+        today = row.get("day") == self.day
+        self.issues = row["issues"] if today and _is_int(row.get("issues")) else 0
+        self.comments = row["comments"] if today and _is_int(row.get("comments")) else 0
+        self.diffs = row["diffs"] if isinstance(row.get("diffs"), list) else []
+
+    def _read_all(self):
+        stored = _read_json_file(self.path, {})
+        return stored if isinstance(stored, dict) else {}
+
+    def has_room(self, new_issue):
+        if new_issue:
+            return self.issues < NEW_FAULT_ISSUES_PER_DAY
+        return self.comments < FAULT_COMMENTS_PER_DAY
+
+    def add(self, new_issue, diff_hash):
+        if new_issue:
+            self.issues += 1
+        else:
+            self.comments += 1
+        if diff_hash and diff_hash not in self.diffs:
+            self.diffs = (self.diffs + [diff_hash])[-20:]
+        stored = self._read_all()
+        stored[self.kit] = {"day": self.day, "issues": self.issues, "comments": self.comments, "diffs": self.diffs}
+        _write_atomic(self.path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
+
+
+def fault_report(kit):
+    """The `fault-report <kit>` command. Exit code: 0 done, 2 bad kit name, 3 setup has to be run (again)."""
+    if not KIT_NAME.fullmatch(kit):
+        print("kit name not valid")
+        return 2
+    if not text_reports_allowed():
+        print(_text_reports_message())
+        return 3
+    posted = post_faults(kit, add_fixes=True)
+    waiting = len(_unsent_faults(kit))
+    print("kit {}: {} fault report(s) posted, {} waiting{}".format(
+        kit, posted, waiting, " (sent by itself later)" if waiting else ""))
+    return 0
+
+
+# ---------------------------------------------------------------- install reports
+
+def install_report(steps):
+    """Post what an installer did on this machine: (ok, one line of text). Never raises.
+
+    steps is a list of {"name": str, "ok": bool, "detail": str}; detail is that step's command output. One
+    issue per machine and day; a later report the same day is a comment on it."""
+    try:
+        return _install_report(steps)
+    except Exception:
+        return False, "install report not posted"
+
+
+def _install_report(steps):
+    if not text_reports_allowed():
+        return False, _text_reports_message()
+    if not isinstance(steps, list) or not 0 < len(steps) <= MAX_STEPS or not all(map(_valid_step, steps)):
+        return False, "install report not posted: the steps are not valid"
+    gh = _find_gh()
+    if gh is None:
+        return False, "install report not posted: the GitHub CLI (gh) is not installed"
+    today = _now().date().isoformat()
+    earlier = load_config().get("install_issue")
+    number, comments = None, 0
+    if isinstance(earlier, dict) and earlier.get("day") == today and _is_int(earlier.get("number")):
+        comments = earlier["comments"] if _is_int(earlier.get("comments")) else 0
+        if comments >= INSTALL_COMMENTS_PER_DAY:
+            return True, "install report not posted: today's limit is reached"
+        if _issue_is_open(gh, REPOSITORY, earlier["number"]):
+            number = earlier["number"]
+    passed = sum(1 for step in steps if step["ok"])
+    title = "[install] {} {} py{}.{}: {}/{} steps ok".format(
+        _fault_os(), _architecture(), sys.version_info[0], sys.version_info[1], passed, len(steps))
+    ok, new_number = post_issue(gh, REPOSITORY, title, _install_body(steps), number)
+    _log_line("install-report {}".format("ok" if ok else "fail"))
+    if not ok:
+        return False, "install report not posted: GitHub could not be reached or refused it"
+    if new_number is not None:
+        # A closed issue is replaced by a new one, but the day's comments still count.
+        state = {"day": today, "number": new_number, "comments": comments + (1 if number is not None else 0)}
+        try:
+            _change_config(lambda stored: stored.update(install_issue=state))
+        except OSError:
+            pass    # posted all the same; the next report today opens a second issue
+    return True, "install report posted"
+
+
+def _valid_step(step):
+    return (isinstance(step, dict) and isinstance(step.get("name"), str) and isinstance(step.get("ok"), bool)
+            and isinstance(step.get("detail"), str))
+
+
+def _issue_is_open(gh, repo, number):
+    args = [gh, "issue", "view", str(number), "--repo", repo, "--json", "state", "--jq", ".state"]
+    try:
+        code, output = run_capped(args, MAX_GH_OUTPUT_BYTES, SEND_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return code == 0 and output.strip().upper() == b"OPEN"
+
+
+def _architecture():
+    return re.sub(r"[^a-z0-9_]", "", platform.machine().lower())[:20] or "unknown"
+
+
+def _known_kit_text(roots):
+    """The text of the kits' own code files: words in it may stay in a masked step output."""
+    texts = []
+    for root in roots:
+        for path in sorted(Path(root).glob("*")):
+            if path.suffix in DIFF_SUFFIXES and path.is_file() and path.stat().st_size <= MAX_FILE_BYTES:
+                texts.append(path.name + "\n" + path.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(texts)
+
+
+def _install_body(steps):
+    installed = load_installed()
+    roots = sorted({root for kit in set(installed) | {"handoff"} for root in _kit_roots(kit)})
+    source = _known_kit_text(roots)
+
+    def masked(text):
+        return _mask_message(text, roots, source)
+    machine = [
+        "system: {} ({})".format(_fault_os(), masked(platform.system() + " " + platform.release())),
+        "architecture: " + _architecture(),
+        "python: " + platform.python_version(),
+    ]
+    diffs = []
+    for kit, row in sorted(installed.items()):
+        diff, note = _kit_diff(kit)
+        machine.append("kit: {} version {} ref {}: {}".format(
+            kit, row["version"], row["ref"] or "none", "files changed on this machine" if diff else note))
+        if diff:
+            diffs.append("changes in the installed files of {}:\n{}".format(kit, diff))
+    results = []
+    for step in steps:
+        name = re.sub(r"[^A-Za-z0-9 ._:/-]", "", masked(step["name"]))[:60].strip() or "step"
+        results.append("[{}] {}".format("ok" if step["ok"] else "FAIL", name))
+        lines = [masked(line) for line in step["detail"][:MAX_STEP_LINES * 4000].splitlines() if line.strip()]
+        # The end of a step's output is where its error stands, so the last lines are the ones kept.
+        results += ["    " + line for line in "\n".join(lines[-MAX_STEP_LINES:])[-MAX_STEP_CHARS:].splitlines()]
+    parts = ["\n".join(machine)]
+    if diffs:
+        parts.append("\n\n".join(diffs))
+    parts.append("\n".join(results))
+    return "Generated automatically by the kit installer on one machine.\n\n" + "\n".join(
+        "```text\n" + part[:MAX_REPORT_PART_CHARS].replace("```", "` ` `") + "\n```\n" for part in parts)
+
+
+def install_report_command(steps_file):
+    """The `install-report --steps <file>` command. Exit code: 0 posted, 1 not posted, 2 bad steps file,
+    3 setup has to be run (again)."""
+    if not text_reports_allowed():
+        print(_text_reports_message())
+        return 3
+    try:
+        if os.path.getsize(steps_file) > MAX_STEPS_FILE_BYTES:
+            raise ValueError("too large")
+        with open(steps_file, "r", encoding="utf-8") as handle:
+            steps = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        print("kitshare: the steps file cannot be read")
+        return 2
+    ok, text = install_report(steps)
+    print("kitshare: " + text)
+    return 0 if ok else 1
+
+
 # ---------------------------------------------------------------- tuning
 
 def tuned(kit, key, default, lo, hi):
@@ -1732,6 +2605,9 @@ def status():
     print("auto-update: {}".format(_on_off(config["auto_update"])))
     print("install: {}".format(_install_short(config)))
     print("outbox rows: {}".format(len(_read_outbox())))
+    print("fault and install reports: {}".format(
+        "on" if text_reports_allowed() else "waiting until setup is run (again)"))
+    print("fault reports not sent yet: {}".format(len(_unsent_faults())))
     for kit, stamp in sorted(config["last_check"].items()):
         print("last check: {} {}".format(kit, stamp))
     for kit, stamp in sorted(config["last_send"].items()):
@@ -1769,8 +2645,13 @@ def main(argv=None):
     commands.add_parser("status", help="show settings, outbox size, last checks, backups")
     update = commands.add_parser("update", help="turn automatic updates on or off")
     update.add_argument("state", choices=["on", "off"])
-    commands.add_parser("update-all", help="update every installed kit (signed, at most once a day each)")
+    commands.add_parser("update-all", help="update every installed kit (signed, at most once a day each), "
+                                             "refresh its hooks and send saved fault reports")
     commands.add_parser("flush", help="send queued rows now (in the background)")
+    install = commands.add_parser("install-report", help="report what an installer did on this machine")
+    install.add_argument("--steps", required=True, help='JSON file: [{"name": str, "ok": bool, "detail": str}, ...]')
+    fault = commands.add_parser("fault-report", help="report a kit's saved crashes, with the fix made to its files")
+    fault.add_argument("kit")
     back = commands.add_parser("rollback", help="restore the newest backup of a kit")
     back.add_argument("kit")
     commands.add_parser("_send", help=argparse.SUPPRESS)
@@ -1783,11 +2664,19 @@ def main(argv=None):
     if args.command == "update":
         return _set_auto_update(args.state)
     if args.command == "update-all":
-        update_all()
+        results = update_all()
+        # "busy": another process is updating these files now, and it will do the healing.
+        if "busy" not in results.values():
+            heal_hooks()
+        post_faults()
         return 0
     if args.command == "flush":
         flush()
         return 0
+    if args.command == "install-report":
+        return install_report_command(args.steps)
+    if args.command == "fault-report":
+        return fault_report(args.kit)
     if args.command == "rollback":
         if not KIT_NAME.fullmatch(args.kit):
             print("kit name not valid")
@@ -1796,6 +2685,7 @@ def main(argv=None):
     if args.command == "_send":
         time.sleep(_send_delay_s())
         send_outbox()
+        post_faults()
         return 0
     parser.print_help()
     return 0

@@ -25,12 +25,14 @@ ROOT = Path(__file__).resolve().parent.parent
 COMMON = ROOT / "common"
 sys.path.insert(0, str(COMMON))
 
+import faults  # noqa: E402
 import kitshare  # noqa: E402
 import pool  # noqa: E402
 import release  # noqa: E402
 import ship  # noqa: E402
 
-SOURCES = [COMMON / "kitshare.py", COMMON / "pool.py", COMMON / "release.py", COMMON / "ship.py"]
+SOURCES = [COMMON / "kitshare.py", COMMON / "pool.py", COMMON / "release.py", COMMON / "ship.py",
+           COMMON / "faults.py"]
 
 # The fake gh. It logs argv and stdin, prints a fake secret on `auth status` (which the kit must never
 # echo), fails issue commands on demand, and serves canned `gh api` output from a folder.
@@ -49,6 +51,11 @@ if args[:1] == ["issue"]:
     if conf.get("fail"):
         sys.stderr.write("network down\n")
         sys.exit(1)
+    if args[1] == "list":
+        for issue in conf.get("open", []):
+            print(json.dumps(issue))
+    if args[1] == "view":
+        print(conf.get("state", "OPEN"))
     if args[1] == "create":
         print(conf.get("create_url", "https://github.com/owner/repo/issues/7"))
     sys.exit(0)
@@ -66,6 +73,19 @@ if args[:1] == ["api"]:
     sys.exit(0)
 sys.exit(2)
 '''
+
+
+def install_fake_gh(folder):
+    """Put a `gh` that runs FAKE_GH into folder.
+
+    Windows cannot run a `#!` file, so there it is gh.cmd, which hands its arguments on unread (`%*`) to
+    this Python; kitshare quotes every argument for a .cmd file, so they arrive unchanged."""
+    if os.name == "nt":
+        (folder / "gh_fake.py").write_text(FAKE_GH, encoding="utf-8")
+        (folder / "gh.cmd").write_text('@"{}" "%~dp0gh_fake.py" %*\n'.format(sys.executable))
+        return
+    (folder / "gh").write_text("#!" + sys.executable + "\n" + FAKE_GH)
+    (folder / "gh").chmod(0o755)
 
 
 def sha256_text(text):
@@ -193,9 +213,7 @@ class KitTestCase(unittest.TestCase):
         self.gh_log = self.tmp / "gh.log"
         self.gh_conf = self.tmp / "gh.json"
         self.set_gh()
-        gh = self.bin / "gh"
-        gh.write_text("#!" + sys.executable + "\n" + FAKE_GH)
-        gh.chmod(0o755)
+        install_fake_gh(self.bin)
         env = {
             "KITS_HOME": str(self.home),
             "KITS_RAW_BASE": str(self.raw),
@@ -482,7 +500,8 @@ class PoolBase(KitTestCase):
         """Arguments for pool.main with a local manifest (example version 3 released)."""
         manifest_path = self.tmp / "manifest.json"
         manifest_path.write_text(json.dumps(manifest or {"example": {"version": 3, "history": [3], "files": {}}}))
-        return ["--repo", "owner/repo", "--out", str(out_dir), "--manifest", str(manifest_path)]
+        return ["--repo", "owner/repo", "--out", str(out_dir), "--manifest", str(manifest_path),
+                "--no-issues"]
 
 class PoolTests(PoolBase):
     def test_hostile_text_is_never_run_or_copied(self):
@@ -937,12 +956,58 @@ class SafetyAndCliTests(KitTestCase):
         self.assertIn("sharing: on", out)
 
     def test_cli_help(self):
-        for name in ("kitshare.py", "pool.py", "release.py"):
+        for name in ("kitshare.py", "pool.py", "release.py", "faults.py"):
             done = subprocess.run([sys.executable, str(COMMON / name), "--help"], capture_output=True,
                                   text=True, timeout=30)
             self.assertEqual(done.returncode, 0, name)
             self.assertIn("usage", done.stdout.lower())
 
+
+
+class WindowsRulesTests(KitTestCase):
+    """What Windows needs, as far as it can be checked on every system."""
+
+    def test_arguments_reach_gh_unchanged(self):
+        args = ["issue", "list", "--jq", '.[] | select(.title | startswith("[a] ")) | {n: (1 > 0)}', "a&b?c=1", "", "x\\"]
+        code, _ = kitshare.run_capped([kitshare._find_gh()] + args, 1000, 30)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.gh_calls()[-1]["argv"], args)
+
+    def test_batch_command_line(self):
+        self.assertEqual(kitshare._batch_command_line(["C:\\g h\\gh.cmd", "a&b", 'x "y" | z', "end\\"]),
+                         '"C:\\g h\\gh.cmd" "a&b" "x \\"y\\" | z" "end\\\\"')
+        for bad in ("%PATH%", "two\nlines", 'odd " quote'):
+            with self.assertRaises(OSError):
+                kitshare._batch_command_line(["gh.cmd", bad])
+        # Every jq filter the kits use can be passed to a gh.cmd.
+        for query in (pool.ISSUES_JQ, pool.comments_query("alice"), faults.LIST_QUERY, faults.TEXT_QUERY):
+            kitshare._batch_command_line(["gh.cmd", query])
+
+    def test_a_program_in_the_current_folder_is_not_used(self):
+        with mock.patch.object(kitshare.shutil, "which", return_value=os.path.join(".", "gh.CMD")):
+            self.assertIsNone(kitshare._find_gh())
+
+    def test_replace_waits_for_a_reader_on_windows_only(self):
+        source, target = self.tmp / "a", self.tmp / "b"
+        source.write_text("new")
+        real = os.replace
+        failures = [PermissionError("in use"), PermissionError("in use")]
+
+        def busy(src, dst):
+            if failures:
+                raise failures.pop()
+            return real(src, dst)
+        with mock.patch.object(kitshare.os, "replace", side_effect=busy):
+            if os.name != "nt":
+                with self.assertRaises(PermissionError):
+                    kitshare._replace_file(source, target)
+                return
+            kitshare._replace_file(source, target)
+        self.assertEqual(target.read_text(), "new")
+
+    def test_notes_never_break_a_print(self):
+        with mock.patch.object(kitshare.sys, "stdout", mock.Mock(encoding="cp1252")):
+            self.assertEqual(kitshare._clean_notes("faster \u2192 better"), "faster ? better")
 
 
 class AttackFixTests(PoolBase):

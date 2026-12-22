@@ -6,6 +6,9 @@ pool/rows/<kit>.jsonl (author login + row, nothing else) and writes pool/summary
 from the stored rows. Authors listed in pool/excluded.json (edited by the owner) are left out of the summary
 and the tuning, not out of the stored rows.
 
+Then the pooled numbers alone decide whether the maintainer should look at a kit: each signal opens or updates
+one `[auto] <kit> <version>: <signal>` issue (see find_signals; `--no-issues` turns this off).
+
 Everything read from issues is UNTRUSTED: only fenced JSON lines are parsed, each row is validated against
 common/schema.json, and no issue text is ever run, put on a command line or written out.
 """
@@ -35,6 +38,13 @@ API_TIMEOUT_S = 300
 MIN_SENDERS_FOR_TUNING = 3
 MAX_TUNING_STEP = 0.10          # a tuning value moves at most 10% of its [min, max] range per run
 VERSIONS_PER_KIT = 5            # the summary shows at most the newest 5 released versions per kit
+
+# Signals: when the newest released version of a kit shows one of these, the maintainer gets an issue.
+COLDSTART_BAD_ROWS = 2          # handoff: rows with a cold-start answer wrong
+FIRST_FAIL_MEDIAN_MAX = 3       # handoff: failed checks at the first try
+ESCALATION_ROWS = 3             # orchestrate: rows with at least one escalation
+ORCHESTRATE_MEDIAN_MAX = {"hook_blocked": 3, "hook_timeouts": 1, "lint_fails": 10}
+MAX_AUTO_ISSUES = 10            # posts per run
 
 # All patterns are used with re.fullmatch ("$" alone would also accept a trailing newline).
 TITLE = re.compile(r"\[telemetry\] ([a-z0-9_-]{1,32}) ([0-9a-f]{12})")
@@ -343,6 +353,100 @@ def _pooled_value(entries, kit, key):
     return statistics.median(statistics.median(values) for values in per_author.values())
 
 
+# ---------------------------------------------------------------- signals for the maintainer
+
+def find_signals(entries, schema, versions, excluded=()):
+    """[{"kit", "version", "signal", "value", "rows"}] for the newest released version of each kit.
+
+    value is the number that crossed its limit; medians have one vote per author (as in summarize)."""
+    entries = _not_excluded(entries, excluded)
+    signals = []
+    for kit, find in (("handoff", _handoff_signals), ("orchestrate", _orchestrate_signals)):
+        if not versions.get(kit):
+            continue
+        version = versions[kit][-1]
+        pairs = [(author, row) for author, row in entries if row["kit"] == kit and row["kit_version"] == version]
+        if not pairs:
+            continue
+        medians = summarize(pairs, schema)[kit][str(version)]["medians"]
+        rows = [row for _, row in pairs]
+        for signal, value in find(rows, medians, _field_specs(schema, kit)):
+            signals.append({"kit": kit, "version": version, "signal": signal, "value": value, "rows": pairs})
+    return signals
+
+
+def _handoff_signals(rows, medians, fields):
+    for field in sorted(name for name in fields if name.startswith("miss_")):
+        total = sum(row.get(field, 0) for row in rows)
+        if total > 0:
+            yield field + " reported", total
+    wrong = sum(1 for row in rows if row.get("coldstart_right", 0) < row.get("coldstart_asked", 0))
+    if wrong >= COLDSTART_BAD_ROWS:
+        yield "cold start below 100%", wrong
+    if medians.get("first_fail_count", 0) > FIRST_FAIL_MEDIAN_MAX:
+        yield "median first_fail_count above {}".format(FIRST_FAIL_MEDIAN_MAX), medians["first_fail_count"]
+
+
+def _orchestrate_signals(rows, medians, fields):
+    for field, limit in sorted(ORCHESTRATE_MEDIAN_MAX.items()):
+        if medians.get(field, 0) > limit:
+            yield "median {} above {}".format(field, limit), medians[field]
+    escalated = sum(1 for row in rows if row.get("escalations", 0) > 0)
+    if escalated >= ESCALATION_ROWS:
+        yield "escalations in {} or more rows".format(ESCALATION_ROWS), escalated
+
+
+def _signal_title(signal):
+    return "[auto] {kit} {version}: {signal}".format(**signal)
+
+
+def _signal_body(signal):
+    """Numbers only: counts of rows, installs, authors and days, never a name or an issue text."""
+    pairs = signal["rows"]
+    days = sorted({row["day"] for _, row in pairs})
+    return ("Generated automatically from the pooled usage numbers.\n\n```text\n"
+            "kit: {} {}\nsignal: {}\nvalue: {}\nrows: {}\ninstalls: {}\nauthors: {}\ndays: {} ({} to {})\n```\n").format(
+                signal["kit"], signal["version"], signal["signal"], signal["value"], len(pairs),
+                len({(author, row["install"]) for author, row in pairs}),
+                len({author.lower() for author, _ in pairs}), len(days), days[0], days[-1])
+
+
+def report_signals(repo, signals, state):
+    """Open or update one issue per signal; returns the new state ({title: {"value", "day"}}).
+
+    An open issue gets a comment only when its value changed, at most once a day. An issue the maintainer
+    closed is opened again only when the value got worse. A failure keeps the old state for that signal."""
+    state = dict(state) if isinstance(state, dict) else {}
+    if not signals:
+        return state
+    gh = kitshare._find_gh()
+    issues = kitshare.open_issues(gh, repo, "[auto] ") if gh else None
+    if issues is None:
+        print("pool: the [auto] issues could not be read, none posted", file=sys.stderr)
+        return state
+    today = kitshare._now().date().isoformat()
+    posts = 0
+    for signal in signals:
+        title = _signal_title(signal)
+        number = issues.get(title)
+        before = state.get(title)
+        if isinstance(before, dict) and kitshare._is_number(before.get("value")):
+            unchanged = signal["value"] == before["value"]
+            better = signal["value"] < before["value"]
+            if unchanged or before.get("day") == today or (number is None and better):
+                continue
+        if posts >= MAX_AUTO_ISSUES:
+            break
+        ok, _ = kitshare.post_issue(gh, repo, title, _signal_body(signal), number)
+        if not ok:
+            print("pool: an [auto] issue could not be posted", file=sys.stderr)
+            break
+        posts += 1
+        state[title] = {"value": signal["value"], "day": today}
+    print("pool: {} signals, {} [auto] issues posted".format(len(signals), posts))
+    return state
+
+
 # ---------------------------------------------------------------- fetching through gh
 
 def _json_lines(handle):
@@ -432,6 +536,7 @@ def main(argv=None):
                         help="pool folder: rows/, excluded.json, summary.json, tuning.json (default: pool/)")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST),
                         help="release manifest whose history lists the versions to summarize")
+    parser.add_argument("--no-issues", action="store_true", help="do not open or update [auto] issues")
     args = parser.parse_args(argv)
     if not REPO_NAME.fullmatch(args.repo):
         print("pool: repository name not valid", file=sys.stderr)
@@ -459,6 +564,12 @@ def main(argv=None):
     previous = kitshare._read_json_file(out_dir / "tuning.json", {})
     write_outputs(out_dir, summarize(stored, schema, versions, excluded),
                   build_tuning(stored, schema, excluded, previous))
+    signals_path = out_dir / "signals.json"
+    state = kitshare._read_json_file(signals_path, {})
+    if not args.no_issues:
+        state = report_signals(args.repo, find_signals(stored, schema, versions, excluded), state)
+    # Always written, so the workflow's `git add` finds it.
+    kitshare._write_atomic(signals_path, json.dumps(state, indent=2, sort_keys=True) + "\n", private=False)
     print("pool: {} new rows from {} issues, {} rows stored, {} skipped".format(
         len(new_entries), len(issues_seen), len(stored), stats["skipped"]))
     return 0

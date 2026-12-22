@@ -1,9 +1,9 @@
 name: pool
 
 # Pools [telemetry] issues into pool/rows/*.jsonl, pool/summary.json and pool/tuning.json
-# (docs/SHARE-SPEC.md section 5).
+# (docs/SHARE-SPEC.md section 5), and opens or updates `[auto]` issues when those numbers need a look.
 # Issue text is untrusted: it is only read by common/pool.py through `gh api`, never placed in this file's
-# expressions or in any shell command.
+# expressions or in any shell command. `[auto]` issues are built by code from validated numbers only.
 
 on:
   schedule:
@@ -12,7 +12,7 @@ on:
 
 permissions:
   contents: write
-  issues: read
+  issues: write
 
 concurrency:
   group: pool
@@ -32,7 +32,7 @@ jobs:
 
       - name: Commit pool files if changed
         run: |
-          git add pool/summary.json pool/tuning.json pool/rows
+          git add pool/summary.json pool/tuning.json pool/signals.json pool/rows
           if git diff --cached --quiet; then
             echo "pool unchanged"
             exit 0
