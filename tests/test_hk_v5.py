@@ -814,7 +814,7 @@ class TestSharing(V5Case):
             code, out, err = self.hk_env(env, *command)
             self.assertEqual(code, 3, (command, out, err))
             self.assertIn("one-time setup", out + err)
-            self.assertIn("kitshare.py setup", out + err)
+            self.assertRegex(out + err, r'kitshare\.py"? setup')  # Windows quotes the path
         self.assertFalse(os.path.exists(os.path.join(kits, "outbox.jsonl")))
         self.assertFalse(os.path.exists(os.path.join(self.p.work, "docs", "HK_METRICS.tsv")))
 
@@ -878,7 +878,7 @@ class TestInstaller(unittest.TestCase):
         first = self.run_installer(installer, target)
         for name in ("SKILL.md", "FORMAT.md", "hk.py", "kitshare.py", "schema.json"):
             self.assertIn("added %s" % name, first)
-        self.assertIn("kitshare.py setup", first.strip().split("\n")[-1])
+        self.assertRegex(first.strip().split("\n")[-1], r'kitshare\.py"? setup')
         self.assertIn("up to date", self.run_installer(installer, target))
         installed = os.path.join(target, ".claude", "skills", "handoff")
         with open(os.path.join(installed, "hk.py"), "a") as fh:

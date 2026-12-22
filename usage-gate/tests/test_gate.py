@@ -1482,11 +1482,11 @@ print(bool(u.get('login')), bool(u.get('transient')))
         self.assertEqual(len(FakeApi.paths) - n0, 1)
 
     def test_cache_update_without_the_lock_writes_nothing(self):
+        path = self.py("print(gate.usage_path('svc'))").strip()
+        self.addCleanup(hold_lock(path + ".lock"))
         r = self.py("""
-os.makedirs(gate.CACHE, exist_ok=True)
 p = gate.usage_path("svc")
-with gate.locked(p + ".lock"):
-    c, _ = gate.cache_update(p, lambda c: c.update(x=1))
+c, _ = gate.cache_update(p, lambda c: c.update(x=1))
 print(os.path.exists(p) and "x" in json.load(open(p)), c.get("x"))
 """)
         self.assertEqual(r.split(), ["False", "1"])
