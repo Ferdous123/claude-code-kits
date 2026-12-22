@@ -10,15 +10,15 @@
         "to": "schema.json"
       },
       "skill/handoff/FORMAT.md": {
-        "sha256": "d5db12db26f3f8ec1ca88e2fab46fbab0b3211fc0e9531bc924b072b43ef22e9",
+        "sha256": "779e6c2aadb11c1c2f81f19aac8f2d7da2dd6735a961fbaa90030daf904fd157",
         "to": "FORMAT.md"
       },
       "skill/handoff/SKILL.md": {
-        "sha256": "bd64e0e7d7e8c4c09a68f9dab501cdc6b8a57169151fce7498918c9ed2cf5cb5",
+        "sha256": "f4d92ea653bc835194eb119b1fce80a0225969ab2a06f785d8d56b59ee65f75e",
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "ba9a08168c683fa96967cada0cead400ff36526a8e727d0e9568ea4d7337e6a1",
+        "sha256": "c88650bda3a4b757d643331bd70b185c2585b7642758fc2dff1ceaff594d4553",
         "to": "hk.py"
       }
     },
@@ -30,11 +30,12 @@
       9,
       10,
       11,
-      12
+      12,
+      13
     ],
     "notes": "update",
-    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
-    "version": 12
+    "ref": "e18e2a745b5aaabda5938d36205c482e671d050d",
+    "version": 13
   },
   "orchestrate": {
     "files": {
@@ -47,7 +48,7 @@
         "to": "schema.json"
       },
       "orchestrate/skill/OUTPUT_RULES.md": {
-        "sha256": "5d8306d9461818545d97235645ab0c5dcbd14a2d6d3b9767192092de3e619777",
+        "sha256": "6907a6f96d0e172fcfa58a2dd9d666620c7ea5c44863a7298f6f1aaf5811ecfa",
         "to": "OUTPUT_RULES.md"
       },
       "orchestrate/skill/SKILL.md": {
@@ -65,11 +66,12 @@
       3,
       4,
       5,
-      6
+      6,
+      7
     ],
     "notes": "update",
-    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
-    "version": 6
+    "ref": "e18e2a745b5aaabda5938d36205c482e671d050d",
+    "version": 7
   },
   "research-workflow": {
     "dirs": {
