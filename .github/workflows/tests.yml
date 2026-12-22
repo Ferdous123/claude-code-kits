@@ -81,7 +81,8 @@ jobs:
   report:
     name: Report a failure on main
     needs: test
-    if: failure() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    # A job GitHub cancelled before it started (no machine free) is not a test failure.
+    if: always() && needs.test.result == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       issues: write
