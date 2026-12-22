@@ -2,7 +2,7 @@
   "handoff": {
     "files": {
       "common/kitshare.py": {
-        "sha256": "b9983d4dd78d792f9af6d5cec51bab2aeddca102df4f610fd116f599f97282d2",
+        "sha256": "3343b2047a684ab219585a857873de99d1f1b248110850c6a14373e81c9e5a18",
         "to": "kitshare.py"
       },
       "common/schema.json": {
@@ -10,7 +10,7 @@
         "to": "schema.json"
       },
       "skill/handoff/FORMAT.md": {
-        "sha256": "779e6c2aadb11c1c2f81f19aac8f2d7da2dd6735a961fbaa90030daf904fd157",
+        "sha256": "a3f4316563db837800b6fbaff6ac07813ce954f68f8cc49773fe192719bee750",
         "to": "FORMAT.md"
       },
       "skill/handoff/SKILL.md": {
@@ -18,7 +18,7 @@
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "c88650bda3a4b757d643331bd70b185c2585b7642758fc2dff1ceaff594d4553",
+        "sha256": "dba27c0531d08031f8f9d667640908e1716c6506846b23adc68d555d1390e3b0",
         "to": "hk.py"
       }
     },
@@ -31,16 +31,17 @@
       10,
       11,
       12,
-      13
+      13,
+      14
     ],
     "notes": "update",
-    "ref": "e18e2a745b5aaabda5938d36205c482e671d050d",
-    "version": 13
+    "ref": "85f4e08a32bfdbe5135311debbbca79abd9c9257",
+    "version": 14
   },
   "orchestrate": {
     "files": {
       "common/kitshare.py": {
-        "sha256": "b9983d4dd78d792f9af6d5cec51bab2aeddca102df4f610fd116f599f97282d2",
+        "sha256": "3343b2047a684ab219585a857873de99d1f1b248110850c6a14373e81c9e5a18",
         "to": "kitshare.py"
       },
       "common/schema.json": {
@@ -56,7 +57,7 @@
         "to": "SKILL.md"
       },
       "orchestrate/skill/orc.py": {
-        "sha256": "094e54293e8f229aab65e32b7caae9b43c90e8eb85ebc11501ea10292ca1ac68",
+        "sha256": "4c371d217d835ee10efd3420885f6c33af5cfd8aa96de4a77d521f6ba24c0267",
         "to": "orc.py"
       }
     },
@@ -67,11 +68,12 @@
       4,
       5,
       6,
-      7
+      7,
+      8
     ],
     "notes": "update",
-    "ref": "e18e2a745b5aaabda5938d36205c482e671d050d",
-    "version": 7
+    "ref": "85f4e08a32bfdbe5135311debbbca79abd9c9257",
+    "version": 8
   },
   "research-workflow": {
     "dirs": {
@@ -478,16 +480,17 @@
   "usage-gate": {
     "files": {
       "usage-gate/gate.py": {
-        "sha256": "751ba770aac53734a1e15a775f695e9abca92eef23d053d331fc01cfc201172d",
+        "sha256": "fd04e216685ea38449caf6bc270651c4e6bf28a8b7237e0966c48bb33b2f879a",
         "to": "gate.py"
       }
     },
     "history": [
       1,
-      2
+      2,
+      3
     ],
     "notes": "update",
-    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
-    "version": 2
+    "ref": "85f4e08a32bfdbe5135311debbbca79abd9c9257",
+    "version": 3
   }
 }
