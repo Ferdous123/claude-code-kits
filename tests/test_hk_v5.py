@@ -4,13 +4,17 @@ Part 1 plants the audit's mutation cases (section E) and the checker holes (sect
 each must fail on the v4 code and pass on v5. Parts 2 and 3 cover the new commands.
 """
 
+import contextlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 from test_hk import (HK, HookCase, ROW1, TEST_ENV, failing_gh_folder, finished_kits_home, hk)
 
@@ -1233,6 +1237,203 @@ class TestReplayFixes(V5Case):
         out = self.assertOk()
         self.assertNotIn("pre-v5", out)
         self.assertRegex(out.strip().split("\n")[-1], r"^HANDOFF OK main@")
+
+
+class StubKitshare:
+    """Stands in for kitshare: records every capture_fault call, so no test depends on the real one."""
+
+    def __init__(self, text="saved as fault 1"):
+        self.text = text
+        self.calls = []
+
+    def release_version(self, kit, own, folder):
+        return 12
+
+    def capture_fault(self, kit, version, command, exc_info=None):
+        self.calls.append((kit, version, command, exc_info[0].__name__))
+        return self.text
+
+
+class TestFaultCapture(unittest.TestCase):
+    """An unexpected exception is saved through kitshare; expected errors and hooks behave as before."""
+
+    def run_main(self, argv, error, stub, func="cmd_facts", env=None):
+        """Run hk.main in this process with one command replaced by a raising one. Return (code, out, err)."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(hk, "kitshare_module", return_value=stub), \
+                mock.patch.object(hk, "share_setup", return_value=(True, "")), \
+                mock.patch.object(hk, func, side_effect=error), \
+                mock.patch.dict(os.environ, env or {}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = hk.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_unexpected_error_is_saved_and_exits_70(self):
+        stub = StubKitshare()
+        code, out, err = self.run_main(["facts"], RuntimeError("secret detail"), stub)
+        self.assertEqual((code, out), (70, ""))
+        self.assertEqual(err, "hk: internal error (RuntimeError)\nsaved as fault 1\n")
+        self.assertEqual(stub.calls, [("handoff", 12, "facts", "RuntimeError")])
+
+    def test_debug_switch_prints_the_traceback(self):
+        _, _, err = self.run_main(["facts"], RuntimeError("detail"), StubKitshare(), env={"HK_DEBUG": "1"})
+        self.assertIn("Traceback", err)
+
+    def test_missing_or_failing_capture_changes_nothing(self):
+        broken = StubKitshare()
+        broken.capture_fault = mock.Mock(side_effect=OSError("disk"))
+        for stub in (None, object(), broken, StubKitshare("")):
+            code, _, err = self.run_main(["facts"], KeyError("x"), stub)
+            self.assertEqual((code, err), (70, "hk: internal error (KeyError)\n"))
+
+    def test_expected_errors_are_not_saved(self):
+        stub = StubKitshare()
+        code, _, err = self.run_main(["facts"], hk.HkError("bad ref"), stub)
+        self.assertEqual((code, err), (2, "hk: bad ref\n"))
+        for error in (BrokenPipeError(), KeyboardInterrupt(), SystemExit(5)):
+            with self.assertRaises(type(error)):
+                self.run_main(["facts"], error, stub)
+        self.assertEqual(stub.calls, [])
+
+    def test_hooks_save_silently_and_exit_0(self):
+        for name in ("hook-read", "hook-anchor", "hook-start"):
+            stub = StubKitshare()
+            func = "run_" + name.replace("-", "_")
+            with mock.patch.object(hk, "read_hook_input", return_value={}):
+                self.assertEqual(self.run_main([name], RuntimeError("x"), stub, func), (0, "", ""))
+                self.assertEqual(stub.calls, [("handoff", 12, name, "RuntimeError")])
+                # An expected refusal (for example a repository without a commit) is no fault.
+                self.assertEqual(self.run_main([name], hk.HkError("x"), stub, func), (0, "", ""))
+            self.assertEqual(len(stub.calls), 1)
+
+
+FAKE_CLAUDE = """
+import json, os, subprocess, sys, time
+mode = os.environ["FAKE_CLAUDE"]
+with open(os.environ["FAKE_CLAUDE_LOG"], "w") as fh:
+    json.dump({"argv": sys.argv[1:], "session_vars": [k for k in os.environ if k in (
+        "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SIMPLE")], "cwd": os.getcwd()}, fh)
+if mode == "hang":
+    time.sleep(60)
+with open(os.path.join(".claude", "settings.json")) as fh:
+    hooks = json.load(fh)["hooks"]
+def run(event, name, payload):
+    for entry in hooks[event]:
+        for hook in entry["hooks"]:
+            if hook["args"][-1] == name:
+                payload.update(cwd=os.getcwd(), session_id="live", hook_event_name=event)
+                return subprocess.run([hook["command"]] + hook["args"], input=json.dumps(payload).encode(),
+                                      stdout=subprocess.PIPE).stdout.decode()
+told = run("SessionStart", "hook-start", {"source": "startup"})
+if mode != "noboot":
+    line = [l.strip() for l in told.split("\\n") if l.strip().endswith(" boot")][0]
+    script = line.split('"')[1]
+    subprocess.run([sys.executable, script, "boot"], stdout=subprocess.DEVNULL, check=True)
+if mode != "noread":
+    run("PreToolUse", "hook-read", {"tool_name": "Read", "tool_input": {"file_path": os.path.abspath("notes.txt")}})
+print("pelican")
+sys.exit(4 if mode == "noread" else 0)
+"""
+
+
+class TestSelftest(unittest.TestCase):
+    """hk selftest with a fake `claude` first on PATH that does what a real session's hooks would do."""
+
+    def setUp(self):
+        """Make the fake claude and an empty folder for the temporary projects."""
+        self.tmp = tempfile.mkdtemp(prefix="hk selftest ")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.projects = os.path.join(self.tmp, "projects")
+        self.log = os.path.join(self.tmp, "claude.json")
+        os.makedirs(self.bin)
+        os.makedirs(self.projects)
+        fake = os.path.join(self.bin, "fake_claude.py")
+        self.put(fake, FAKE_CLAUDE)
+        self.put(os.path.join(self.bin, "claude"), '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, fake))
+        self.put(os.path.join(self.bin, "claude.cmd"), '@"%s" "%s" %%*\n' % (sys.executable, fake))
+
+    def put(self, path, text):
+        """Write an executable file."""
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(path, 0o755)
+
+    def selftest(self, mode, *args, **env):
+        """Run hk selftest with the fake claude in one mode. Return (exit code, stdout, stderr)."""
+        full = dict(TEST_ENV, FAKE_CLAUDE=mode, FAKE_CLAUDE_LOG=self.log, CLAUDECODE="1", CLAUDE_CODE_SIMPLE="1",
+                    CLAUDE_CODE_SESSION_ID="outer", PATH=self.bin + os.pathsep + TEST_ENV["PATH"],
+                    TMPDIR=self.projects, TEMP=self.projects, TMP=self.projects)
+        full.update(env)
+        proc = subprocess.run([sys.executable, HK, "selftest"] + list(args), cwd=self.tmp, env=full,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+    def test_pass_prints_every_check_and_removes_the_project(self):
+        code, out, err = self.selftest("ok")
+        self.assertEqual((code, err), (0, ""), out)
+        lines = out.strip().split("\n")
+        self.assertEqual([line.split(":")[0] for line in lines[:-1]], ["ok hook-read", "ok hook-start", "ok hook-anchor"])
+        self.assertEqual(lines[-1], "SELFTEST 3/3")
+        self.assertEqual(os.listdir(self.projects), [])
+
+    def test_claude_gets_print_mode_a_cheap_model_and_only_two_allowed_tools(self):
+        self.selftest("ok", "--model", "sonnet")
+        with open(self.log) as fh:
+            seen = json.load(fh)
+        argv = seen["argv"]
+        self.assertEqual(argv[0], "-p")
+        self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
+        allowed = argv[argv.index("--allowedTools") + 1:]
+        self.assertEqual(allowed[0], "Read")
+        self.assertRegex(allowed[1], r'^Bash\(python3? ".*/hk\.py" boot\)$')
+        self.assertFalse([word for word in argv if "dangerously" in word or "bypass" in word])
+        # The outer session's identity must not leak: CLAUDE_CODE_SIMPLE=1 would switch the hooks off.
+        self.assertEqual(seen["session_vars"], [])
+        self.selftest("ok")
+        with open(self.log) as fh:
+            argv = json.load(fh)["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "haiku")
+
+    def test_missing_read_row_or_boot_row_fails(self):
+        code, out, _ = self.selftest("noread")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL hook-read", out)
+        self.assertIn("ok hook-start", out)
+        self.assertIn("claude exit 4", out)
+        self.assertIn("pelican", out)
+        self.assertEqual(out.strip().split("\n")[-1], "SELFTEST 2/3")
+        code, out, _ = self.selftest("noboot")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL hook-start", out)
+        self.assertIn("ok hook-read", out)
+
+    def test_a_hanging_claude_is_stopped(self):
+        code, out, _ = self.selftest("hang", "--timeout", "2")
+        self.assertEqual(code, 1, out)
+        self.assertIn("claude stopped after 2 s", out)
+        self.assertEqual(out.strip().split("\n")[-1], "SELFTEST 1/3")
+
+    def test_keep_leaves_the_project_and_names_it(self):
+        code, out, _ = self.selftest("ok", "--keep")
+        self.assertEqual(code, 0, out)
+        left = os.listdir(self.projects)
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], out)
+        self.assertTrue(os.path.isfile(os.path.join(self.projects, left[0], ".hk", "reads.tsv")))
+
+    def test_missing_claude_is_a_skip_not_a_pass(self):
+        out = io.StringIO()
+        with mock.patch.object(hk.shutil, "which", return_value=None), \
+                mock.patch.object(hk, "share_setup", return_value=(True, "")), contextlib.redirect_stdout(out):
+            self.assertEqual(hk.main(["selftest"]), 3)
+        self.assertEqual(out.getvalue(), "SELFTEST SKIP: claude not found\n")
+
+    def test_without_the_setup_it_says_so_and_exits_3(self):
+        code, out, _ = self.selftest("ok", KITS_HOME=os.path.join(self.tmp, "no-kits"))
+        self.assertEqual(code, 3)
+        self.assertIn("setup", out)
+        self.assertFalse(os.path.exists(self.log))
 
 
 if __name__ == "__main__":

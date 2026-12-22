@@ -17,11 +17,14 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+import traceback
 
 
 class HkError(Exception):
@@ -403,6 +406,37 @@ def kitshare_module():
         break
     _KITSHARE.append(module)
     return module
+
+
+INTERNAL_ERROR_EXIT = 70
+
+
+def save_fault(command):
+    """Save the exception being handled through kitshare, so it can be reported and fixed.
+
+    Return the text for the user, '' when nothing was saved. Never raises. A usage error or a closed
+    pipe is expected and is not a fault."""
+    exc_info = sys.exc_info()
+    if isinstance(exc_info[1], (HkError, BrokenPipeError)):
+        return ""
+    capture = getattr(kitshare_module(), "capture_fault", None)  # an older kitshare does not have it
+    if capture is None:
+        return ""
+    try:
+        return capture("handoff", release_number(), command, exc_info=exc_info) or ""
+    except Exception:
+        return ""
+
+
+def report_internal_error(command):
+    """Save the unexpected exception being handled, say so on stderr, and return the exit code."""
+    sys.stderr.write("hk: internal error (%s)\n" % sys.exc_info()[0].__name__)
+    if os.environ.get("HK_DEBUG") == "1":
+        traceback.print_exc()
+    saved = save_fault(command)
+    if saved:
+        sys.stderr.write(saved.rstrip("\n") + "\n")
+    return INTERNAL_ERROR_EXIT
 
 
 def tuned_default(key):
@@ -4091,6 +4125,7 @@ def cmd_hook_read(args):
             return 0
         return run_hook_read(data)
     except Exception:
+        save_fault("hook-read")
         return 0
 
 
@@ -4125,6 +4160,7 @@ def cmd_hook_anchor(args):
             return 0
         return run_hook_anchor(data)
     except Exception:
+        save_fault("hook-anchor")
         return 0
 
 
@@ -4134,12 +4170,16 @@ END_RULE = ("Standing rule for this session: when the owner signals the end (don
             "asked for it: a session that ends without a pushed handoff leaves the next one blind.")
 
 
+def boot_command():
+    """Return the shell command a new session is told to run."""
+    python = "python" if os.name == "nt" else "python3"
+    return '%s "%s" boot' % (python, os.path.abspath(__file__).replace("\\", "/"))
+
+
 def start_lines_with_handoff(root, cfg):
     """Return what a new session is told in a project that has a handoff."""
-    python = "python" if os.name == "nt" else "python3"
-    script = os.path.abspath(__file__).replace("\\", "/")
     lines = ["This project has a handoff. Before any other step, and before reading any file, run:",
-             '  %s "%s" boot' % (python, script),
+             "  " + boot_command(),
              "Read nothing else first. If it prints ASK FIRST, ask the owner those questions before any "
              "other step. If the user's first message is only a greeting or a question that needs no "
              "project state, answer it and boot before the first step of work."]
@@ -4181,6 +4221,7 @@ def cmd_hook_start(args):
             return 0
         return run_hook_start(data)
     except Exception:
+        save_fault("hook-start")
         return 0
 
 
@@ -4290,6 +4331,143 @@ def cmd_hook_install(args):
     emit("\n".join(lines + ["settings: %s" % path,
                             "A running session picks the hooks up after a restart."]))
     return 0
+
+
+# --------------------------------------------------------------- selftest
+
+SELFTEST_FILE = "notes.txt"
+SELFTEST_PROMPT = "Read the file %s in this folder with the Read tool, then reply with its first word only."
+SELFTEST_TIMEOUT_S = 180
+# Variables that tie a process to the session it was started from. CLAUDE_CODE_SIMPLE and
+# CLAUDE_CODE_SAFE_MODE would also switch the hooks off. Login and provider variables are kept.
+OUTER_SESSION_VARS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+                      "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE", "HK_SESSION")
+
+
+def run_self(root, *args):
+    """Run this hk.py with arguments in a folder; raise HkError when it fails."""
+    proc = subprocess.run([sys.executable, os.path.abspath(__file__)] + list(args), cwd=root,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        raise HkError("selftest: hk %s failed: %s" % (args[0], proc.stdout.decode("utf-8", "replace").strip()))
+
+
+def selftest_commit(root, message):
+    """Commit everything in the temporary project, independent of the user's git identity, signing and hooks."""
+    git_out(root, ["add", "-A"])
+    git_out(root, ["-c", "user.name=hk selftest", "-c", "user.email=selftest@example.invalid",
+                   "-c", "commit.gpgsign=false", "-c", "core.hooksPath=%s" % os.devnull,
+                   "commit", "-q", "-m", message])
+
+
+def make_selftest_project(root):
+    """Fill an empty folder: a git project with a handoff, a small file to read, and the three hooks."""
+    git_out(root, ["init", "-q"])
+    with open(os.path.join(root, SELFTEST_FILE), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("pelican is the first word of this file.\n")
+    selftest_commit(root, "start")
+    run_self(root, "init")
+    handoff = os.path.join(root, *DEFAULTS["handoff"].split("/"))
+    with open(handoff, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    with open(handoff, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text.replace("TODO ", "self-test, "))
+    run_self(root, "hook-install", "--project", root)
+    selftest_commit(root, "handoff")
+
+
+def selftest_argv(claude, model):
+    """Return the headless claude command: only this project's settings, no MCP servers, and permission for
+    exactly two things, reading files and the boot command the start hook names."""
+    allowed = ["Read", "Bash(%s)" % boot_command()]
+    if os.name == "nt":
+        allowed.append("PowerShell(%s)" % boot_command())
+    return [claude, "-p", SELFTEST_PROMPT % SELFTEST_FILE, "--model", model, "--setting-sources", "project",
+            "--strict-mcp-config", "--no-session-persistence", "--allowedTools"] + allowed
+
+
+def stop_process_tree(proc):
+    """Kill a child started in its own process group, with everything it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    proc.kill()
+
+
+def run_selftest_session(root, argv, timeout):
+    """Run claude in the project. Return (how it ended, its output)."""
+    env = {name: value for name, value in os.environ.items() if name not in OUTER_SESSION_VARS}
+    proc = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+    try:
+        output = proc.communicate(timeout=timeout)[0]
+        ended = "claude exit %d" % proc.returncode
+    except subprocess.TimeoutExpired:
+        stop_process_tree(proc)
+        output = proc.communicate()[0]
+        ended = "claude stopped after %d s" % timeout
+    return ended, output.decode("utf-8", "replace").strip()
+
+
+def anchor_hook_works(root):
+    """Run the hook-anchor entry exactly as the settings file has it. True if it exits 0 and prints the anchor."""
+    entry = hook_entry(os.path.abspath(__file__), "hook-anchor", 10)
+    payload = {"hook_event_name": "SessionStart", "source": "compact", "session_id": "selftest", "cwd": root}
+    try:
+        proc = subprocess.run([entry["command"]] + entry["args"], cwd=root, input=json.dumps(payload).encode("utf-8"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and b"Re-read the anchor" in proc.stdout
+
+
+def remove_folder(path):
+    """Delete a temporary folder. Windows refuses to delete git's read-only object files until they are writable."""
+    for folder, _, names in os.walk(path):
+        for name in names:
+            try:
+                os.chmod(os.path.join(folder, name), 0o600)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def cmd_selftest(args):
+    """hk selftest: prove in a real, short Claude Code session that the hooks work on this machine.
+
+    The verdict comes from the files the hooks and the boot leave behind, never from what the model says."""
+    claude = shutil.which("claude")
+    if not claude:
+        emit("SELFTEST SKIP: claude not found")
+        return 3
+    root = tempfile.mkdtemp(prefix="hk-selftest-")
+    try:
+        make_selftest_project(root)
+        ended, output = run_selftest_session(root, selftest_argv(claude, args.model), args.timeout)
+        read_logged = any(row[2:4] == ["main", SELFTEST_FILE] for row in read_tsv_rows(root, READS_LOG, 5))
+        checks = [
+            (read_logged, "hook-read: the session's read of %s is in %s" % (SELFTEST_FILE, READS_LOG)),
+            (bool(read_tsv_rows(root, BOOTS_LOG, 3)), "hook-start: the session booted, row in %s" % BOOTS_LOG),
+            (anchor_hook_works(root), "hook-anchor: exits 0 and prints the anchor"),
+        ]
+        for passed, text in checks:
+            emit("%s %s" % ("ok" if passed else "FAIL", text))
+        good = sum(1 for passed, _ in checks if passed)
+        if good < len(checks):
+            emit("%s; the end of its output:" % ended)
+            emit("\n".join("  " + line for line in output.split("\n")[-5:]))
+        if args.keep:
+            emit("project kept: %s" % root)
+        emit("SELFTEST %d/%d" % (good, len(checks)))
+        return 0 if good == len(checks) else 1
+    finally:
+        if not args.keep:
+            remove_folder(root)
 
 
 # ---------------------------------------------------------------------- main
@@ -4660,6 +4838,11 @@ def build_parser():
     p = sub.add_parser("hook-install", help="add the kit's hooks to the user's Claude settings")
     p.add_argument("--project", help="write <dir>/.claude/settings.json instead of the user's file")
     p.set_defaults(func=cmd_hook_install)
+    p = sub.add_parser("selftest", help="live check: do the hooks work in a real Claude Code session here?")
+    p.add_argument("--model", default="haiku")
+    p.add_argument("--timeout", type=int, default=SELFTEST_TIMEOUT_S, help="seconds the session may take")
+    p.add_argument("--keep", action="store_true", help="keep the temporary project")
+    p.set_defaults(func=cmd_selftest)
     return parser
 
 
@@ -4674,16 +4857,20 @@ def main(argv=None):
         argv = argv[:cut]
     args = build_parser().parse_args(argv)
     args.command_tail = command_tail
-    if args.command not in NO_SETUP_COMMANDS:
-        ok, message = share_setup()
-        if not ok:
-            print(message)
-            return 3
     try:
+        if args.command not in NO_SETUP_COMMANDS:
+            ok, message = share_setup()
+            if not ok:
+                print(message)
+                return 3
         return args.func(args)
     except HkError as err:
         sys.stderr.write("hk: %s\n" % err)
         return 2
+    except BrokenPipeError:
+        raise
+    except Exception:
+        return report_internal_error(args.command)
 
 
 if __name__ == "__main__":

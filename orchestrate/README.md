@@ -27,9 +27,9 @@ updating ours in place and keeping every other hook. Then, in a project: `python
 ## Setup is required
 
 Before first use, with the user: `python3 ~/.claude/skills/orchestrate/kitshare.py setup` (needs `gh`
-logged in). Until it has finished once, every `orc` command except `--help`, `version` and `doctor`
-prints how to set up and exits with code 3; a missing `kitshare.py` or `schema.json` gives the same
-refusal and asks to reinstall the kit.
+logged in). Until it has finished once, every `orc` command except `--help`, `version`, `doctor`,
+`hook-install` and `hook-session` prints how to set up and exits with code 3; a missing `kitshare.py`
+or `schema.json` gives the same refusal and asks to reinstall the kit.
 
 What is sent: one row per `orc close`, holding only the numbers listed for this kit in
 `common/schema.json` (counts of cards, agents per model, fix rounds, checks, disk, settings) plus a
@@ -65,6 +65,7 @@ the hook entry).
 | `learn [--dry-run]` | Adjusts local settings inside hard limits and writes LEARNED rows with evidence; only from metrics rows it has not learned from. |
 | `hook-session` | SessionStart hook: prints `OUTPUT_RULES.md` (see Always-on output rules). |
 | `hook-spawn` | PreToolUse hook: allows a spawn that names no card (counted as `cardless_spawns`). Denies a named card that fails lint or was edited since its lint at once; for Fable without a fresh token or a model below the card's it asks the owner, with a safe fallback when there is no answer (see Spawn hook). Fails open on its own errors and bad input. |
+| `hook-install [--project <dir>]` | Adds or refreshes the two hook entries (`hook-spawn`, `hook-session`) in `~/.claude/settings.json` (or `<dir>/.claude/settings.json`), pointing at this `orc.py`; keeps every other hook, refuses malformed settings unchanged, works before setup. `install.py --hook` runs the same code. |
 | `away [minutes]` / `here` | Start / end away mode: spawn asks skip the dialog and take the fallback. |
 | `version` | Prints the kit version. |
 

@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 VERSION = 4
@@ -273,6 +274,37 @@ def kitshare_module():
                 _KITSHARE["module"] = None
             break
     return _KITSHARE["module"]
+
+
+INTERNAL_ERROR_EXIT = 70
+
+
+def save_fault(command):
+    """Save the exception being handled through kitshare, so it can be reported and fixed.
+
+    Returns the text for the user, "" when nothing was saved. Never raises. A user-facing error or a
+    closed pipe is expected and is not a fault."""
+    exc_info = sys.exc_info()
+    if isinstance(exc_info[1], (OrcError, BrokenPipeError)):
+        return ""
+    capture = getattr(kitshare_module(), "capture_fault", None)  # an older kitshare does not have it
+    if capture is None:
+        return ""
+    try:
+        return capture(KIT, release_number(), command, exc_info=exc_info) or ""
+    except Exception:
+        return ""
+
+
+def report_internal_error(command):
+    """Save the unexpected exception being handled, say so on stderr, and return the exit code."""
+    print("orc: internal error ({})".format(sys.exc_info()[0].__name__), file=sys.stderr)
+    if os.environ.get("HK_DEBUG") == "1":
+        traceback.print_exc()
+    saved = save_fault(command)
+    if saved:
+        print(saved.rstrip("\n"), file=sys.stderr)
+    return INTERNAL_ERROR_EXIT
 
 
 REINSTALL = "the kit's sharing module or its schema is missing or broken: reinstall the kit (install.py)"
@@ -3399,6 +3431,7 @@ def cmd_hook_spawn(project_unused, args):
                 fallback_text(case, card_tier), reason, why_text(why, timeout_s, project), decision)))
         return 0
     except Exception:
+        save_fault("hook-spawn")
         return 0
 
 
@@ -3426,7 +3459,7 @@ def session_text(stdin_text):
             board = status_lines(Project(root))[:6]
             return rules + "\n\n" + "\n".join(board)
     except Exception:
-        pass  # the rules alone still help; the board is a bonus
+        save_fault("hook-session")  # the rules alone still help; the board is a bonus
     return rules
 
 
@@ -3443,7 +3476,7 @@ def cmd_hook_session(project_unused, args):
             print(text)
             sys.stdout.flush()
     except Exception:
-        pass
+        save_fault("hook-session")
     start_update_all()
     return 0
 
@@ -3466,6 +3499,115 @@ def start_update_all():
         subprocess.Popen([sys.executable, str(script), "update-all"], **options)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- the hook entries in settings.json
+
+SPAWN_EVENT = "PreToolUse"
+SPAWN_MATCHER = "Agent|Task"
+SPAWN_MARK = "hook-spawn"
+# Seconds Claude Code waits for the hook: longer than the owner's 10-minute dialog, so the hook is not
+# killed while the dialog is open.
+SPAWN_TIMEOUT_S = 660
+# The session-start hook prints the output rules on every start, resume, clear and compaction.
+SESSION_EVENT = "SessionStart"
+SESSION_MATCHER = "startup|resume|clear|compact"
+SESSION_MARK = "hook-session"
+SESSION_TIMEOUT_S = 10
+
+
+def claude_dir(project):
+    return (Path(project).resolve() if project else Path.home()) / ".claude"
+
+
+def hook_command(folder, mark):
+    """The command string of a hook entry that runs the orc.py in `folder`."""
+    python = "python" if os.name == "nt" else "python3"
+    return '{} "{}" {}'.format(python, (folder / "orc.py").as_posix(), mark)
+
+
+def is_our_hook(hook, mark):
+    command = str(hook.get("command", ""))
+    return "orc.py" in command and mark in command
+
+
+def merge_hook(settings, command, event, matcher, mark, timeout):
+    """Add or refresh our entry for one hook event. Returns a word saying what happened."""
+    hooks = settings.setdefault("hooks", {})
+    entries = hooks.setdefault(event, [])
+    for entry in entries:
+        for hook in entry.get("hooks", []):
+            if is_our_hook(hook, mark):
+                if hook.get("command") == command and entry.get("matcher") == matcher \
+                        and hook.get("timeout") == timeout:
+                    return "already present"
+                hook["command"] = command
+                hook["type"] = "command"
+                hook["timeout"] = timeout
+                entry["matcher"] = matcher
+                return "updated"
+    entries.append({"matcher": matcher, "hooks": [
+        {"type": "command", "command": command, "timeout": timeout}]})
+    return "added"
+
+
+def hooks_shape_problem(settings):
+    """A short reason when the "hooks" part of settings has a shape the merge cannot handle safely
+    (it must be {event: [{"matcher": ..., "hooks": [{...}, ...]}, ...]}); None when it is fine."""
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return '"hooks" is not an object'
+    for event in (SPAWN_EVENT, SESSION_EVENT):
+        entries = hooks.get(event, [])
+        if not isinstance(entries, list):
+            return '"hooks.{}" is not a list'.format(event)
+        for entry in entries:
+            inner = entry.get("hooks", []) if isinstance(entry, dict) else None
+            if not isinstance(inner, list) or not all(isinstance(hook, dict) for hook in inner):
+                return '"hooks.{}" has an entry of an unexpected shape'.format(event)
+    return None
+
+
+def load_settings(path):
+    """The settings file as a dict ({} when there is none); OrcError when it cannot be merged into safely."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise OrcError("{} is not readable JSON; fix it first, nothing changed".format(path))
+    if not isinstance(data, dict):
+        raise OrcError("{} is not a JSON object; nothing changed".format(path))
+    problem = hooks_shape_problem(data)
+    if problem:
+        raise OrcError("{}: {}; fix it first, nothing changed".format(path, problem))
+    return data
+
+
+def install_hooks(settings_path, folder, dry_run=False):
+    """Put both hook entries, running the orc.py in `folder`, into a settings file. Every other hook is
+    kept, and a file that already has both is not written. Returns one line per hook."""
+    settings = load_settings(settings_path)
+    lines, changed = [], False
+    for event, matcher, mark, timeout in (
+            (SPAWN_EVENT, SPAWN_MATCHER, SPAWN_MARK, SPAWN_TIMEOUT_S),
+            (SESSION_EVENT, SESSION_MATCHER, SESSION_MARK, SESSION_TIMEOUT_S)):
+        command = hook_command(folder, mark)
+        result = merge_hook(settings, command, event, matcher, mark, timeout)
+        changed = changed or result != "already present"
+        lines.append("{}hook {} in {}: {} {} -> {}".format(
+            "would " if dry_run else "", result, settings_path, event, matcher, command))
+    if changed and not dry_run:
+        write_text_atomic(settings_path, json.dumps(settings, indent=2) + "\n")
+    return lines
+
+
+def cmd_hook_install(project_unused, args):
+    """Add or refresh this copy's hook entries in the user's settings.json (or <dir>/.claude/settings.json).
+    Runs outside any project and before kitshare setup, so an updated copy can repair its own hooks."""
+    folder = Path(os.path.abspath(__file__)).parent  # not resolved: the same path install.py writes
+    print("\n".join(install_hooks(claude_dir(args.project) / "settings.json", folder)))
+    return 0
 
 
 # ---------------------------------------------------------------- daily start: setup nag and self-update
@@ -3561,6 +3703,8 @@ def build_parser():
     add("here", "end away mode: spawn asks show the dialog again")
     add("hook-spawn", "PreToolUse hook for Agent/Task spawns (reads hook JSON on stdin; fails open)")
     add("hook-session", "SessionStart hook: print the output rules (and the status board in an orc project)")
+    hook_install = add("hook-install", "add or refresh the kit's two hooks in the user's Claude settings")
+    hook_install.add_argument("--project", help="write <dir>/.claude/settings.json instead of the user's file")
     add("version", "print the kit version")
     return parser, sub
 
@@ -3595,15 +3739,11 @@ COMMANDS = {
 # Commands that must print nothing but their own result (hooks, checks other tools parse).
 QUIET_COMMANDS = ("hook-spawn", "spawn-check", "say-check", "status")
 # Commands that run before kitshare setup has finished; every other command refuses with exit 3.
-UNGATED_COMMANDS = ("doctor", "version")
+UNGATED_COMMANDS = ("doctor", "version", "hook-install")
 
 
-def main(argv=None):
-    parser, _sub = build_parser()
-    args = parser.parse_args(argv)
-    if not args.command:
-        parser.print_help()
-        return 0
+def run_command(args):
+    """Run one parsed command: the setup gate first, except for the commands that work without it."""
     if args.command == "version":
         release = release_number()
         note = "" if release == VERSION else ", release {}".format(release)
@@ -3611,6 +3751,8 @@ def main(argv=None):
         return 0
     if args.command == "hook-session":
         return cmd_hook_session(None, args)
+    if args.command == "hook-install":
+        return cmd_hook_install(None, args)
     if args.command not in UNGATED_COMMANDS:
         ok, message = setup_gate()
         if not ok:
@@ -3621,12 +3763,24 @@ def main(argv=None):
         return cmd_hook_spawn(None, args)
     if args.command not in QUIET_COMMANDS:
         daily_start(force=args.command == "doctor")
+    return COMMANDS[args.command](Project(), args)
+
+
+def main(argv=None):
+    parser, _sub = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
     try:
-        project = Project()
-        return COMMANDS[args.command](project, args)
+        return run_command(args)
     except OrcError as error:
         print("error: {}".format(error))
         return 2
+    except BrokenPipeError:
+        raise
+    except Exception:
+        return report_internal_error(args.command)
 
 
 if __name__ == "__main__":

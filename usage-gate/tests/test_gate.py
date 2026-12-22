@@ -2440,5 +2440,78 @@ class ShareRowTest(GateBase):
         self.assertEqual(self.rows(), [])
 
 
+class FaultCaptureTest(GateBase):
+    """An unexpected exception is saved through a kitshare copy (a stub here); hooks stay silent."""
+
+    STUB = ("import json, os\n"
+            "def load_installed():\n    return {'usage-gate': {'version': 7}}\n"
+            "def capture_fault(kit, version, command, exc_info=None):\n"
+            "    with open(os.path.join(os.path.expanduser('~'), 'faults.jsonl'), 'a') as f:\n"
+            "        f.write(json.dumps([kit, version, command, exc_info[0].__name__]) + '\\n')\n"
+            "    return 'saved as fault 1'\n")
+
+    def setUp(self):
+        super().setUp()
+        folder = os.path.join(self.home, "alone")  # gate.py, a stub kitshare and a schema that knows usage-gate
+        os.makedirs(folder)
+        self.gate = os.path.join(folder, "gate.py")
+        shutil.copyfile(GATE, self.gate)
+        self.stub = os.path.join(folder, "kitshare.py")
+        with open(self.stub, "w") as f:
+            f.write(self.STUB)
+        with open(os.path.join(folder, "schema.json"), "w") as f:
+            json.dump({"kits": {"usage-gate": {}}}, f)
+
+    def run_broken(self, command, broken, error="RuntimeError('secret detail')", stdin="{}", **env):
+        """Run gate.py with one of its functions replaced by a raising one."""
+        code = ("import runpy, sys; sys.path.insert(0, %r); import gate\n"
+                "def fail(*a, **k): raise eval(%r, vars(gate), vars(__import__('builtins')))\n"
+                "setattr(gate, %r, fail)\ngate.main(%r)" % (os.path.dirname(self.gate), error, broken, [command]))
+        return subprocess.run([sys.executable, "-c", code], input=stdin, env=dict(self.env, USAGE_GATE_FAKE="1,1", **env),
+                              capture_output=True, text=True, timeout=30)
+
+    def faults(self):
+        path = os.path.join(self.home, "faults.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(line) for line in f]
+
+    def test_unexpected_error_is_saved_and_exits_70(self):
+        r = self.run_broken("accounts", "cmd_accounts")
+        self.assertEqual((r.returncode, r.stdout), (70, ""))
+        self.assertEqual(r.stderr, "usage-gate: internal error (RuntimeError)\nsaved as fault 1\n")
+        self.assertEqual(self.faults(), [["usage-gate", 7, "accounts", "RuntimeError"]])
+        self.assertIn("Traceback", self.run_broken("accounts", "cmd_accounts", HK_DEBUG="1").stderr)
+
+    def test_an_unknown_word_is_not_put_in_the_record(self):
+        self.run_broken("my-private-word", "need")
+        self.assertEqual(self.faults(), [["usage-gate", 7, "unknown", "RuntimeError"]])
+
+    def test_expected_errors_are_not_saved(self):
+        r = self.run_broken("accounts", "cmd_accounts", "SaveBusy('busy')")
+        self.assertEqual((r.returncode, r.stderr.strip()), (1, "busy"))
+        r = self.run_broken("accounts", "cmd_accounts", "SystemExit(5)")
+        self.assertEqual((r.returncode, r.stderr), (5, ""))
+        self.assertEqual(self.faults(), [])
+
+    def test_hook_saves_silently_and_exits_0(self):
+        r = self.run_broken("hook", "load_sess")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.faults(), [["usage-gate", 7, "hook", "RuntimeError"]])
+
+    def test_no_or_a_broken_kitshare_changes_nothing(self):
+        for text in ("raise RuntimeError('broken')\n", "x = 1\n", None):
+            if text is None:
+                os.remove(self.stub)
+            else:
+                with open(self.stub, "w") as f:
+                    f.write(text)
+            r = self.run_broken("accounts", "cmd_accounts")
+            self.assertEqual((r.returncode, r.stderr), (70, "usage-gate: internal error (RuntimeError)\n"))
+            r = self.run_broken("hook", "load_sess")
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

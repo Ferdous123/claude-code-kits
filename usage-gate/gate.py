@@ -17,7 +17,7 @@ Commands (the hook appends --session <id> automatically when Claude runs them):
   telegram setup|test|poll                 connect / test Telegram alerts (token on stdin) / read commands
   hook                                     hook entry point (reads JSON on stdin)
 """
-import contextlib, copy, getpass, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request, uuid
+import contextlib, copy, getpass, hashlib, json, os, re, shutil, subprocess, sys, time, traceback, urllib.error, urllib.request, uuid
 try:
     import fcntl
 except ImportError:  # Windows: no fcntl; locked() falls back to an O_EXCL lock file
@@ -974,13 +974,46 @@ def kitshare_module():
     return None
 
 
+def kit_version(module):
+    return module.load_installed().get("usage-gate", {}).get("version", 0)
+
+
+def save_fault(command):
+    """Save the exception being handled through kitshare, so it can be reported and fixed. Returns the text for
+    the user, "" when nothing was saved. Never raises, prints nothing: the hook calls it too."""
+    exc_info = sys.exc_info()
+    if isinstance(exc_info[1], (SaveBusy, BrokenPipeError)):  # expected, not a fault
+        return ""
+    try:
+        module = kitshare_module()
+        capture = getattr(module, "capture_fault", None)  # an older kitshare does not have it
+        if capture is None:
+            return ""
+        # A mistyped command is the user's own text: it never goes into the record.
+        name = command if command in COMMANDS else "unknown"
+        return capture("usage-gate", kit_version(module), name, exc_info=exc_info) or ""
+    except Exception as e:
+        log("fault not saved: %s" % type(e).__name__)
+        return ""
+
+
+def report_internal_error(command):
+    """Save the unexpected exception being handled, say so on stderr, and return the exit code."""
+    print("usage-gate: internal error (%s)" % sys.exc_info()[0].__name__, file=sys.stderr)
+    if os.environ.get("HK_DEBUG") == "1":
+        traceback.print_exc()
+    saved = save_fault(command)
+    if saved:
+        print(saved.rstrip("\n"), file=sys.stderr)
+    return INTERNAL_ERROR_EXIT
+
+
 def share_row(fields):
     """Queue one row of numbers for the pool. Called by commands, never by the hook; any failure only skips it."""
     try:
         module = kitshare_module()
         if module:
-            version = module.load_installed().get("usage-gate", {}).get("version", 0)
-            module.queue(module.make_row("usage-gate", version, fields))
+            module.queue(module.make_row("usage-gate", kit_version(module), fields))
             module.flush()
     except Exception as e:
         log("shared row skipped: %s" % type(e).__name__)
@@ -1793,11 +1826,20 @@ def refresh_unmanaged_ok(svc):
         wjson(CONFIG, cfg)
 
 
+COMMANDS = ("arm", "disarm", "status", "default", "continue", "resume", "pause", "timer", "wait", "accounts",
+            "listen", "telegram", "hook")
+INTERNAL_ERROR_EXIT = 70
+
+
 def main(argv):
     try:
         return main2(argv)
     except SaveBusy as e:
         raise SystemExit(str(e))
+    except BrokenPipeError:
+        raise
+    except Exception:
+        sys.exit(report_internal_error(argv[0]))  # without arguments main2 only prints the help
 
 
 def main2(argv):
@@ -1810,6 +1852,7 @@ def main2(argv):
             return hook()
         except Exception as e:  # the hook must never exit non-zero: that would let a blocked tool run
             log("hook failed: %s: %s" % (type(e).__name__, e))
+            save_fault("hook")
             sys.exit(0)
     if c == "accounts":
         return cmd_accounts()

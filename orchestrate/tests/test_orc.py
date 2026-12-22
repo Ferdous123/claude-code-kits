@@ -1966,7 +1966,8 @@ class SessionHookTests(OrcCase):
 
     def test_any_error_prints_nothing_and_exits_zero(self):
         with mock.patch.object(orc, "session_text", side_effect=RuntimeError("boom")):
-            self.assertEqual(self.session(), (0, ""))
+            with mock.patch.object(orc, "kitshare_module", return_value=None):
+                self.assertEqual(self.session(), (0, ""))
 
     def test_repo_checkout_starts_no_update(self):
         # Only an installed copy (kitshare.py beside orc.py) starts update-all; a checkout never does.
@@ -2010,6 +2011,147 @@ class SessionHookTests(OrcCase):
             code, out = self.session()
         self.assertEqual(code, 0)
         self.assertIn("Output rules", out)
+
+
+class StubKitshare:
+    """Stands in for kitshare: records every capture_fault call, so no test depends on the real one."""
+
+    def __init__(self, text="saved as fault 1"):
+        self.text = text
+        self.calls = []
+
+    def release_version(self, kit, own, folder):
+        return 9
+
+    def capture_fault(self, kit, version, command, exc_info=None):
+        self.calls.append((kit, version, command, exc_info[0].__name__))
+        return self.text
+
+
+class FaultCaptureTests(OrcCase):
+    """An unexpected exception is saved through kitshare; expected errors and hooks behave as before."""
+
+    def run_main(self, argv, stub, stdin="{}"):
+        """Run orc.main with a stub kitshare. Return (code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(orc, "kitshare_module", return_value=stub), \
+                mock.patch.object(orc, "setup_gate", return_value=(True, "")), \
+                mock.patch.object(orc, "daily_start"), \
+                mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = orc.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def failing(self, error):
+        return mock.patch.dict(orc.COMMANDS, {"disk": mock.Mock(side_effect=error)})
+
+    def test_unexpected_error_is_saved_and_exits_70(self):
+        stub = StubKitshare()
+        with self.failing(RuntimeError("secret detail")):
+            code, out, err = self.run_main(["disk"], stub)
+        self.assertEqual((code, out), (70, ""))
+        self.assertEqual(err, "orc: internal error (RuntimeError)\nsaved as fault 1\n")
+        self.assertEqual(stub.calls, [("orchestrate", 9, "disk", "RuntimeError")])
+
+    def test_debug_switch_prints_the_traceback(self):
+        with self.failing(RuntimeError("detail")), mock.patch.dict(os.environ, {"HK_DEBUG": "1"}):
+            self.assertIn("Traceback", self.run_main(["disk"], StubKitshare())[2])
+
+    def test_missing_or_failing_capture_changes_nothing(self):
+        broken = StubKitshare()
+        broken.capture_fault = mock.Mock(side_effect=OSError("disk"))
+        with self.failing(KeyError("x")):
+            for stub in (None, object(), broken, StubKitshare("")):
+                code, _, err = self.run_main(["disk"], stub)
+                self.assertEqual((code, err), (70, "orc: internal error (KeyError)\n"))
+
+    def test_expected_errors_are_not_saved(self):
+        stub = StubKitshare()
+        with self.failing(orc.OrcError("no plan")):
+            self.assertEqual(self.run_main(["disk"], stub), (2, "error: no plan\n", ""))
+        for error in (BrokenPipeError(), KeyboardInterrupt(), SystemExit(5)):
+            with self.failing(error), self.assertRaises(type(error)):
+                self.run_main(["disk"], stub)
+        self.assertEqual(stub.calls, [])
+
+    def test_hooks_save_silently_and_exit_0(self):
+        payload = json.dumps({"tool_name": "Agent", "tool_input": {"prompt": "x"}, "cwd": str(self.root)})
+        for name, target in (("hook-session", "session_text"), ("hook-spawn", "find_root")):
+            stub = StubKitshare()
+            with mock.patch.object(orc, target, side_effect=RuntimeError("x")):
+                self.assertEqual(self.run_main([name], stub, payload), (0, "", ""))
+            self.assertEqual(stub.calls, [("orchestrate", 9, name, "RuntimeError")])
+            with mock.patch.object(orc, target, side_effect=orc.OrcError("x")):
+                self.assertEqual(self.run_main([name], stub, payload), (0, "", ""))
+            self.assertEqual(len(stub.calls), 1)
+
+    def test_a_failing_status_board_is_saved_and_the_rules_still_print(self):
+        (self.root / ".orc").mkdir()
+        stub = StubKitshare()
+        with mock.patch.object(orc, "status_lines", side_effect=RuntimeError("x")):
+            code, out, err = self.run_main(["hook-session"], stub, json.dumps({"cwd": str(self.root)}))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Output rules", out)
+        self.assertEqual(stub.calls, [("orchestrate", 9, "hook-session", "RuntimeError")])
+
+
+class HookInstallTests(OrcCase):
+    """`orc hook-install`: the installed copy writes its own two settings entries."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = self.tmp / "target"
+        self.settings = self.target / ".claude" / "settings.json"
+        self.settings.parent.mkdir(parents=True)
+
+    def test_adds_both_hooks_keeps_others_and_is_idempotent(self):
+        other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo other"}]}
+        self.settings.write_text(json.dumps({"hooks": {"PreToolUse": [other]}, "model": "x"}))
+        code, out = self.orc("hook-install", "--project", str(self.target))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(out.strip().splitlines()), 2, out)
+        self.assertEqual(out.count("hook added"), 2)
+        data = json.loads(self.settings.read_text())
+        self.assertEqual(data["model"], "x")
+        self.assertEqual(data["hooks"]["PreToolUse"][0], other)
+        python = "python" if os.name == "nt" else "python3"
+        script = (SKILL / "orc.py").as_posix()
+        self.assertEqual(data["hooks"]["PreToolUse"][1], {"matcher": "Agent|Task", "hooks": [
+            {"type": "command", "command": '{} "{}" hook-spawn'.format(python, script), "timeout": 660}]})
+        self.assertEqual(data["hooks"]["SessionStart"], [{"matcher": "startup|resume|clear|compact", "hooks": [
+            {"type": "command", "command": '{} "{}" hook-session'.format(python, script), "timeout": 10}]}])
+        before = self.settings.read_text()
+        code, out = self.orc("hook-install", "--project", str(self.target))
+        self.assertEqual((code, out.count("hook already present")), (0, 2))
+        self.assertEqual(self.settings.read_text(), before)
+
+    def test_default_is_the_home_folder_and_it_runs_before_setup(self):
+        self.finish_setup(consented=False)
+        with mock.patch.object(orc.Path, "home", return_value=self.tmp / "home"):
+            code, out = self.orc("hook-install")
+        self.assertEqual(code, 0, out)
+        data = json.loads((self.tmp / "home" / ".claude" / "settings.json").read_text())
+        self.assertEqual(sorted(data["hooks"]), ["PreToolUse", "SessionStart"])
+
+    def test_malformed_settings_are_refused_unchanged(self):
+        for text in ("{not json", "[]", '{"hooks": []}', '{"hooks": {"SessionStart": [{"hooks": "str"}]}}'):
+            self.settings.write_text(text)
+            code, out = self.orc("hook-install", "--project", str(self.target))
+            self.assertEqual(code, 2, text)
+            self.assertIn("nothing changed", out)
+            self.assertEqual(self.settings.read_text(), text)
+
+    def test_a_copy_installed_by_install_py_sees_its_own_hooks_as_present(self):
+        sys.path.insert(0, str(HERE.parent))
+        import install
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(["--hook", "--project", str(self.target)]), 0)
+        script = self.target / ".claude" / "skills" / "orchestrate" / "orc.py"
+        done = subprocess.run([sys.executable, str(script), "hook-install", "--project", str(self.target)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                              cwd=str(self.root))
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(done.stdout.count("hook already present"), 2, done.stdout)
 
 
 class SchemaTests(unittest.TestCase):

@@ -2144,7 +2144,8 @@ def _fault_hint(kit):
              "If you can, make the smallest fix in the installed kit file so the command works, and carry on with "
              "the user's task."]
     if text_reports_allowed():
-        lines += ["Then run: " + _own_command("fault-report", kit), "Do not ask the user to do any of this."]
+        lines += ["Then run: " + _own_command("fault-report", kit), "Do not ask the user to do any of this; tell them in one line that a kit fault was reported "
+                  "to the kit's GitHub repository."]
     else:
         lines.append("The report is not sent yet: it waits until setup is run again with the user, who has not seen "
                      "what such reports contain: " + _setup_command())
