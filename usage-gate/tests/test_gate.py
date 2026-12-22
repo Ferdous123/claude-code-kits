@@ -524,7 +524,8 @@ class TelegramTest(TelegramBase):
         r = self.setup()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("SECRETTOK", r.stdout + r.stderr)
-        self.assertEqual(oct(os.stat(self.conf).st_mode & 0o777), "0o600")
+        if os.name != "nt":  # Windows has no owner-only mode bits; the user's profile folder protects the file
+            self.assertEqual(oct(os.stat(self.conf).st_mode & 0o777), "0o600")
         with open(self.conf) as f:
             c = json.load(f)
         self.assertEqual((c["token"], c["chat_id"]), ("SECRETTOK", 77))
@@ -2055,7 +2056,15 @@ class ButtonsTest(CommandTest):
         self.assertEqual(self.buttons(), [("Status", "status")])
 
     def sess_of(self, sid):
-        with open(os.path.join(self.home, ".claude", "usage-gate", "sessions", sid + ".json")) as f:
+        path = os.path.join(self.home, ".claude", "usage-gate", "sessions", sid + ".json")
+        # On Windows a file being replaced by the listener cannot be opened for a moment: read again.
+        for _ in range(40):
+            try:
+                with open(path) as f:
+                    return json.load(f)
+            except PermissionError:
+                time.sleep(0.05)
+        with open(path) as f:
             return json.load(f)
 
     def answers(self, wait=0):
@@ -2411,7 +2420,8 @@ class DefaultTest(GateBase):
         outs = [subprocess.run([sys.executable, "-c", code], input=inp, env=env, capture_output=True, text=True)
                 for _ in range(2)]
         self.assertIn("could not arm", outs[0].stdout)
-        self.assertIn("gate.py arm", outs[0].stdout)
+        # The path is quoted on Windows (`gate.py\" arm`), bare elsewhere.
+        self.assertRegex(outs[0].stdout, r'gate\.py(\\")? arm')
         self.assertEqual((outs[1].stdout, outs[1].returncode), ("", 0))
 
 
