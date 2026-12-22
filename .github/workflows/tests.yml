@@ -1,0 +1,102 @@
+name: tests
+
+# Runs every kit's tests on Linux, macOS and Windows. A failure on main opens (or updates) one
+# "[ci]" issue per system, so the maintainer's next session sees it without anyone reporting it.
+# No issue text or other outside input is used in any expression or shell command here.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.9"}
+          - {os: ubuntu-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.12"}
+          - {os: windows-latest, python: "3.12"}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      USAGE_GATE_NO_KEYCHAIN: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Git identity for the tests
+        run: |
+          git config --global user.name "kits-ci"
+          git config --global user.email "kits-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+          git config --global core.autocrlf false
+
+      - name: Shared code (kitshare, pool, installer)
+        run: |
+          python -m unittest discover -s tests -p "test_kitshare.py"
+          python -m unittest discover -s tests -p "test_install_all.py"
+
+      - name: orchestrate
+        if: always()
+        run: python -m unittest discover -s orchestrate/tests
+
+      - name: usage-gate
+        if: always()
+        run: |
+          python -I -m py_compile usage-gate/gate.py
+          cd usage-gate && python -m unittest tests/test_gate.py
+
+      - name: research-workflow
+        if: always()
+        run: |
+          python -m unittest discover -s research-workflow/tests
+          python research-workflow/skill/scripts/selftest.py
+
+      - name: handoff
+        if: always()
+        run: python -m unittest discover -s tests -p "test_hk*.py"
+
+  report:
+    name: Report a failure on main
+    needs: test
+    if: failure() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the [ci] issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          title="[ci] tests failing on main"
+          body="Generated automatically. Tests failed on main at commit $COMMIT. Run: $RUN_URL"
+          number=$(gh issue list --repo "$REPO" --state open --search "in:title \"$title\"" --json number,title \
+                   --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi
