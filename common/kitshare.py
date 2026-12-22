@@ -1204,6 +1204,20 @@ def _known_version(kit, current_version, install_dir):
     return current_version
 
 
+def release_version(kit, own_version, install_dir):
+    """The release number a kit reports (in `version` and in its usage rows).
+
+    A kit's script carries its own internal number, which a release does not rewrite. The release number
+    is the one installed.json records for this folder (written by the installer and by every update).
+    In a source checkout (install_dir None) or with no record, the kit's own number is used."""
+    if not install_dir:
+        return own_version
+    try:
+        return _known_version(kit, own_version, install_dir)
+    except Exception:
+        return own_version
+
+
 # ---------------------------------------------------------------- update
 
 def update_all():

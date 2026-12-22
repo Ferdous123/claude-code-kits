@@ -1423,6 +1423,15 @@ class SubfolderUpdateTests(KitTestCase):
             {"example": {"version": 9, "dir": str(self.tmp / "elsewhere")}}))
         self.assertEqual(self.check(version=3, hours=50)[0], "updated")
 
+    def test_release_version_is_the_recorded_one_for_this_folder(self):
+        """A kit reports the release number installed.json records for its own folder (issue 2)."""
+        self.assertEqual(kitshare.release_version("example", 3, str(self.install_dir)), 3)
+        kitshare.record_install("example", 7, str(self.install_dir))
+        self.assertEqual(kitshare.release_version("example", 3, str(self.install_dir)), 7)
+        # A source checkout (no install folder) and another folder keep the kit's own number.
+        self.assertEqual(kitshare.release_version("example", 3, None), 3)
+        self.assertEqual(kitshare.release_version("example", 3, str(self.tmp / "elsewhere")), 3)
+
     def test_record_install_validates_and_writes_atomically(self):
         kitshare.record_install("example", 2, str(self.install_dir), ref="a" * 40)
         kitshare.record_install("other", 0, str(self.tmp / "claude" / "skills" / "other"))

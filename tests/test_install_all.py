@@ -47,6 +47,10 @@ class InstallAllCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The real check fetches from the upstream; tests name the state instead (and stay off the network).
+        self.state = mock.patch.object(install_all, "checkout_state", return_value=("abc1234", 0))
+        self.state.start()
+        self.addCleanup(self.state.stop)
 
     def run_main(self, *argv):
         out = io.StringIO()
@@ -70,6 +74,37 @@ class DryRunAndSkipTests(InstallAllCase):
         self.assertIn("would", out)
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertFalse(self.kits_home.exists())
+
+    def test_a_checkout_behind_its_upstream_stops_unless_allowed(self):
+        """Issue 6: a stale checkout would install old kits, so it stops; --allow-stale goes on."""
+        self.state.stop()
+        with mock.patch.object(install_all, "checkout_state", return_value=("abc1234", 81)):
+            code, out = self.run_main("--dry-run")
+            self.assertEqual(code, 2)
+            self.assertIn("81 commit(s) behind", out)
+            self.assertIn("git pull --ff-only", out)
+            code, out = self.run_main("--dry-run", "--allow-stale")
+            self.assertEqual(code, 0)
+            self.assertIn("installing from commit abc1234 (81 behind upstream)", out)
+        self.state.start()
+        self.assertFalse((self.home / ".claude").exists())
+
+    def test_warns_when_another_skill_claims_the_research_phrases(self):
+        """Issue 7: a skill with the same trigger phrases is named in a warning; without one, no warning."""
+        code, out = self.run_main("--dry-run")
+        self.assertNotIn("warning: research-workflow", out)
+        other = self.home / ".claude" / "skills" / "gap-miner"
+        other.mkdir(parents=True)
+        (other / "SKILL.md").write_text("---\nname: gap-miner\ndescription: Literature review and "
+                                        "research gap mining.\n---\n")
+        plain = self.home / ".claude" / "skills" / "plain"
+        plain.mkdir()
+        (plain / "SKILL.md").write_text("---\nname: plain\ndescription: Formats tables.\n---\n")
+        code, out = self.run_main("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: research-workflow answers to some of the same requests as: gap-miner.", out)
+        code, out = self.run_main("--dry-run", "--skip", "research-workflow")
+        self.assertNotIn("warning: research-workflow", out)
 
     def test_skip_leaves_kits_out(self):
         code, out = self.run_main("--dry-run", "--skip", "usage-gate,research-workflow")

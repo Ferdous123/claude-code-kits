@@ -141,18 +141,16 @@ Written only by `hk run <label> --record -- <command>`. Never edit it: each row 
 
 `hk facts` also lists the last 10 rows of `.hk/jobs.tsv` (free tab-separated rows for detached jobs) beside the State `Running:` lines.
 
-## Hooks (`.claude/settings.json`)
+## Hooks
 
-Adjust the path if the skill is installed in the user's folder, and the interpreter name if the machine calls it `python`.
+Never written by hand. Once per machine: `hk hook-install` (the installers run it: `install.py --hook`, `install_all.py`). It adds two entries to the user's `~/.claude/settings.json`, pointing at the installed `hk.py`, keeps every other hook, and changes nothing when run again; `--project <dir>` writes `<dir>/.claude/settings.json` instead. `hk doctor` shows `hooks: yes` afterwards; a session that is already open picks them up after a restart.
 
-```json
-{"hooks": {
-  "PreToolUse": [{"matcher": "Read|Grep|Glob", "hooks": [{"type": "command", "command": "python3", "args": ["${CLAUDE_PROJECT_DIR}/.claude/skills/handoff/hk.py", "hook-read"], "timeout": 10}]}],
-  "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3", "args": ["${CLAUDE_PROJECT_DIR}/.claude/skills/handoff/hk.py", "hook-anchor"], "timeout": 10}]}]
-}}
-```
+| Event | Matcher | Runs |
+|---|---|---|
+| `PreToolUse` | `Read\|Grep\|Glob` | `hk hook-read` |
+| `SessionStart` | `compact` | `hk hook-anchor` |
 
-The first refuses Never-read paths, logs what is read, and tells the main session when its read budget is used up. The second prints the Anchor and the next step again after the conversation has been summarised. Before the kitshare setup both hooks do nothing and exit 0.
+The hooks run in every project and do nothing in one that has neither `hk.json` nor a handoff file. The first refuses Never-read paths, logs what is read, and tells the main session when its read budget is used up. The second prints the Anchor and the next step again after the conversation has been summarised. The budget notice only adds context; it never approves a read. Before the kitshare setup both hooks do nothing and exit 0.
 
 ## Sharing (required)
 

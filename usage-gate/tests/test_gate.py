@@ -11,6 +11,7 @@ class GateBase(unittest.TestCase):
         self.env = dict(os.environ, HOME=self.home, USAGE_GATE_QUIET="1", USAGE_GATE_TEST="1", CLAUDE_CODE_SESSION_ID=SID)
         self.env.pop("CLAUDE_CODE_ACCOUNT_UUID", None)
         self.env.pop("CLAUDE_CONFIG_DIR", None)
+        self.env.pop("KITS_HOME", None)  # shared rows, if any, stay inside the temp HOME
 
     def cmd(self, *args, fake="10,10"):
         env = dict(self.env, USAGE_GATE_FAKE=fake)
@@ -2225,6 +2226,218 @@ for _cls in (StormTest, ButtonsTest, PhoneContinueTest, ReexecTest):  # reuse Co
     for _n in dir(CommandTest):
         if _n.startswith("test") and _n not in _cls.__dict__:
             setattr(_cls, _n, None)
+
+
+class PhoneLineTest(TelegramBase):
+    def test_arm_and_status_say_phone_commands_are_off_without_telegram(self):
+        for out in (self.cmd("arm"), self.cmd("status")):
+            self.assertIn("Phone commands: off", out)
+            self.assertIn("do not start", out)
+
+    def test_arm_and_status_say_phone_commands_are_on_with_telegram(self):
+        self.configure()
+        for out in (self.cmd("arm"), self.cmd("status")):
+            self.assertIn("Phone commands: on", out)
+            self.assertIn("listen", out)
+
+
+class DefaultTest(GateBase):
+    """`gate.py default`: every session is armed by the hook, unless it was disarmed itself."""
+
+    def session_file(self):
+        return os.path.join(self.home, ".claude", "usage-gate", "sessions", SID + ".json")
+
+    def config_file(self):
+        return os.path.join(self.home, ".claude", "usage-gate", "config.json")
+
+    def run_default(self, *args):
+        return subprocess.run([sys.executable, "-I", GATE, "default"] + list(args), env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_set_show_and_remove_keep_the_rest_of_the_config(self):
+        self.assertIn("No default", self.cmd("default"))
+        os.makedirs(os.path.dirname(self.config_file()), exist_ok=True)
+        with open(self.config_file(), "w") as f:
+            json.dump({"accounts": {"a": {"service": "s"}}}, f)
+        self.assertIn("soft 70%, hard 90%", self.cmd("default", "--soft", "70", "--hard", "90"))
+        self.assertIn("soft 70%, hard 90%, question timeout 10 min", self.cmd("default", "--session", SID))
+        self.assertIn("removed", self.cmd("default", "off", "--session", SID))
+        self.assertIn("No default", self.cmd("default"))
+        with open(self.config_file()) as f:
+            self.assertEqual(json.load(f), {"accounts": {"a": {"service": "s"}}})
+
+    def test_bad_values_are_refused_and_change_nothing(self):
+        for bad in (["--soft", "95", "--hard", "80"], ["--soft", "x"], ["--soft"], ["--hard", "101"],
+                    ["--soft", "nan"], ["--ask", "0"], ["80", "95"]):
+            r = self.run_default(*bad)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("No default", self.cmd("default"))
+
+    def test_hook_arms_a_new_session_and_gates_its_first_call(self):
+        self.cmd("default", "--soft", "70", "--hard", "90", "--ask", "5")
+        self.assertEqual(self.hook("50,92", "Bash")[0], "deny")
+        s = self.sess()
+        self.assertEqual((s["armed"], s["soft"], s["hard"], s["ask"], s["auto_armed"]), (True, 70, 90, 5, True))
+
+    def test_auto_armed_session_is_told_once(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        self.assertEqual(self.hook("10,10", "Bash"), ("allow", ""))
+        self.assertIn("armed this session by default", self.hook("10,10", "Bash", event="PostToolUse")[1])
+        self.assertEqual(self.hook("10,10", "Bash", event="PostToolUse")[1], "")
+
+    def test_no_default_or_a_broken_one_arms_nothing(self):
+        self.hook("99,99", "Bash")
+        self.assertFalse(os.path.exists(self.session_file()))
+        os.makedirs(os.path.dirname(self.config_file()), exist_ok=True)
+        for broken in ("{nope", '{"default": 5}', '{"default": {"soft": "x"}}', "[]"):
+            with open(self.config_file(), "w") as f:
+                f.write(broken)
+            self.assertEqual(self.hook("99,99", "Bash")[0], "allow")
+            self.assertFalse(os.path.exists(self.session_file()), broken)
+
+    def test_disarmed_session_stays_disarmed(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        self.hook("10,10", "Bash")
+        self.cmd("disarm")
+        self.assertEqual(self.hook("99,99", "Bash")[0], "allow")
+        self.assertFalse(self.sess()["armed"])
+
+    def test_disarm_before_the_first_tool_call_also_holds(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        self.assertIn("Disarmed", self.cmd("disarm"))
+        self.assertEqual(self.hook("99,99", "Bash")[0], "allow")
+        self.assertIn("->", self.cmd("status"))  # the marker is a complete session record
+
+    def test_an_unreadable_session_file_is_not_armed_over(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        os.makedirs(os.path.dirname(self.session_file()), exist_ok=True)
+        with open(self.session_file(), "w") as f:
+            f.write("{half")
+        self.assertEqual(self.hook("99,99", "Bash")[0], "allow")
+        with open(self.session_file()) as f:
+            self.assertEqual(f.read(), "{half")
+
+    def test_parallel_first_calls_arm_once(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        threads = [threading.Thread(target=self.hook, args=("80,10", "Read")) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        s = self.sess()
+        self.assertEqual((s["phase"], s["n_arms"]), ("asked", 1))
+
+    def test_arm_without_thresholds_uses_the_default(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        self.assertIn("soft 70%, hard 90%", self.cmd("arm"))
+
+    def test_default_command_is_allowed_by_the_hook(self):
+        cmd = "python3 -I ~/.claude/usage-gate/gate.py default --soft 80 --hard 95"
+        inp = {"hook_event_name": "PreToolUse", "session_id": SID, "tool_name": "Bash", "tool_input": {"command": cmd}}
+        r = subprocess.run([sys.executable, "-I", GATE, "hook"], input=json.dumps(inp), env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "allow")
+
+    def test_unmapped_account_is_said_once_without_looking_it_up_in_the_hook(self):
+        code = ("import importlib.util, io, json, sys\n"
+                "spec = importlib.util.spec_from_file_location('gate', %r); g = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(g)\n"
+                "g.has_keychain = lambda: True\n"
+                "def no(*a, **k): raise AssertionError('account lookup in the hook')\n"
+                "g.cmd_accounts = no\n"
+                "g.main(['hook'])\n" % GATE)
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        env = dict(self.env, CLAUDE_CODE_ACCOUNT_UUID="u-unknown", USAGE_GATE_FAKE="99,99")
+        inp = json.dumps({"hook_event_name": "PreToolUse", "session_id": SID, "tool_name": "Bash", "tool_input": {}})
+        outs = [subprocess.run([sys.executable, "-c", code], input=inp, env=env, capture_output=True, text=True)
+                for _ in range(2)]
+        self.assertIn("could not arm", outs[0].stdout)
+        self.assertIn("gate.py arm", outs[0].stdout)
+        self.assertEqual((outs[1].stdout, outs[1].returncode), ("", 0))
+
+
+class ShareRowTest(GateBase):
+    """One numbers-only row at disarm and at the resume after a reset, through whichever kitshare copy is found."""
+
+    def setUp(self):
+        super().setUp()
+        self.kits = os.path.join(self.home, "kits")
+        os.makedirs(self.kits)
+        # A send "just now" keeps flush() from starting a sender, so no test can ever post.
+        just_now = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+        with open(os.path.join(self.kits, "config.json"), "w") as f:
+            json.dump({"install_id": "00000000-0000-4000-8000-000000000000", "consented": True, "setup_done": True,
+                       "last_send": {"usage-gate": just_now}}, f)
+        self.env.update(KITS_HOME=self.kits, KITS_TEST="1")
+
+    def rows(self):
+        path = os.path.join(self.kits, "outbox.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def numbers(self, row):
+        return {k: row.get(k) for k in ("arms", "soft_hits", "hard_hits", "pauses", "resumes", "auto_armed")}
+
+    def test_disarm_queues_one_row_of_counts(self):
+        self.arm()
+        self.hook("50,82", "Bash")
+        self.hook("50,96", "Bash")
+        self.assertEqual(self.rows(), [])  # the hook itself never queues
+        self.cmd("disarm")
+        self.cmd("disarm")
+        self.assertEqual(len(self.rows()), 1)
+        row = self.rows()[0]
+        self.assertEqual(self.numbers(row), {"arms": 1, "soft_hits": 1, "hard_hits": 1, "pauses": 0, "resumes": 0,
+                                             "auto_armed": False})
+        self.assertEqual(set(row), {"v", "kit", "kit_version", "install", "row", "day", "os", "repo", "arms",
+                                    "soft_hits", "hard_hits", "pauses", "resumes", "auto_armed"})
+
+    def test_resume_after_a_reset_queues_and_the_next_row_starts_from_zero(self):
+        self.cmd("default", "--soft", "70", "--hard", "90")
+        self.hook("50,82", "Bash")
+        self.cmd("wait", fake="5,3")
+        self.assertEqual(self.numbers(self.rows()[0]), {"arms": 1, "soft_hits": 1, "hard_hits": 0, "pauses": 1,
+                                                        "resumes": 1, "auto_armed": True})
+        self.cmd("disarm")
+        self.assertEqual(self.numbers(self.rows()[1]), {"arms": 0, "soft_hits": 0, "hard_hits": 0, "pauses": 0,
+                                                        "resumes": 0, "auto_armed": True})
+
+    def installed_gate(self, *kits):
+        """Copy gate.py away from the repository; kitshare is then only found in the other kits' folders."""
+        gate = os.path.join(self.home, "alone", "gate.py")
+        os.makedirs(os.path.dirname(gate), exist_ok=True)
+        shutil.copyfile(GATE, gate)
+        common = os.path.join(os.path.dirname(os.path.dirname(GATE)), "common")
+        for kit in kits:
+            folder = os.path.join(self.home, ".claude", "skills", kit)
+            os.makedirs(folder)
+            shutil.copyfile(os.path.join(common, "kitshare.py"), os.path.join(folder, "kitshare.py"))
+            shutil.copyfile(os.path.join(common, "schema.json"), os.path.join(folder, "schema.json"))
+        return gate
+
+    def disarm_with(self, gate):
+        self.arm()
+        return subprocess.run([sys.executable, "-I", gate, "disarm"], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def test_kitshare_of_another_kit_is_used_and_an_old_schema_is_passed_over(self):
+        gate = self.installed_gate("handoff", "orchestrate")
+        with open(os.path.join(self.home, ".claude", "skills", "handoff", "schema.json"), "w") as f:
+            json.dump({"version": 1, "common": {}, "kits": {}}, f)
+        self.assertEqual(self.disarm_with(gate).stdout.strip(), "Disarmed.")
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_no_or_a_broken_kitshare_is_skipped_silently(self):
+        r = self.disarm_with(self.installed_gate())
+        self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, "Disarmed.", ""))
+        gate = self.installed_gate("handoff")
+        with open(os.path.join(self.home, ".claude", "skills", "handoff", "kitshare.py"), "w") as f:
+            f.write("raise RuntimeError('broken')\n")
+        r = self.disarm_with(gate)
+        self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, "Disarmed.", ""))
+        self.assertEqual(self.rows(), [])
 
 
 if __name__ == "__main__":

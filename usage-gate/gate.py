@@ -7,6 +7,7 @@ Claude Code login (macOS keychain, or ~/.claude/.credentials.json elsewhere); en
 Commands (the hook appends --session <id> automatically when Claude runs them):
   arm [--soft 80] [--hard 95] [--ask 10]   arm this session
   disarm | status
+  default [--soft N --hard N [--ask N] | off]   arm every session by itself; without arguments show the default
   continue | resume                        user said go on (gates again only at a higher level)
   pause                                    user said pause now (pack up)
   timer                                    background: wait out the question timeout
@@ -85,7 +86,7 @@ HARD_OK = {"Read", "TaskStop", "TaskOutput", "SendMessage", "PushNotification", 
 # A command is auto-allowed only when it is one gate call and nothing else: no chaining, redirects, substitution,
 # quotes, newlines or env-var prefix (anything else goes through normal gating).
 GATE_CMD = re.compile(r"^[ \t]*(?:python3?)[ \t]+(?:-I[ \t]+)?~/\.claude/usage-gate/gate\.py[ \t]+"
-                      r"(?:arm|disarm|status|continue|resume|pause|timer|wait|listen|accounts|telegram)"
+                      r"(?:arm|disarm|default|status|continue|resume|pause|timer|wait|listen|accounts|telegram)"
                       r"(?:[ \t]+[\w.,:=@/-]+)*[ \t]*$")
 WINDOWS = (("five_hour", "5-hour"), ("seven_day", "weekly"))
 
@@ -261,6 +262,15 @@ TG_MAX_AGE = 300  # seconds; older readings are not sent to Telegram
 def tg_conf():
     c = rjson(TG_CONFIG)
     return c if c and c.get("token") and c.get("chat_id") else None
+
+
+def phone_line():
+    """One line for `arm` and `status`: may the session start `listen`? Without Telegram `listen` exits at once,
+    and every exit of a background command wakes the session for an empty turn."""
+    if tg_conf():
+        return ("Phone commands: on. Before ending a turn that waits for the user, start `%s listen` in the "
+                "background." % SELF)
+    return "Phone commands: off (Telegram is not set up); do not start `gate.py listen`."
 
 
 def tg_call(token, method, payload=None):
@@ -486,6 +496,8 @@ def bump(s, name):
 
 
 def do_continue(s):
+    if s.get("phase", "run").startswith("paused"):
+        count(s, "resumes")
     u = usage(s["service"], 60)
     # Unreadable usage (e.g. 429): the owner said go on, so hold until the hard limit; never clear the override.
     lv = "soft" if "error" in u else level(s, u)
@@ -519,9 +531,7 @@ def apply_command(s, name):
         must_save(s)
         txt = "Packing up now. Say /resume to go on."
     elif name == "off":
-        s.update(armed=False, manual=None)
-        must_save(s)
-        clear_blocked(s["session"])
+        disarm(s)
         txt = "Disarmed."
     else:
         return ""
@@ -932,6 +942,60 @@ def must_save(s, replace=False):
         raise SaveBusy("usage-gate: session file is busy or unwritable, try again")
 
 
+# ---------- shared numbers (docs/SHARE-SPEC.md) ----------
+COUNTS = ("arms", "soft_hits", "hard_hits", "pauses", "resumes")  # kept in the session as n_<name> until shared
+
+
+def count(s, name):
+    s["n_" + name] = s.get("n_" + name, 0) + 1
+
+
+def take_counts(s):
+    """The numbers since the last shared row; the session starts again from zero (the caller saves it)."""
+    fields = {name: s.get("n_" + name, 0) for name in COUNTS}
+    fields["auto_armed"] = bool(s.get("auto_armed"))
+    s.update({"n_" + name: 0 for name in COUNTS})
+    return fields
+
+
+def kitshare_module():
+    """The shared sending code, or None. gate.py is installed without it, so the copy of another installed kit is
+    used. A copy whose schema does not know usage-gate yet would drop the row, so it is passed over."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    skills = os.path.join(HOME, ".claude", "skills")
+    for folder in (here, os.path.join(os.path.dirname(here), "common"),
+                   os.path.join(skills, "handoff"), os.path.join(skills, "orchestrate")):
+        schema = rjson(os.path.join(folder, "schema.json"))
+        if not os.path.isfile(os.path.join(folder, "kitshare.py")) or not schema or "usage-gate" not in schema["kits"]:
+            continue
+        sys.path.insert(0, folder)
+        import kitshare
+        return kitshare
+    return None
+
+
+def share_row(fields):
+    """Queue one row of numbers for the pool. Called by commands, never by the hook; any failure only skips it."""
+    try:
+        module = kitshare_module()
+        if module:
+            version = module.load_installed().get("usage-gate", {}).get("version", 0)
+            module.queue(module.make_row("usage-gate", version, fields))
+            module.flush()
+    except Exception as e:
+        log("shared row skipped: %s" % type(e).__name__)
+
+
+def disarm(s):
+    was_armed = s.get("armed")
+    fields = take_counts(s)
+    s.update(armed=False, manual=None)
+    must_save(s)
+    clear_blocked(s["session"])
+    if was_armed:
+        share_row(fields)
+
+
 # ---------- credentials & usage ----------
 def cred_file(svc):
     cfg = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -1233,11 +1297,18 @@ def figures(u):
     return ", ".join(parts)
 
 
-def session_service():
+class UnmappedAccount(Exception):
+    """This session's account is not in the `accounts` map, and looking it up was not allowed."""
+
+
+def session_service(lookup=True):
+    """(login name, email) of this session's account. `lookup=False` (the hook) never goes to the network."""
     uuid = os.environ.get("CLAUDE_CODE_ACCOUNT_UUID") if has_keychain() else None  # no keychain: the login file
     if uuid:
         acc = (rjson(CONFIG, {}) or {}).get("accounts", {})
         if uuid not in acc:
+            if not lookup:
+                raise UnmappedAccount(uuid)
             cmd_accounts(quiet=True)
             acc = (rjson(CONFIG, {}) or {}).get("accounts", {})
         if uuid in acc:
@@ -1258,6 +1329,95 @@ def email_for_service(svc):
         if a.get("service") == svc:
             return a.get("email", "")
     return ""
+
+
+# ---------- arming ----------
+BUILT_IN = {"soft": 80.0, "hard": 95.0, "ask": 10.0}
+
+
+def thresholds(d):
+    """{"soft", "hard", "ask"} as numbers when `d` holds usable ones, else None."""
+    try:
+        t = {k: float(d[k]) for k in BUILT_IN}
+    except (KeyError, TypeError, ValueError):
+        return None
+    return t if 0 < t["soft"] <= t["hard"] <= 100 and 0 < t["ask"] < float("inf") else None
+
+
+def get_default():
+    """The thresholds every session is armed with (`gate.py default`), or None."""
+    cfg = rjson(CONFIG)
+    return thresholds(cfg.get("default")) if isinstance(cfg, dict) else None
+
+
+def change_config(fn):
+    """Read-modify-write config.json under a lock (`accounts` and `default` both live in it)."""
+    with locked(CONFIG + ".lock") as got:
+        if not got:
+            raise SaveBusy("usage-gate: config.json is busy, try again")
+        cfg = rjson(CONFIG, {}) or {}
+        fn(cfg)
+        wjson(CONFIG, cfg)
+
+
+def new_session(sid, service, email, limits, project, armed=True, auto=False):
+    return {"session": sid, "armed": armed, "service": service, "email": email,
+            "soft": limits["soft"], "hard": limits["hard"], "ask": limits["ask"], "phase": "run", "override": None,
+            "armed_at": now(), "debug_keys": 0, "project": project, "auto_armed": auto}
+
+
+def auto_arm(sid, cwd):
+    """From the hook: arm a session that has no session file, when a default is set. A session that was armed or
+    disarmed before has a file and is left alone. Returns the session, or None when nothing was armed."""
+    path = sess_path(sid)
+    if not sid or os.path.exists(path):
+        return None
+    limits = get_default()
+    if not limits:
+        return None
+    try:
+        service, email = session_service(lookup=False)
+        s = new_session(sid, service, email, limits, os.path.basename(cwd), auto=True)
+        count(s, "arms")
+        s["post_tell"] = ("usage-gate armed this session by default (soft %g%%, hard %g%%, question timeout %g min; "
+                          "`/usage-gate off` disarms it). %s" % (s["soft"], s["hard"], s["ask"], phone_line()))
+    except UnmappedAccount:  # saved as not armed, so this is said once per session
+        s = new_session(sid, "", "", limits, os.path.basename(cwd), armed=False, auto=True)
+    with locked(path + ".lock") as got:
+        if not got:
+            return None
+        if os.path.exists(path):  # a parallel tool call or an explicit arm/disarm was first
+            return load_sess(sid)
+        wjson(path, s)
+    if not s["armed"]:
+        log("default: account not mapped, session %s not armed" % sid)
+    return load_sess(sid)
+
+
+def cmd_default(argv):
+    argv = list(argv)
+    if "--session" in argv:  # injected by the hook; not needed here
+        k = argv.index("--session")
+        del argv[k:k + 2]
+    if argv == ["off"]:
+        change_config(lambda cfg: cfg.pop("default", None))
+        print("Default removed: only sessions that run /usage-gate are armed.")
+        return
+    if argv:
+        chosen = dict(get_default() or BUILT_IN)
+        names, values = argv[::2], argv[1::2]
+        if len(names) != len(values) or any(n not in ("--soft", "--hard", "--ask") for n in names):
+            raise SystemExit("usage: gate.py default [--soft N --hard N [--ask N] | off]")
+        chosen.update((n[2:], v) for n, v in zip(names, values))
+        chosen = thresholds(chosen)
+        if not chosen:
+            raise SystemExit("usage-gate: need 0 < soft <= hard <= 100 and ask > 0 minutes. Nothing was changed.")
+        change_config(lambda cfg: cfg.update(default=chosen))
+    d = get_default()
+    if d:
+        print("Default: every session is armed with soft %g%%, hard %g%%, question timeout %g min." % (d["soft"], d["hard"], d["ask"]))
+    else:
+        print("No default: only sessions that run /usage-gate are armed.")
 
 
 # ---------- hook ----------
@@ -1454,6 +1614,11 @@ def hook():
         out("allow", "usage-gate command")
 
     s = load_sess(sid)
+    if not s:
+        s = auto_arm(sid, inp.get("cwd") or os.getcwd())
+        if s and not s["armed"] and not s["service"]:
+            out(ctx="usage-gate: the default could not arm this session (its account is not mapped yet). Run `%s arm` "
+                    "once and tell the user in one line what it printed." % SELF, event=ev)
     if not s or not s.get("armed"):
         sys.exit(0)
     if s.get("debug_keys", 0) < 3:  # record what hook inputs look like (lead vs agent)
@@ -1507,6 +1672,8 @@ def hook():
 
     if lv == "ok":
         if ph != "run" or ov:
+            if ph.startswith("paused"):
+                count(s, "resumes")
             s.update(phase="run", override=None, told=None, post_tell=None)
             save_sess(s)
         sys.exit(0)
@@ -1528,6 +1695,7 @@ def hook():
 
     if lv == "hard" and ov != "hard":
         if ph != "hard":
+            count(s, "hard_hits")
             s.update(phase="hard", told=None)
             save_sess(s)
             notify("Hard stop at %s%%: %s" % (s["hard"], figures(u)), s, u)
@@ -1540,6 +1708,7 @@ def hook():
 
     # soft level
     if ph == "run":
+        count(s, "soft_hits")
         s.update(phase="asked", asked_at=t, told=None)
         save_sess(s)
         notify("%s%% reached (%s). Answer in the session within %s min or it packs up."
@@ -1605,8 +1774,7 @@ def cmd_accounts(quiet=False):
             acc[a["uuid"]] = {"service": svc, "email": a.get("email", ""), "managed": svc != DEFAULT_SVC}
         except Exception as e:
             log("accounts: %s: %s" % (svc, e))
-    cfg["accounts"] = acc
-    wjson(CONFIG, cfg)
+    change_config(lambda cfg: cfg.update(accounts=acc))
     if not quiet:
         for k, v in acc.items():
             print("%s  %s  %s%s" % (k, v["email"], v["service"], "  (gate refreshes it)" if v["managed"] else ""))
@@ -1647,37 +1815,46 @@ def main2(argv):
         return cmd_accounts()
     if c == "telegram":
         return cmd_telegram(argv[1:])
+    if c == "default":
+        return cmd_default(argv[1:])
     sid = args_session(argv)
     if not sid:
         raise SystemExit("usage-gate: no session id")
     if c == "arm":
         svc, email = session_service()
         old = load_sess(sid) or {}
-        s = {"session": sid, "armed": True, "service": svc, "email": email,
-             "soft": opt(argv, "--soft", old.get("soft", 80)), "hard": opt(argv, "--hard", old.get("hard", 95)),
-             "ask": opt(argv, "--ask", old.get("ask", 10)), "phase": "run", "override": None,
-             "armed_at": now(), "debug_keys": 0, "project": os.path.basename(os.getcwd())}
+        base = get_default() or BUILT_IN
+        limits = {k: opt(argv, "--" + k, old.get(k, base[k])) for k in BUILT_IN}
+        s = new_session(sid, svc, email, limits, os.path.basename(os.getcwd()))
+        s.update({"n_" + name: old.get("n_" + name, 0) for name in COUNTS})  # not shared yet
+        count(s, "arms")
         must_save(s, replace=True)
         os.makedirs(note_dir(sid), exist_ok=True)
         u = usage(svc, 60)
         if "error" in u:
-            print("Armed, but usage can't be read: %s" % u["error"])
+            print("Armed, but usage can't be read: %s\n%s" % (u["error"], phone_line()))
             return
-        print("Armed for %s: soft %g%%, hard %g%%, question timeout %g min.\nNow: %s -> %s"
-              % (email or svc, s["soft"], s["hard"], s["ask"], figures(u), level(s, u)))
+        print("Armed for %s: soft %g%%, hard %g%%, question timeout %g min.\nNow: %s -> %s\n%s"
+              % (email or svc, s["soft"], s["hard"], s["ask"], figures(u), level(s, u), phone_line()))
         return
     if c == "listen":
         return cmd_listen(sid)
+    if c == "disarm" and get_default() and not os.path.exists(sess_path(sid)):
+        # Disarmed before the first tool call: leave a record, or the hook would arm this session next.
+        try:
+            svc, email = session_service()
+        except SystemExit:  # no login for this account: nothing to watch, still disarmed
+            svc, email = DEFAULT_SVC, ""
+        must_save(new_session(sid, svc, email, get_default(), os.path.basename(os.getcwd()), armed=False))
     s = need(sid)
     if c == "disarm":
-        s.update(armed=False, manual=None)
-        must_save(s)
-        clear_blocked(sid)
+        disarm(s)
         print("Disarmed.")
     elif c == "status":
         u = usage(s["service"], HOOK_TTL)
         print(json.dumps({k: s.get(k) for k in ("email", "soft", "hard", "ask", "phase", "override", "armed")}))
         print(u.get("error") or "%s -> %s" % (figures(u), level(s, u)))
+        print(phone_line())
     elif c in ("continue", "resume"):
         print(do_continue(s))
     elif c == "pause":
@@ -1724,6 +1901,7 @@ def main2(argv):
     elif c == "wait":
         st = resumed("wait")
         if not st:  # a restart into newer code goes straight back to waiting
+            count(s, "pauses")
             s.update(phase="paused_hard" if s.get("phase") == "hard" else "paused_soft", told=None)
             must_save(s)
             if s.get("manual"):  # owner's phone /stop or /pause holds regardless of usage
@@ -1742,13 +1920,16 @@ def main2(argv):
                 last = now()
                 u = usage(s["service"], 60)
                 if "error" not in u and not u.get("stale") and level(s, u) == "ok":
+                    count(s, "resumes")
+                    fields = take_counts(s)
                     s.update(phase="run", override=None, told=None)
                     must_save(s)
                     notify("Limits reset (%s). Resuming." % figures(u), s, u)
                     print("USAGE GATE: limits are back below %g%% (%s). Resume now: read %s/RESUME.md and any "
                           "agent-*.md checkpoints there. %s Then continue the plan "
                           "(re-dispatch paused agents with their checkpoint). Tell the user in one line that you "
-                          "resumed." % (s["soft"], figures(u), note_dir(sid), blocked_hint(sid)))
+                          "resumed." % (s["soft"], figures(u), note_dir(sid), blocked_hint(sid)), flush=True)
+                    share_row(fields)
                     return
             tick(15)
     else:

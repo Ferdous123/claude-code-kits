@@ -16,6 +16,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -3190,9 +3191,27 @@ def cmd_learned(args):
     return 0
 
 
+def release_number():
+    """Return the release number of this copy: what installed.json records for it, else VERSION.
+
+    hk.py's own VERSION is not rewritten by a release, so an installed copy asks kitshare."""
+    own = int(VERSION)
+    try:
+        return int(kitshare_module().release_version("handoff", own, installed_dir()))
+    except Exception:
+        return own
+
+
+def version_text():
+    """Return 'VERSION sha12', with ' (release N)' added when the release number differs."""
+    text = "%s %s" % (VERSION, file_sha12(os.path.abspath(__file__)))
+    release = release_number()
+    return text if release == int(VERSION) else "%s (release %d)" % (text, release)
+
+
 def cmd_version(args):
-    """hk version: print the version constant and the first 12 hex of the sha256 of hk.py."""
-    emit("%s %s" % (VERSION, file_sha12(os.path.abspath(__file__))))
+    """hk version: the version constant, the first 12 hex of the sha256 of hk.py, and the release number."""
+    emit(version_text())
     return 0
 
 
@@ -3951,7 +3970,10 @@ def log_hook_read(root, session, source, path, chars):
 
 
 def budget_announcement(root, cfg, session):
-    """Return the budget JSON text if a new 25% level was crossed by this session's main reads, else ''."""
+    """Return the budget JSON text if a new 25% level was crossed by this session's main reads, else ''.
+
+    The JSON only adds context. It carries no permission decision: the hook must never approve a read
+    the user would otherwise be asked about."""
     total = 0
     text = read_at(root, READS_LOG, None) or ""
     for line in text.split("\n"):
@@ -3982,8 +4004,7 @@ def budget_announcement(root, cfg, session):
                "Hand off at the next clean point, or delegate further reading."
                % (total, budget))
     return json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "allow",
-        "additionalContext": message}})
+        "hookEventName": "PreToolUse", "additionalContext": message}})
 
 
 def locate_in_root(root, full):
@@ -4000,6 +4021,16 @@ def locate_in_root(root, full):
         current = parent
 
 
+def uses_handoff(root, cfg):
+    """True if this project uses the handoff kit: it has hk.json or its handoff file.
+
+    The hooks are installed once per machine, so they run in every project. In a project that does
+    not use the kit they must change nothing, not even create the .hk folder."""
+    if os.path.isfile(os.path.join(root, "hk.json")):
+        return True
+    return os.path.isfile(os.path.join(root, *norm_path(cfg["handoff"]).split("/")))
+
+
 def run_hook_read(data):
     """Work of hk hook-read on a parsed hook input. Return the exit code."""
     cwd = data.get("cwd") or os.getcwd()
@@ -4012,6 +4043,8 @@ def run_hook_read(data):
     if tool not in ("Read", "Grep", "Glob") or not raw or not isinstance(raw, str):
         return 0
     root, cfg = setup(cwd)
+    if not uses_handoff(root, cfg):
+        return 0
     full = raw if os.path.isabs(raw) else os.path.join(cwd, raw)
     rel = locate_in_root(root, full)
     if rel is None:
@@ -4064,6 +4097,8 @@ def cmd_hook_read(args):
 def run_hook_anchor(data):
     """Work of hk hook-anchor: print Anchor, the State Main line, row 1 of Next, and the reminder."""
     root, cfg = setup(data.get("cwd") or os.getcwd())
+    if not uses_handoff(root, cfg):
+        return 0
     text = read_at(root, cfg["handoff"], None)
     if text is None:
         return 0
@@ -4091,6 +4126,113 @@ def cmd_hook_anchor(args):
         return run_hook_anchor(data)
     except Exception:
         return 0
+
+
+# ------------------------------------------------------------- hook install
+
+# (event, matcher, hk command, timeout in seconds)
+HOOK_SPECS = [("PreToolUse", "Read|Grep|Glob", "hook-read", 10),
+              ("SessionStart", "compact", "hook-anchor", 10)]
+
+
+def hook_entry(script, name, timeout):
+    """Return the settings entry that runs `hk <name>`.
+
+    Exec form (command + args, no shell), so a space in the home folder's name cannot break it."""
+    python = "python" if os.name == "nt" else "python3"
+    return {"type": "command", "command": python,
+            "args": [script.replace("\\", "/"), name], "timeout": timeout}
+
+
+def is_hk_hook(hook, name):
+    """True if a settings hook entry runs `hk <name>`, in exec form or as one command string."""
+    words = [str(hook.get("command", ""))] + [str(arg) for arg in hook.get("args") or []]
+    text = " ".join(words)
+    return "hk.py" in text and name in text
+
+
+def hook_settings_problem(settings):
+    """Return why the hooks part of a settings file cannot be merged into safely, or '' if it can."""
+    if not isinstance(settings, dict):
+        return "it is not a JSON object"
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return '"hooks" is not an object'
+    for event, _, _, _ in HOOK_SPECS:
+        entries = hooks.get(event, [])
+        if not isinstance(entries, list):
+            return '"hooks.%s" is not a list' % event
+        for entry in entries:
+            inner = entry.get("hooks", []) if isinstance(entry, dict) else None
+            if not isinstance(inner, list) or not all(isinstance(hook, dict) for hook in inner):
+                return '"hooks.%s" has an entry of an unexpected shape' % event
+    return ""
+
+
+def merge_hk_hooks(settings, script):
+    """Add or refresh the two handoff hooks in a settings dict. Return one line per hook.
+
+    Every other hook is kept. An entry of ours that already matches is left alone, so running
+    this twice changes nothing."""
+    lines = []
+    hooks = settings.setdefault("hooks", {})
+    for event, matcher, name, timeout in HOOK_SPECS:
+        wanted = hook_entry(script, name, timeout)
+        entries = hooks.setdefault(event, [])
+        state = None
+        for entry in entries:
+            inner = entry.get("hooks", [])
+            for index, hook in enumerate(inner):
+                if not is_hk_hook(hook, name):
+                    continue
+                if hook == wanted and entry.get("matcher") == matcher:
+                    state = "already present"
+                else:
+                    inner[index] = wanted
+                    entry["matcher"] = matcher
+                    state = "updated"
+                break
+            if state:
+                break
+        if state is None:
+            entries.append({"matcher": matcher, "hooks": [wanted]})
+            state = "added"
+        lines.append("%s %s (%s): %s" % (event, name, matcher, state))
+    return lines
+
+
+def cmd_hook_install(args):
+    """hk hook-install: put hook-read and hook-anchor into a Claude settings file.
+
+    Default: the user's ~/.claude/settings.json, so the hooks run in every project (they do
+    nothing where the kit is not used). --project <dir> writes <dir>/.claude/settings.json."""
+    base = os.path.abspath(args.project) if args.project else os.path.expanduser("~")
+    path = os.path.join(base, ".claude", "settings.json")
+    settings = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                settings = json.load(fh)
+        except (OSError, ValueError):
+            raise HkError("%s is not readable JSON; fix it first, nothing changed" % path)
+    problem = hook_settings_problem(settings)
+    if problem:
+        raise HkError("%s: %s; fix it first, nothing changed" % (path, problem))
+    before = json.dumps(settings, sort_keys=True)
+    lines = merge_hk_hooks(settings, os.path.abspath(__file__))
+    if json.dumps(settings, sort_keys=True) != before:
+        if not os.path.isdir(os.path.dirname(path)):
+            os.makedirs(os.path.dirname(path))
+        if os.path.isfile(path):
+            shutil.copyfile(path, path + ".before-hk-hooks")
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(settings, fh, indent=2)
+            fh.write("\n")
+        os.replace(temporary, path)
+    emit("\n".join(lines + ["settings: %s" % path,
+                            "A running session picks the hooks up after a restart."]))
+    return 0
 
 
 # ---------------------------------------------------------------------- main
@@ -4245,7 +4387,7 @@ def share_row(root, cfg, row, extra):
     """Queue the numbers of this metrics row for pooling and flush in the background; silent on any failure."""
     module = kitshare_module()
     try:
-        module.queue(module.make_row("handoff", int(VERSION), share_fields(row, extra), remote_url(root, cfg)))
+        module.queue(module.make_row("handoff", release_number(), share_fields(row, extra), remote_url(root, cfg)))
         module.flush()
     except Exception:
         pass
@@ -4253,7 +4395,7 @@ def share_row(root, cfg, row, extra):
 
 REINSTALL = "hk: kitshare.py or schema.json is missing or broken; reinstall the kit with install.py."
 # Commands that run before the kitshare setup: read-only information and the two hooks (which then do nothing).
-NO_SETUP_COMMANDS = ("version", "doctor", "hook-read", "hook-anchor")
+NO_SETUP_COMMANDS = ("version", "doctor", "hook-read", "hook-anchor", "hook-install")
 
 
 def share_setup():
@@ -4335,9 +4477,10 @@ def cmd_doctor(args):
     last_cold = rows[-1]["coldstart"] if rows else "-"
     if rows and rows[-1].get("coldstart_model", "-") != "-":
         last_cold += " (%s)" % rows[-1]["coldstart_model"]
-    out = ["version: %s %s" % (VERSION, file_sha12(os.path.abspath(__file__))),
+    present = hooks_present(root)
+    out = ["version: %s" % version_text(),
            "installed copy: %s" % installed_copy_state(),
-           "hooks: %s" % hooks_present(root),
+           "hooks: %s" % (present if present == "yes" else "no (run: hk hook-install)"),
            "sharing: %s" % share,
            "last update check: %s" % last_check,
            "metrics rows: %d" % len(rows),
@@ -4443,6 +4586,9 @@ def build_parser():
     p.set_defaults(func=cmd_hook_read)
     p = sub.add_parser("hook-anchor", help="SessionStart (compact) hook")
     p.set_defaults(func=cmd_hook_anchor)
+    p = sub.add_parser("hook-install", help="add the two hooks to the user's Claude settings")
+    p.add_argument("--project", help="write <dir>/.claude/settings.json instead of the user's file")
+    p.set_defaults(func=cmd_hook_install)
     return parser
 
 

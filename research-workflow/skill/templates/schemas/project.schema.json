@@ -78,6 +78,33 @@
         "words"
       ]
     },
+    "endpoint": {
+      "type": "object",
+      "description": "Optional: the local model server. Without it, Ollama at its default address",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ollama",
+            "openai"
+          ],
+          "description": "openai = any OpenAI-compatible server (vLLM, llama.cpp server, LM Studio)"
+        },
+        "base_url": {
+          "type": "string",
+          "description": "Server address on this machine"
+        },
+        "model": {
+          "type": "string",
+          "description": "Model name used when bakeoff.py run is given no --model"
+        },
+        "api_key_env": {
+          "type": "string",
+          "description": "NAME of the environment variable holding the key; never the key"
+        }
+      }
+    },
     "phase": {
       "type": "string",
       "enum": [

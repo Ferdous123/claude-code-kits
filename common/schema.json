@@ -119,6 +119,17 @@
         "boot_budget_chars": {"min": 10000, "max": 60000},
         "handoff_budget_chars": {"min": 6000, "max": 20000}
       }
+    },
+    "usage-gate": {
+      "fields": {
+        "arms": {"type": "int", "min": 0, "max": 1000},
+        "soft_hits": {"type": "int", "min": 0, "max": 1000},
+        "hard_hits": {"type": "int", "min": 0, "max": 1000},
+        "pauses": {"type": "int", "min": 0, "max": 1000},
+        "resumes": {"type": "int", "min": 0, "max": 1000},
+        "auto_armed": {"type": "bool"}
+      },
+      "tuning": {}
     }
   }
 }

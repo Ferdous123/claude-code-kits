@@ -144,7 +144,8 @@ def cmd_index(project, a):
     print("keyword index: %d chunks (%d from pages, %d from cards)" % (
         len(chunks), sum(1 for c in chunks if c["kind"] == "page"), sum(1 for c in chunks if c["kind"] == "card")))
     if a.embed:
-        import ollama_api
+        import model_api
+        model_api.use_project(project)
         model = embed_model(project)
         if not model:
             print("The embed role has no model that passed its bake-off here: keyword search only (this is fine).")
@@ -163,14 +164,14 @@ def cmd_index(project, a):
         dim = meta["dim"] if meta else None
         for i in range(0, len(todo), 16):
             batch = todo[i:i + 16]
-            vecs = ollama_api.embed(model, [c["text"] for c in batch])
+            vecs = model_api.embed(model, [c["text"] for c in batch])
             dim = dim or len(vecs[0])
             for c, v in zip(batch, vecs):
                 rwlib.append_jsonl(vec_p, {"id": c["id"], "v": [round(x, 6) for x in v]})
             if not meta:
                 meta = {"model": model, "dim": dim, "built_on": rwlib.now_iso()}
                 rwlib.write_json(meta_p, meta)
-        ollama_api.unload(model)
+        model_api.unload(model)
         print("embeddings: %d new, %d already present (model %s, dimension %s)" % (len(todo), len(have), model, dim))
     return 0
 
@@ -181,7 +182,8 @@ def cmd_query(project, a):
     rank = [(i, s) for i, s in bm25_rank(bm, a.text, k=len(chunks)) if i in set(wanted)][:max(a.k * 3, 30)]
     mode = "keyword"
     if a.dense:
-        import ollama_api
+        import model_api
+        model_api.use_project(project)
         model = embed_model(project)
         meta = rwlib.read_json(project / "index" / "embed_meta.json")
         if not model or not meta:
@@ -190,7 +192,7 @@ def cmd_query(project, a):
             rwlib.die("The index was embedded by %s but the embed role is now %s. Rebuild the embeddings; mixing them gives nonsense." % (meta["model"], model))
         else:
             vecs = {r["id"]: r["v"] for r in rwlib.read_jsonl(project / "index" / "embed.jsonl")}
-            q = ollama_api.embed(model, [a.text])[0]
+            q = model_api.embed(model, [a.text])[0]
             dense = sorted(((i, cosine(q, vecs[chunks[i]["id"]])) for i in wanted if chunks[i]["id"] in vecs), key=lambda x: -x[1])[:max(a.k * 3, 30)]
             rank = rrf([rank, dense])
             mode = "keyword+dense (rank fusion)"

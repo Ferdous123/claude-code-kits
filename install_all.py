@@ -3,7 +3,7 @@
 
   python3 install_all.py [--dry-run] [--skip usage-gate,research-workflow,...]
 
-In order: the handoff installer (install.py), the orchestrate installer with --hook, usage-gate/install.py,
+In order: the handoff installer (install.py) with --hook, the orchestrate installer with --hook, usage-gate/install.py,
 and research-workflow (git-tracked files of research-workflow/skill/ copied to
 ~/.claude/skills/research-workflow/, sub-folders kept; without git, every file except hidden ones, .env*,
 *.key, *.pem and __pycache__). After each kit it records the kit's version and
@@ -47,7 +47,7 @@ def installer_command(kit):
     """The installer command for a kit, or None for research-workflow (copied here)."""
     python = sys.executable or "python3"
     if kit == "handoff":
-        return [python, str(REPO / "install.py")]
+        return [python, str(REPO / "install.py"), "--hook"]
     if kit == "orchestrate":
         return [python, str(REPO / "orchestrate" / "install.py"), "--hook"]
     if kit == "usage-gate":
@@ -77,6 +77,76 @@ def is_git_checkout():
     """True when REPO is the top of a git checkout (not, for example, an unpacked zip download)."""
     code, out = _git(["rev-parse", "--show-toplevel"])
     return code == 0 and Path(out.decode("utf-8").strip()).resolve() == REPO.resolve()
+
+
+FETCH_TIMEOUT_S = 20
+
+
+def checkout_state():
+    """(short commit, commits behind the upstream branch) of this checkout.
+
+    ("", 0) outside git. The upstream is fetched first; with no network, no upstream branch or no
+    git, behind is 0: an install is never blocked by something that cannot be checked."""
+    if not is_git_checkout():
+        return "", 0
+    code, out = _git(["rev-parse", "--short", "HEAD"])
+    commit = out.decode("utf-8", "replace").strip() if code == 0 else ""
+    try:
+        subprocess.run(["git", "-C", str(REPO), "fetch", "--quiet"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=FETCH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    code, out = _git(["rev-list", "--count", "HEAD..@{upstream}"])
+    try:
+        behind = int(out.decode("utf-8", "replace").strip()) if code == 0 else 0
+    except ValueError:
+        behind = 0
+    return commit, behind
+
+
+# Phrases another research skill may already answer to. Matching skills are named in a warning.
+RESEARCH_PHRASES = ("literature review", "research gap", "evidence card", "methodology mosaic")
+
+
+def skill_description(path):
+    """The `description:` line of a SKILL.md's frontmatter, lower case; "" when it cannot be read."""
+    try:
+        with open(str(path), "r", encoding="utf-8", errors="replace") as handle:
+            for number, line in enumerate(handle):
+                if line.lower().startswith("description:"):
+                    return line[len("description:"):].strip().lower()
+                if number > 40:
+                    break
+    except OSError:
+        pass
+    return ""
+
+
+def research_overlap(skills_dir=None):
+    """Names of other installed skills whose description claims a research-workflow phrase."""
+    skills_dir = Path(skills_dir) if skills_dir else Path.home() / ".claude" / "skills"
+    if not skills_dir.is_dir():
+        return []
+    found = []
+    for folder in sorted(skills_dir.iterdir()):
+        if folder.name == "research-workflow":
+            continue
+        description = skill_description(folder / "SKILL.md")
+        if any(phrase in description for phrase in RESEARCH_PHRASES):
+            found.append(folder.name)
+    return found
+
+
+def overlap_lines(kits):
+    """Warning lines when research-workflow is being installed beside a skill with the same triggers."""
+    if "research-workflow" not in kits:
+        return []
+    names = research_overlap()
+    if not names:
+        return []
+    return ["warning: research-workflow answers to some of the same requests as: {}. Claude then picks"
+            " between them by description. Keep one, or leave this kit out with --skip research-workflow."
+            .format(", ".join(names))]
 
 
 def _skipped_without_git(parts):
@@ -140,6 +210,9 @@ def describe(kit):
 
 def settings_lines(kits):
     lines = []
+    if "handoff" in kits:
+        lines.append("  handoff: PreToolUse hook for Read|Grep|Glob (read log and budget) and SessionStart"
+                     " hook after compaction (anchor)")
     if "orchestrate" in kits:
         lines.append("  orchestrate: SessionStart hook (output rules; starts the daily signed update of all kits)"
                      " and PreToolUse hook for Agent|Task (spawn check)")
@@ -177,6 +250,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Install every kit in this repository.")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     parser.add_argument("--skip", default="", help="comma-separated kits to leave out: " + ",".join(KITS))
+    parser.add_argument("--allow-stale", action="store_true",
+                        help="install although this checkout is behind its upstream branch")
     args = parser.parse_args(argv)
     try:
         skip = parse_skip(args.skip)
@@ -184,6 +259,15 @@ def main(argv=None):
         print("install_all: " + str(error))
         return 2
     kits = [kit for kit in KITS if kit not in skip]
+    commit, behind = checkout_state()
+    if behind and not args.allow_stale:
+        print("install_all: this checkout is {} commit(s) behind its upstream; it would install old kits."
+              " Run `git pull --ff-only` first, or pass --allow-stale.".format(behind))
+        return 2
+    if commit:
+        print("installing from commit {}{}".format(commit, " ({} behind upstream)".format(behind) if behind else ""))
+    for line in overlap_lines(kits):
+        print(line)
     if args.dry_run:
         print("plan (dry run, nothing changes):")
         for number, kit in enumerate(kits, 1):

@@ -45,6 +45,12 @@ One JSON object per event, one line. Keys and types are fixed per kit in `common
   `repo` (first 8 hex of sha256(install_id + remote-url); says "same project" without naming it).
 - kit fields: integers, floats, booleans and closed enums only. NO free text, paths, names, branch names,
   file names, URLs, usernames, model output. Enum values are listed in the schema; an unknown value is dropped.
+- `usage-gate` rows: counts since the session's previous row (`arms`, `soft_hits`, `hard_hits`, `pauses`,
+  `resumes`) and `auto_armed` (bool). Queued by `gate.py` at disarm and at the automatic resume after a reset,
+  never by its hook. `gate.py` is installed alone, so it uses the `kitshare.py` beside the handoff or
+  orchestrate kit (the first whose `schema.json` lists `usage-gate`) and sends nothing when there is none.
+  `kit_version` comes from `installed.json`; `repo` is the hash of an empty remote (the gate watches an account,
+  not a project). A session that is never disarmed and never paused queues no row.
 `kitshare.validate(row)` enforces this on the sending side; `pool.py` enforces it again on the receiving side.
 
 ## 4. Transport

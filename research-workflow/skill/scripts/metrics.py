@@ -77,6 +77,10 @@ def parse_measure(s):
     return m
 
 
+# A threshold that names no min_n needs at least this many items to say passed or failed.
+DEFAULT_MIN_N = 10
+
+
 def evaluate(m):
     """Fill value, interval, passed for one measure dict."""
     k, n = m["numerator"], m["denominator"]
@@ -84,7 +88,8 @@ def evaluate(m):
     out = {"name": m["name"], "numerator": k, "denominator": n, "value": round(k / n, 4),
            "ci_low": round(lo, 4), "ci_high": round(hi, 4), "threshold": m.get("threshold"), "op": m.get("op"), "min_n": m.get("min_n"), "passed": None}
     if "threshold" in m:
-        if n < m["min_n"]:
+        out["min_n"] = m.get("min_n") or DEFAULT_MIN_N
+        if n < out["min_n"]:
             out["passed"] = None
         elif m["op"] == ">=":
             out["passed"] = (k / n) >= m["threshold"]

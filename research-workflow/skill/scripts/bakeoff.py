@@ -8,7 +8,7 @@ Usage:
         start a REFERENCE pack from pages the user approved (Claude then writes gold.jsonl, the user spot-checks)
   bakeoff.py spotcheck --pack ID [--n 10] [--seed 1]  print random gold items for the user to look at
   bakeoff.py spotcheck-record --pack ID --checked N --by "Name"
-  bakeoff.py run --pack ID --model TAG [--role R] [--run-id RID]
+  bakeoff.py run --pack ID [--model TAG] [--role R] [--run-id RID]
         run the model over the pack, score it, append the result to evals/results.jsonl (resumable)
   bakeoff.py assign --role R --primary TAG [--secondary TAG2]
         give the role to models that PASSED (checked against evals/results.jsonl); refuses otherwise
@@ -36,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rwlib  # noqa: E402
-import ollama_api  # noqa: E402
+import model_api  # noqa: E402
 import metrics  # noqa: E402
 import check_cards  # noqa: E402
 import local_run  # noqa: E402
@@ -165,7 +165,7 @@ def run_embed(model, items, gold, outputs_path, resume):
     texts = {**P, **Q}
     for i in range(0, len(todo), 16):
         b = todo[i:i + 16]
-        for k, v in zip(b, ollama_api.embed(model, [texts[x] for x in b])):
+        for k, v in zip(b, model_api.embed(model, [texts[x] for x in b])):
             done[k] = v
             rwlib.append_jsonl(outputs_path, {"id": k, "v": [round(x, 6) for x in v]})
     d5 = f5 = kw5 = both = 0
@@ -225,10 +225,17 @@ def cmd_run(project, a):
     role = a.role or man["role"]
     if role != man["role"] and not (man["role"] == "embed" and role == "rerank"):
         rwlib.die("Pack %s is for role %s, not %s." % (a.pack, man["role"], role))
-    if not ollama_api.version(3):
-        rwlib.die("The local model server is not running (looked at %s). Start it and try again." % ollama_api.base_url())
-    if role != "embed" and not ollama_api.has_model(a.model) or (role == "embed" and not ollama_api.has_model(a.model)):
-        rwlib.die("Model %s is not installed in the runner. Ask the user to approve the download (size is in MACHINE.md), then install it." % a.model)
+    model = a.model or model_api.default_model()
+    if not model:
+        rwlib.die("Name a model with --model (or set endpoint.model in project.json).")
+    try:
+        model_api.tags()
+    except model_api.ModelError as exc:
+        rwlib.die(str(exc))
+    if not model_api.has_model(model):
+        rwlib.die("Model %s is not offered by the server at %s. With Ollama, ask the user to approve the download "
+                  "(size is in MACHINE.md), then install it." % (model, model_api.base_url()))
+    a.model = model
     num_ctx, min_tps = plan_ctx(project)
     rid = a.run_id or "R" + rwlib.now_iso()[:19].replace("-", "").replace(":", "").replace("T", "-")
     out_dir = project / "evals" / "runs" / rid
@@ -288,7 +295,7 @@ def cmd_run(project, a):
             ms, notes = score_navsum(items, gold, outputs)
         else:
             ms, notes = score_rerank(items, gold, outputs)
-    ollama_api.unload(a.model)
+    model_api.unload(a.model)
     thr = {t["measure"]: t for t in man["thresholds"]}
     measures = []
     for name, k, n in ms:
@@ -299,12 +306,12 @@ def cmd_run(project, a):
             continue
         m = {"name": "%s on pack %s v%s" % (name, a.pack, man["version"]), "numerator": k, "denominator": n}
         if name in thr:
-            m.update({"op": thr[name]["op"], "threshold": thr[name]["value"], "min_n": thr[name]["min_n"]})
+            m.update({"op": thr[name]["op"], "threshold": thr[name]["value"], "min_n": thr[name].get("min_n")})
         e = metrics.evaluate(m)
         if role == "rerank" and name == "rerank_recall_at_3":
             bk, bn = notes["_baseline"]
             e["baseline_value"] = round(bk / bn, 4) if bn else None
-            if bn and k / n <= bk / bn:
+            if e["passed"] is not None and bn and k / n <= bk / bn:
                 e["passed"] = False
         measures.append(e)
     speed = {"seconds_total": round(secs or (time.time() - t0), 2), "tokens_per_second": round(tokens / secs, 2) if secs and tokens else None, "calls": calls}
@@ -501,7 +508,7 @@ def main():
     p.add_argument("--by", required=True)
     p = sub.add_parser("run")
     p.add_argument("--pack", required=True)
-    p.add_argument("--model", required=True)
+    p.add_argument("--model", help="default: endpoint.model in project.json")
     p.add_argument("--role")
     p.add_argument("--run-id", dest="run_id")
     p = sub.add_parser("assign")
@@ -514,6 +521,7 @@ def main():
     sub.add_parser("show")
     a = ap.parse_args()
     project = rwlib.find_project(explicit=a.project)
+    model_api.use_project(project)
     f = {"packs": cmd_packs, "check-pack": cmd_check_pack, "reference-skeleton": cmd_skeleton, "spotcheck": cmd_spotcheck,
          "spotcheck-record": cmd_spotcheck_record, "run": cmd_run, "assign": cmd_assign, "unassign": cmd_unassign, "show": cmd_show}[a.cmd]
     return f(project, a)

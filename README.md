@@ -22,13 +22,40 @@ Written so an assistant given only this repository's link can follow it.
    python3 install_all.py
    ```
 
-   It runs, in order: `install.py` (handoff), `orchestrate/install.py --hook`, `usage-gate/install.py`, and
+   It runs, in order: `install.py --hook` (handoff), `orchestrate/install.py --hook`, `usage-gate/install.py`, and
    copies the git-tracked files of `research-workflow/skill/` (sub-folders kept). It stops at the first
    failure and shows that installer's output.
 2. Run setup **with the user**, once per machine: `python3 ~/.claude/skills/handoff/kitshare.py setup`.
    It needs the GitHub CLI logged in to the user's own account: the user runs `gh auth login` themselves.
    The assistant never asks for, types, reads or stores a password, token or code. Setup prints what is shared
    (see "Sharing and updates" below); handoff and orchestrate refuse to run until it is done.
+
+## Share it with a friend
+
+Send them this, to paste into Claude Code:
+
+    Install the kits from <this repository's link>: clone it, read its README, run
+    `python3 install_all.py`, then run the kitshare setup with me. I will run `gh auth login` myself.
+    From then on: start every session in a project with `hk boot`, end it with /handoff, and when the
+    handoff was missing something or a kit misbehaves, run `hk miss <tag>` and open an issue on that
+    repository with what you saw and the fix idea. No project text in the issue.
+
+They need Python 3.8+, git, and the GitHub CLI logged in to their own account. After that nothing more is
+needed from them: updates arrive signed, by themselves.
+
+### How it gets better, and from whose mistakes
+
+| Loop | What is learned | Who it reaches | When |
+|---|---|---|---|
+| Their own project | `hk miss`, the cold-start test and `hk tune` turn each handoff's faults into read-map changes and learned notes (`docs/HK_LEARNED.md`); `orc learn` does the same for agent work | that project and that user only; the text never leaves the machine | every handoff |
+| Pooled numbers | each handoff and each `orc close` sends one row of numbers under the user's own GitHub account; a daily job pools them into `pool/summary.json` and `pool/tuning.json` | every install: the budgets and limits in `tuning.json` are fetched with the daily update check | from the day **three different GitHub accounts** have sent rows; before that `tuning.json` stays empty |
+| Issues | a fault a number cannot describe: what was seen, on which system, a fix idea | every install, through a fix and a signed release | when the maintainer fixes it |
+
+So a friend's mistakes improve their own handoffs at once, move everyone's limits once three accounts send, and
+change the kit's rules only through an issue. Mistake text is never pooled: only counts and closed choices are.
+
+For the maintainer: `gh issue list` shows what friends raised ([telemetry] issues are the number rows; leave them
+open), `pool/summary.json` shows medians per released version, and `pool/excluded.json` leaves an account out.
 
 What is installed:
 
@@ -39,7 +66,9 @@ What is installed:
 | usage-gate | `~/.claude/usage-gate/` (script) and `~/.claude/skills/usage-gate/` (skill) |
 | research-workflow | `~/.claude/skills/research-workflow/` |
 
-Settings entries added to `~/.claude/settings.json` (every other entry is kept): orchestrate adds a
+Settings entries added to `~/.claude/settings.json` (every other entry is kept): handoff adds a `PreToolUse`
+hook for `Read|Grep|Glob` (`hk.py hook-read`) and a `SessionStart` hook after compaction (`hk.py hook-anchor`);
+orchestrate adds a
 `SessionStart` hook (`orc.py hook-session`: the output rules, and the daily update of all kits) and a
 `PreToolUse` hook for `Agent|Task` (`orc.py hook-spawn`); usage-gate adds `PreToolUse` and `PostToolUse`
 hooks (matcher `*`, `usage-gate/gate.py hook`). Installed versions are recorded in
@@ -55,7 +84,7 @@ hooks (matcher `*`, `usage-gate/gate.py hook`). Installed versions are recorded 
 - **Roll back:** `python3 ~/.claude/skills/handoff/kitshare.py rollback <kit>` restores the previous version
   and holds the bad one back (a newer release still installs).
 - **Uninstall:** delete the kit folders above and `~/.claude/kits/`, then remove from `~/.claude/settings.json`
-  the hook entries whose command contains `orc.py` or `usage-gate/gate.py`.
+  the hook entries that name `hk.py`, `orc.py` or `usage-gate/gate.py`.
 
 Maintainer: after any change, `python3 common/ship.py` (push, release every changed kit, signed, push again;
 `--dry-run` shows the plan).
@@ -146,6 +175,7 @@ Details are in [docs/SPEC.md](docs/SPEC.md); file formats are in `skill/handoff/
 | `version` | Prints the tool version and a short hash of `hk.py`. |
 | `hook-read` | Hook for `PreToolUse` on `Read|Grep|Glob`: tracks reading against a budget. |
 | `hook-anchor` | Hook for `SessionStart` after compaction: re-prints the anchor and the next step. |
+| `hook-install` | Adds both hooks to the user's `~/.claude/settings.json` (or `--project <dir>`); keeps other hooks; safe to run again. |
 
 ### What the checker cannot catch
 

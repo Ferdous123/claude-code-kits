@@ -3,13 +3,16 @@
 
 Copies SKILL.md, FORMAT.md and hk.py (skill/handoff/) with kitshare.py and schema.json (common/) to
 ~/.claude/skills/handoff/, or to <dir>/.claude/skills/handoff/ with --project <dir>. Running it again
-changes only what differs, and it prints what it changed and the kitshare setup command. Standard library only; works on Windows.
+changes only what differs, and it prints what it changed and the kitshare setup command. With --hook it also
+adds the kit's two hooks (read log and budget, anchor after compaction) to the matching settings.json, keeping
+every other hook. Standard library only; works on Windows.
 """
 
 import argparse
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,9 +67,19 @@ def record_version(target):
     kitshare.record_install("handoff", version, target, ref)
 
 
+def install_hooks(target, project):
+    """Run the installed copy's `hk hook-install`, so the hooks point at the copy that updates itself."""
+    command = [sys.executable or "python3", os.path.join(target, "hk.py"), "hook-install"]
+    if project:
+        command += ["--project", os.path.abspath(project)]
+    return subprocess.call(command)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install the handoff kit.")
     parser.add_argument("--project", help="install into <dir>/.claude/skills/handoff instead of the user folder")
+    parser.add_argument("--hook", action="store_true",
+                        help="add the read hook and the anchor hook to settings.json")
     args = parser.parse_args(argv)
     missing = [rel for rel, _ in FILES if not os.path.isfile(os.path.join(HERE, rel))]
     if missing:
@@ -78,6 +91,9 @@ def main(argv=None):
         print(line)
     if not args.project:
         record_version(target)
+    if args.hook and install_hooks(target, args.project) != 0:
+        sys.stderr.write("install.py: the hooks were not added (see the line above)\n")
+        return 1
     print("handoff kit in %s: %s" % (target, "%d file(s) changed" % len(changes) if changes else "up to date"))
     print("Once per machine, with the user (the kit does not run without it): python3 %s setup"
           % os.path.join(target, "kitshare.py"))

@@ -1104,7 +1104,7 @@ class TestHooks(HookCase):
         self.assertEqual(code, 0)
         data = json.loads(out)["hookSpecificOutput"]
         self.assertEqual(data["hookEventName"], "PreToolUse")
-        self.assertEqual(data["permissionDecision"], "allow")
+        self.assertNotIn("permissionDecision", data)  # context only: never approves a read
         self.assertEqual(data["additionalContext"],
                          "Read budget: 1000 of 1000 characters read by the main session. "
                          "Hand off at the next clean point, or delegate further reading.")
@@ -1130,6 +1130,71 @@ class TestHooks(HookCase):
         code, out, err = self.hook("hook-read", {"cwd": self.tmp, "tool_name": "Read",
                                                  "tool_input": {"file_path": "x"}})
         self.assertEqual((code, out, err), (0, "", ""))
+
+    def test_hooks_do_nothing_in_a_project_without_the_kit(self):
+        """In a git repository with no hk.json and no handoff file both hooks change nothing."""
+        import subprocess
+        other = os.path.join(self.tmp, "plain")
+        os.makedirs(other)
+        subprocess.run(["git", "init", "-q", other], check=True)
+        with open(os.path.join(other, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x" * 50)
+        event = {"session_id": "s", "cwd": other, "hook_event_name": "PreToolUse",
+                 "tool_name": "Read", "tool_input": {"file_path": os.path.join(other, "a.txt")}}
+        self.assertEqual(self.hook("hook-read", event), (0, "", ""))
+        self.assertEqual(self.hook("hook-anchor", {"cwd": other}), (0, "", ""))
+        self.assertFalse(os.path.exists(os.path.join(other, ".hk")))
+
+    def test_hook_install_adds_both_hooks_once_and_keeps_others(self):
+        """hook-install writes both hooks in exec form, keeps other hooks, and is idempotent."""
+        import json
+        target = os.path.join(self.tmp, "proj with space")
+        os.makedirs(os.path.join(target, ".claude"))
+        path = os.path.join(target, ".claude", "settings.json")
+        other = {"matcher": "*", "hooks": [{"type": "command", "command": "other-tool"}]}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"model": "x", "hooks": {"PreToolUse": [other]}}, fh)
+        code, out, _ = self.p.hk("hook-install", "--project", target)
+        self.assertEqual(code, 0)
+        self.assertIn("PreToolUse hook-read (Read|Grep|Glob): added", out)
+        self.assertIn("SessionStart hook-anchor (compact): added", out)
+        with open(path, "r", encoding="utf-8") as fh:
+            first = fh.read()
+        data = json.loads(first)
+        self.assertEqual(data["model"], "x")
+        self.assertEqual(data["hooks"]["PreToolUse"][0], other)
+        read_hook = data["hooks"]["PreToolUse"][1]["hooks"][0]
+        self.assertEqual(read_hook["args"][1], "hook-read")
+        self.assertTrue(read_hook["args"][0].endswith("hk.py"))
+        self.assertEqual(data["hooks"]["SessionStart"][0]["matcher"], "compact")
+        code, out, _ = self.p.hk("hook-install", "--project", target)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("already present"), 2)
+        with open(path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), first)
+
+    def test_hook_install_refreshes_an_old_entry_and_refuses_bad_settings(self):
+        """An old string-form entry of ours is replaced, not doubled; broken JSON is left untouched."""
+        import json
+        target = os.path.join(self.tmp, "old")
+        os.makedirs(os.path.join(target, ".claude"))
+        path = os.path.join(target, ".claude", "settings.json")
+        old = {"matcher": "Read", "hooks": [{"type": "command", "command": "python3 /gone/hk.py hook-read"}]}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"hooks": {"PreToolUse": [old]}}, fh)
+        code, out, _ = self.p.hk("hook-install", "--project", target)
+        self.assertEqual(code, 0)
+        self.assertIn("hook-read (Read|Grep|Glob): updated", out)
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(len(data["hooks"]["PreToolUse"]), 1)
+        self.assertEqual(data["hooks"]["PreToolUse"][0]["matcher"], "Read|Grep|Glob")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        code, _, err = self.p.hk("hook-install", "--project", target)
+        self.assertNotEqual(code, 0)
+        with open(path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{not json")
 
     def test_hook_anchor_prints_anchor_and_row_1(self):
         """hook-anchor prints Anchor, the Main line, row 1 of Next and the reminder."""

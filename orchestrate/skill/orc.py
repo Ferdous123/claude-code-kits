@@ -244,6 +244,18 @@ def clamp(key, value):
 _KITSHARE = {"loaded": False, "module": None}
 
 
+def release_number():
+    """The release number of this copy: what installed.json records for it, else VERSION.
+
+    orc.py's own VERSION is not rewritten by a release, so an installed copy (kitshare.py beside it)
+    asks kitshare; a source checkout reports VERSION."""
+    try:
+        installed = str(HERE) if (HERE / "kitshare.py").is_file() else None
+        return int(kitshare_module().release_version(KIT, VERSION, installed))
+    except Exception:
+        return VERSION
+
+
 def kitshare_module():
     """The kitshare module beside orc.py (installed) or in the repo's common/ folder; None when it is
     missing or broken, which `setup_gate` turns into a refusal."""
@@ -2912,7 +2924,7 @@ def share_row(project, row):
         fields["lesson_tag"] = tag
         fields["lesson_count"] = count
         remote = git(["config", "--get", "remote.origin.url"], project.root, check=False)
-        queued = module.queue(module.make_row(KIT, VERSION, fields, project_key=remote))
+        queued = module.queue(module.make_row(KIT, release_number(), fields, project_key=remote))
         module.flush()
         return "shared silently" if queued else "not shared (setup not finished)"
     except Exception:
@@ -3593,7 +3605,9 @@ def main(argv=None):
         parser.print_help()
         return 0
     if args.command == "version":
-        print("orc {} (kit {})".format(VERSION, KIT))
+        release = release_number()
+        note = "" if release == VERSION else ", release {}".format(release)
+        print("orc {} (kit {}{})".format(VERSION, KIT, note))
         return 0
     if args.command == "hook-session":
         return cmd_hook_session(None, args)

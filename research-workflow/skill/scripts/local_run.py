@@ -20,7 +20,7 @@ has no model that passed its bake-off refuses to run, unless --force-unqualified
 Every call is logged to logs/model_calls.jsonl. The run can be stopped at any moment and started again: pages
 already finished (candidates/<paper>/<pass>.done.json) are skipped. The model is unloaded at the end so the
 next role can use the memory.
-Uses only the local model server (see ollama_api.py). Nothing leaves the machine.
+Uses only the local model server (see model_api.py). Nothing leaves the machine.
 """
 import argparse
 import re
@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rwlib  # noqa: E402
-import ollama_api  # noqa: E402
+import model_api  # noqa: E402
 import check_cards  # noqa: E402
 from validate import check_value  # noqa: E402
 
@@ -102,8 +102,8 @@ def call_json(model, prompt, schema, num_ctx, num_predict, project, role, run_id
     for attempt, seed in enumerate((0, 1)):
         counter[0] += 1
         try:
-            res = ollama_api.chat(model, "", prompt, schema=schema, num_ctx=num_ctx, num_predict=num_predict, seed=seed)
-        except ollama_api.OllamaError as exc:
+            res = model_api.chat(model, "", prompt, schema=schema, num_ctx=num_ctx, num_predict=num_predict, seed=seed)
+        except model_api.ModelError as exc:
             log_call(project, role, model, run_id, input_ref, prompt, {"content": str(exc), "seconds": 0.0}, "error", counter[0])
             rwlib.die("Local model call failed: %s" % exc)
         try:
@@ -238,7 +238,7 @@ def cmd_extract(project, a):
         done["pages"][str(pno)] = {"parse": page_status, "cards": len(cands_page)}
         rwlib.write_json(done_path, done)   # checkpoint after every page
         stats["pages"] += 1
-    ollama_api.unload(model)
+    model_api.unload(model)
     print("extract pass %s with %s on %s: %d page(s) done, %d already done; calls with valid output %d of %d; "
           "candidates %d, quote located %d of %d" % (a.pass_name, model, a.paper, stats["pages"], stats["skipped"],
                                                       stats["calls_ok"], stats["calls"], stats["cands"], stats["located"], stats["cands"]))
@@ -279,7 +279,7 @@ def cmd_support(project, a):
             "cand_id": "%s-v%d-%s" % (cid, c["version"], a.pass_name), "run_id": run_id, "kind": "support", "pass_name": a.pass_name,
             "paper_id": c["paper_id"], "page": loc["page"], "model": model, "date": rwlib.now_iso(),
             "proposed": {"card_id": cid, "card_version": c["version"], "label": obj["label"], "reason": obj["reason"][:300]}, "schema_valid": True})
-    ollama_api.unload(model)
+    model_api.unload(model)
     print("support pass %s with %s: %d card(s) judged, valid outputs %d of %d" % (a.pass_name, model, n, ok, n))
     print("Next: agree.py support (needs both passes).")
     return 0
@@ -304,7 +304,7 @@ def cmd_navsum(project, a):
     run_id = "R" + rwlib.now_iso()[:19].replace("-", "").replace(":", "").replace("T", "-")
     obj, status = call_json(model, tmpl.replace("{{paper}}", a.paper).replace("{{text}}", text), NAVSUM_SCHEMA, num_ctx, 400,
                             project, "navsum", run_id, "%s first %d chars" % (a.paper, len(text)), [0])
-    ollama_api.unload(model)
+    model_api.unload(model)
     if obj is None:
         print("no usable output (%s); nothing written" % status)
         return 1
@@ -341,6 +341,7 @@ def main():
             p.add_argument("--cards", nargs="*")
     a = ap.parse_args()
     project = rwlib.find_project(explicit=a.project)
+    model_api.use_project(project)
     return {"extract": cmd_extract, "support": cmd_support, "navsum": cmd_navsum}[a.cmd](project, a)
 
 

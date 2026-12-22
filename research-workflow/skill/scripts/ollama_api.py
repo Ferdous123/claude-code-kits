@@ -11,8 +11,13 @@ import urllib.error
 import urllib.request
 
 
+configured_url = None   # set by model_api from the project's endpoint setting
+
+
 def base_url():
-    """Server address from OLLAMA_HOST or the default."""
+    """Server address from the project setting, OLLAMA_HOST or the default."""
+    if configured_url:
+        return configured_url
     h = os.environ.get("OLLAMA_HOST", "").strip() or "127.0.0.1:11434"
     h = h.replace("0.0.0.0", "127.0.0.1")
     if not h.startswith("http"):

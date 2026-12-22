@@ -29,10 +29,11 @@ Rules below are binding unless the owner says otherwise; an owner instruction al
 ## 3. Models
 | Kind of work | Model |
 |---|---|
-| judgement: design, statistics, rules of an engine, high-risk or final review, the plan itself | strongest available to the lead |
-| building from a card, normal review | middle (Sonnet), or Opus when the card needs judgement |
-| lookups, renames, running checks, mechanical edits | smallest (Haiku) |
+| judgement: design, statistics, rules of an engine, high-risk or final review | Opus 5.6 (`claude-opus-5-6`); the plan itself stays with the lead |
+| building from a card, normal review | Sonnet 5.6 (`claude-sonnet-5-6`), or Opus 5.6 when the card needs judgement |
+| lookups, renames, running checks, mechanical edits | Haiku (`claude-haiku-5-5`) where it is enough; Sonnet 5.6 when the step needs any reasoning |
 | proof (red/green, scope, merge checks, bulk extraction) | script or local model, no tokens |
+- **Sonnet means Sonnet 5.6 and Opus means Opus 5.6, always.** Name the model on every spawn (`haiku`, `sonnet` or `opus`; where a full id is asked for, `claude-sonnet-5-6` or `claude-opus-5-6`). Never an older Sonnet or Opus. Haiku only for mechanical work. If a spawn falls back to another version, stop and tell the owner; do not carry on with it.
 - **Fable:** only for UI design cards, and only after asking the owner each time (one line: which card, why). On yes run `orc fable-ok <card>`; the token is for that card and one spawn only. Without it the spawn hook asks the owner in a dialog (10-minute limit): Allow counts as the yes; no answer means opus (see 5). Fable writes the design; Opus or Sonnet implement it from that design.
 - Do not send judgement to a cheap model to save tokens: a wrong design costs more than it saved.
 - Two failed rounds on one model (`orc round <card> fail`): move one model up with the failing log. Never a third try on the same model. If asked "are you looping?", answer with the agent's commits and last activity.

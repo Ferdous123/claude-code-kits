@@ -15,7 +15,7 @@ You bring papers (PDFs or text). Every fact becomes an evidence card with a loca
 - Claude Code, with the skill folder installed as described below.
 - Python 3.8 or newer. All scripts use the standard library only; each has `--help`.
 - Reading PDFs needs PyMuPDF, which `setup_env.py install` puts in a private virtual environment inside the skill's cache folder (needs internet access and pip; no administrator rights, no compiler). Text files need nothing extra.
-- Local models are optional. The runner the skill is written for is Ollama (address from `OLLAMA_HOST`, default `127.0.0.1:11434`). Without a runner, every role stays on Claude.
+- Local models are optional. The default runner is Ollama (address from `OLLAMA_HOST`, default `127.0.0.1:11434`); for an OpenAI-compatible server see below. Without a runner, every role stays on Claude.
 
 ## Install
 
@@ -45,6 +45,16 @@ Say the trigger word for a phase, or just describe the task. Phases are gated; a
 | `rw start`, `rw handoff`, `rw status`, `rw gate`, `rw check` | session start, session end, status report, check the current gate, run validate, card and wording checks |
 
 All state is in files in your project folder. `SKILL.md` has the full phase table, the gates and the hard rules.
+
+## Using vLLM, llama.cpp server or LM Studio
+
+Ollama is the default. For an OpenAI-compatible server, add this to your project's `project.json`:
+
+```json
+"endpoint": {"kind": "openai", "base_url": "http://127.0.0.1:8000", "model": "NAME", "api_key_env": "VARIABLE_NAME"}
+```
+
+`api_key_env` is optional and holds the name of an environment variable, never the key. The address must be on this machine. Machine detection (`MACHINE.md`) still looks only for Ollama. To check the client and the test gate without a model, run `python scripts/selftest.py` in the skill folder.
 
 ## What is in the folder
 
