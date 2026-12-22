@@ -1,14 +1,43 @@
 """Gate state machine tests. Isolated: HOME points at a temp folder, usage is faked, notifications are quiet."""
-import http.server, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, http.server, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 
 GATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gate.py")
 SID = "test-sess"
 
 
+try:
+    import fcntl
+except ImportError:  # Windows: gate.py uses a lock file there
+    fcntl = None
+
+
+def hold_lock(path):
+    """Hold gate.py's lock on `path` as another live process would. Returns the function that releases it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if fcntl:
+        f = open(path, "a+")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f.close  # closing the file releases the lock; twice is harmless
+    lock_file = path + ".lk"
+    with open(lock_file, "w") as f:
+        f.write("held by the test")
+    os.utime(lock_file, (time.time() + 3600, time.time() + 3600))  # never old enough to be taken over
+
+    def release():
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock_file)
+    return release
+
+
+def home_env(home):
+    """The variables that make `~` point at `home`: HOME, and USERPROFILE on Windows."""
+    return {"HOME": home, "USERPROFILE": home}
+
+
 class GateBase(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="ug home ")
-        self.env = dict(os.environ, HOME=self.home, USAGE_GATE_QUIET="1", USAGE_GATE_TEST="1", CLAUDE_CODE_SESSION_ID=SID)
+        self.env = dict(os.environ, **home_env(self.home), USAGE_GATE_QUIET="1", USAGE_GATE_TEST="1", CLAUDE_CODE_SESSION_ID=SID)
         self.env.pop("CLAUDE_CODE_ACCOUNT_UUID", None)
         self.env.pop("CLAUDE_CONFIG_DIR", None)
         self.env.pop("KITS_HOME", None)  # shared rows, if any, stay inside the temp HOME
@@ -508,7 +537,8 @@ class TelegramTest(TelegramBase):
         os.chmod(self.conf, 0o644)
         FakeTelegram.updates = [{"message": {"chat": {"id": 7, "type": "private", "first_name": "A"}}}]
         self.assertEqual(self.setup().returncode, 0)
-        self.assertEqual(oct(os.stat(self.conf).st_mode & 0o777), "0o600")
+        if os.name == "posix":  # Windows has no such mode bits
+            self.assertEqual(oct(os.stat(self.conf).st_mode & 0o777), "0o600")
 
     def test_setup_ignores_groups_and_dedupes(self):
         FakeTelegram.updates = [
@@ -648,7 +678,7 @@ class CommandTest(TelegramBase):
 
     def other_machine(self, name="box2", sid=SID2):
         home = tempfile.mkdtemp()
-        env = dict(self.env, HOME=home, CLAUDE_CODE_SESSION_ID=sid)
+        env = dict(self.env, **home_env(home), CLAUDE_CODE_SESSION_ID=sid)
         conf = os.path.join(home, ".claude", "usage-gate", "telegram.json")
         os.makedirs(os.path.dirname(conf))
         with open(conf, "w") as f:
@@ -664,14 +694,10 @@ class CommandTest(TelegramBase):
             return json.load(f)
 
     def test_poll_helper_retries_while_a_poll_child_holds_the_poll_lock(self):
-        import fcntl
         self.arm()
         self.upd("/pause")
-        path = os.path.join(self.home, ".claude", "usage-gate", "telegram-poll.lock")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        f = open(path, "a+")
-        fcntl.flock(f, fcntl.LOCK_EX)
-        threading.Timer(1.5, lambda: (fcntl.flock(f, fcntl.LOCK_UN), f.close())).start()
+        release = hold_lock(os.path.join(self.home, ".claude", "usage-gate", "telegram-poll.lock"))
+        threading.Timer(1.5, release).start()
         self.poll()
         self.assertEqual(self.sess()["phase"], "packing")
 
@@ -817,16 +843,29 @@ class CommandTest(TelegramBase):
         self.assertEqual(len(FakeTelegram.gets), 1)
 
     def test_conflict_409_backs_off(self):
+        # The stamp of the next poll is read and written here, never waited for: a computer that sleeps during a
+        # wait (seen 2026-12-22) comes back with the back-off long over.
+        stamp = os.path.join(self.home, ".claude", "usage-gate", "telegram-polled")
+
+        def set_stamp(when):
+            with open(stamp, "w") as f:
+                f.write(str(when))
         self.arm()
         FakeTelegram.code = 409
         self.env["USAGE_GATE_POLL_INTERVAL"] = "1"
-        self.poll()
+        before = time.time()
+        self.poll_once()
+        with open(stamp) as f:
+            self.assertGreaterEqual(float(f.read()), before + 45)
         FakeTelegram.code = 0
         self.upd("/off")
-        time.sleep(1.5)                                   # past the normal interval, inside the back-off
-        self.poll()
+        set_stamp(time.time() + 86400)                    # inside a back-off
+        self.poll_once()
         self.assertEqual(FakeTelegram.gets, [])
         self.assertTrue(self.sess()["armed"])
+        set_stamp(time.time() - 2)                        # the back-off is over
+        self.poll_once()
+        self.assertFalse(self.sess()["armed"])
 
     def test_unarmed_machine_stays_silent_on_commands(self):
         self.upd("/stop")
@@ -1057,15 +1096,11 @@ class CommandTest(TelegramBase):
 
 
 # ---------- Linux / Windows port (D10, D12) ----------
-def load_gate(home, platform=None):
+def load_gate(home):
     """Import gate.py as a fresh module with HOME (and USERPROFILE) pointing at `home`."""
     import importlib.util
-    old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "USAGE_GATE_PLATFORM")}
+    old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
     os.environ["HOME"] = os.environ["USERPROFILE"] = home
-    if platform:
-        os.environ["USAGE_GATE_PLATFORM"] = platform
-    else:
-        os.environ.pop("USAGE_GATE_PLATFORM", None)
     try:
         spec = importlib.util.spec_from_file_location("gate_under_test", GATE)
         m = importlib.util.module_from_spec(spec)
@@ -1498,6 +1533,25 @@ class LauncherTest(GateBase):
             if bad:
                 self.assertNotIn(bad, out)
 
+    def test_windows_messages_name_an_absolute_path_and_the_hook_accepts_it(self):
+        """PowerShell and cmd do not expand `~`; the printed command must run there and pass the gate."""
+        self.arm()
+        self.env["USAGE_GATE_PLATFORM"] = "win32"
+        out = self.cmd("pause", fake="50,82")
+        gate = os.path.join(self.home, ".claude", "usage-gate", "gate.py").replace("\\", "/")
+        command = 'python -I "%s" wait' % gate
+        self.assertIn("`%s`" % command, out)
+        self.assertNotIn("~/.claude/usage-gate/gate.py", out)
+        for tool in ("Bash", "PowerShell"):
+            self.assertEqual(self.hook("50,99", tool, ti={"command": command})[0], "allow")
+            for bad in (command + "; ls", 'python -I "%s x" wait' % gate, 'python -I "/other/gate.py" wait'):
+                self.assertEqual(self.hook("50,99", tool, ti={"command": bad})[0], "deny", bad)
+
+    def test_powershell_is_gated_like_bash(self):
+        self.arm()
+        self.assertEqual(self.hook("50,82", "PowerShell", ti={"command": "claude -p hi"})[0], "deny")
+        self.assertEqual(self.hook("10,10", "PowerShell", ti={"command": "$env:USAGE_GATE_TEST=1"})[0], "deny")
+
     def test_soft_hook_message_uses_injected_platform(self):
         self.arm()
         self.env["USAGE_GATE_PLATFORM"] = "win32"
@@ -1509,14 +1563,16 @@ class LauncherTest(GateBase):
 class PrivateWriteTest(GateBase):
     def test_writes_survive_a_missing_fchmod_and_stay_600_on_posix(self):
         g = load_gate(self.home)
-        saved = os.fchmod
-        del os.fchmod
+        saved = getattr(os, "fchmod", None)  # Windows has none before Python 3.13
+        if saved:
+            del os.fchmod
         try:
             p = os.path.join(self.home, "x", "telegram.json")
             g.write_private_json(p, {"token": "t"})
             g.wjson(os.path.join(self.home, "x", "s.json"), {"a": 1})
         finally:
-            os.fchmod = saved
+            if saved:
+                os.fchmod = saved
         self.assertEqual(json.load(open(p)), {"token": "t"})
         if os.name == "posix":
             self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
@@ -1601,9 +1657,6 @@ class FallbackLockTest(GateBase):
         self.assertTrue(json.load(open(g.sess_path("ok")))["armed"])
 
 
-import fcntl as _fcntl
-
-
 class BusyLockTest(TelegramBase):
     upd, run_gate = CommandTest.upd, CommandTest.run_gate
     poll = CommandTest.poll_once  # these tests hold a lock on purpose: one poll, the update must stay unhandled
@@ -1615,11 +1668,9 @@ class BusyLockTest(TelegramBase):
         self.uid = 1000
 
     def hold(self):
-        p = os.path.join(self.home, ".claude", "usage-gate", "sessions", SID + ".json.lock")
-        f = open(p, "a+")
-        _fcntl.flock(f, _fcntl.LOCK_EX)
-        self.addCleanup(f.close)
-        return f
+        release = hold_lock(os.path.join(self.home, ".claude", "usage-gate", "sessions", SID + ".json.lock"))
+        self.addCleanup(release)
+        return release
 
     def test_hook_still_gates_when_the_session_lock_is_busy(self):
         self.env["USAGE_GATE_LOCK_TIMEOUT"] = "0.3"
@@ -1647,12 +1698,12 @@ class BusyLockTest(TelegramBase):
     def test_failed_apply_does_not_advance_the_update_id_and_is_retried(self):
         self.env["USAGE_GATE_LOCK_TIMEOUT"] = "0.3"
         self.arm()
-        f = self.hold()
+        release = self.hold()
         self.upd("/stop")
         self.poll()
         last = os.path.join(self.home, ".claude", "usage-gate", "telegram-last.json")
         self.assertFalse(os.path.exists(last))
-        _fcntl.flock(f, _fcntl.LOCK_UN)
+        release()
         self.poll()
         self.assertEqual(self.sess().get("manual"), "stop")
         self.assertTrue(os.path.exists(last))
@@ -1669,11 +1720,11 @@ class BusyLockTest(TelegramBase):
         self.env["USAGE_GATE_LOCK_TIMEOUT"] = "0.3"
         self.arm()
         self.arm2()
-        f = self.hold()  # SID busy; SID2 sorts first and is applied before the failure
+        release = self.hold()  # SID busy; SID2 sorts first and is applied before the failure
         self.upd("/stop")
         self.poll()
         self.assertEqual(len(FakeTelegram.sent), 1)
-        _fcntl.flock(f, _fcntl.LOCK_UN)
+        release()
         self.poll()
         self.assertEqual(len(FakeTelegram.sent), 2)  # only SID's reply is new
         self.assertEqual(self.sess().get("manual"), "stop")
@@ -1732,10 +1783,10 @@ class KeychainChoiceTest(GateBase):
         os.makedirs(os.path.join(self.home, ".claude"))
         with open(os.path.join(self.home, ".claude", ".credentials.json"), "w") as f:
             json.dump({"claudeAiOauth": {"accessToken": "FILE"}}, f)
-        g = load_gate(self.home, platform="darwin")
-        os.environ.pop("USAGE_GATE_NO_KEYCHAIN", None)
+        g = load_gate(self.home)
         fake = mock.Mock(returncode=0, stdout=json.dumps({"claudeAiOauth": {"accessToken": "KEYCHAIN"}}))
-        with mock.patch.object(g.shutil, "which", return_value="/usr/bin/security"), \
+        with mock.patch.object(g, "platform", return_value="darwin"), \
+                mock.patch.object(g.shutil, "which", return_value="/usr/bin/security"), \
                 mock.patch.object(g.subprocess, "run", return_value=fake):
             self.assertEqual(g.kc_read("x")["claudeAiOauth"]["accessToken"], "KEYCHAIN")
         with mock.patch.object(g, "platform", return_value="linux"):
@@ -1788,6 +1839,11 @@ class InstallerTest(GateBase):
             json.dump({"theme": "dark", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [other]},
                                                                 {"matcher": "*", "hooks": [old]}]}}, f)
 
+    def interpreter(self):
+        """The interpreter the installer should name: an unversioned one from PATH, as the shell needs it."""
+        found = shutil.which("python" if os.name == "nt" else "python3") or sys.executable
+        return found.replace("\\", "/") if os.name == "nt" else found
+
     def install(self):
         return subprocess.run([sys.executable, INSTALL], env=self.env, capture_output=True, text=True, timeout=60)
 
@@ -1806,9 +1862,9 @@ class InstallerTest(GateBase):
         self.assertIn("echo other-hook", pre)
         ours = [c for c in pre if "gate.py" in c]
         self.assertEqual(len(ours), 1)
-        self.assertTrue(ours[0].startswith('"%s" ' % (shutil.which("python3") or sys.executable)), ours[0])
+        self.assertTrue(ours[0].startswith('"%s" ' % self.interpreter()), ours[0])
         self.assertIn(gate.replace("\\", "/"), ours[0])
-        self.assertNotIn("~", ours[0])
+        self.assertNotIn("~/", ours[0])  # not a bare "~": Windows short folder names hold one (RUNNER~1)
         self.assertNotIn("python3 -I", ours[0])
         self.assertEqual(len([c for c in self.cmds("PostToolUse") if "gate.py" in c]), 1)
         self.assertEqual(json.load(open(self.settings))["theme"], "dark")
@@ -1828,8 +1884,7 @@ class InstallerTest(GateBase):
     def test_interpreter_is_not_a_pinned_versioned_path(self):
         self.install()
         ours = [c for c in self.cmds("PreToolUse") if "gate.py" in c][0]
-        want = shutil.which("python3") or sys.executable
-        self.assertTrue(ours.startswith('"%s" ' % want), ours)
+        self.assertTrue(ours.startswith('"%s" ' % self.interpreter()), ours)
 
     @unittest.skipIf(os.name == "nt", "posix PATH layout")
     def test_python_from_a_venv_or_shims_dir_is_skipped(self):
@@ -2141,9 +2196,16 @@ class ReexecTest(CommandTest):
         while time.time() < end:
             if os.path.exists(self.marker):
                 with open(self.marker) as f:
-                    return f.read().split()[:1]
+                    ids = f.read().split()
+                if len(ids) >= 2:
+                    return ids[:2]
             time.sleep(0.1)
-        return []
+        return ["", ""]
+
+    def assert_restarted(self, p):
+        """The new code ran in the same process; on Windows, where exec cannot do that, as its child."""
+        own, parent = self.wait_marker()
+        self.assertEqual(parent if os.name == "nt" else own, str(p.pid))
 
     def spawn(self, cmd, fake="50,82"):
         p = subprocess.Popen([sys.executable, "-I", self.copy_path, cmd], env=dict(self.env, USAGE_GATE_FAKE=fake),
@@ -2157,7 +2219,7 @@ class ReexecTest(CommandTest):
         p = self.spawn("listen")
         time.sleep(1.0)
         self.update_copy("listen")
-        self.assertEqual(self.wait_marker(), [str(p.pid)])  # new code ran in the same process
+        self.assert_restarted(p)
         self.upd("/continue")
         out = p.communicate(timeout=30)[0]
         self.assertIn("Carry on", out)  # the restarted listen kept its start state and heard the command
@@ -2169,11 +2231,7 @@ class ReexecTest(CommandTest):
         p = self.spawn("listen")
         time.sleep(1.0)
         self.update_copy("listen")
-        end = time.time() + 10
-        while not os.path.exists(self.marker) and time.time() < end:
-            time.sleep(0.1)
-        with open(self.marker) as f:
-            child, parent = f.read().split()[:2]
+        child, parent = self.wait_marker()
         self.assertNotEqual(child, str(p.pid))  # a new process ...
         self.assertEqual(parent, str(p.pid))    # ... with the old one left as the wrapper
         self.upd("/continue")  # state (seq0) survived: the child hears the command
@@ -2203,7 +2261,7 @@ class ReexecTest(CommandTest):
         p = self.spawn("timer")
         time.sleep(4.0)
         self.update_copy("timer")
-        self.assertEqual(self.wait_marker(), [str(p.pid)])
+        self.assert_restarted(p)
         out = p.communicate(timeout=40)[0]
         took = time.time() - t0
         self.assertIn("no answer", out)
@@ -2217,7 +2275,7 @@ class ReexecTest(CommandTest):
         p = self.spawn("wait", fake="50,99")
         time.sleep(1.0)
         self.update_copy("wait")
-        self.assertEqual(self.wait_marker(), [str(p.pid)])
+        self.assert_restarted(p)
         self.upd("/resume")
         self.assertIn("resumed by the user", p.communicate(timeout=40)[0])
 

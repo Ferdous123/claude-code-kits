@@ -27,7 +27,7 @@ sys.path.insert(0, str(REPO / "common"))
 import orc  # noqa: E402
 
 ENV_KEYS = ("KITS_HOME", "ORC_FAKE_FREE_GB", "ORC_NOW", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
-            "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "HOME",
+            "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "HOME", "USERPROFILE",
             "PATH", "ORC_ASK_FAKE", "ORC_ASK_TIMEOUT_S")
 
 
@@ -57,6 +57,7 @@ class OrcCase(unittest.TestCase):
             "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester@example.invalid",
             "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester@example.invalid",
             "HOME": str(self.tmp / "home"),
+            "USERPROFILE": str(self.tmp / "home"),  # what Path.home() reads on Windows
         })
         os.environ.pop("ORC_NOW", None)
         # No test may show a real dialog: the owner's answer is faked unless a test mocks the tools.
@@ -365,6 +366,17 @@ class LintTests(OrcCase):
         for trivial in ("`echo done`", "`true`", "`:`", "`README.md`", "`cd src && echo ok`"):
             lines = self.mutate("- `python3 -c pass`", "- " + trivial)
             self.assertTrue(any("proves nothing" in line for line in lines), (trivial, lines))
+
+    def test_a_plain_file_is_no_program_on_windows_either(self):
+        # Windows has no executable bit: os.access(..., X_OK) is true for every file there.
+        for name in ("README.md", "run.CMD"):
+            (self.root / name).write_text("x\n")
+        with mock.patch.object(orc.os, "access", return_value=True), \
+                mock.patch.dict(os.environ, {"PATHEXT": ".COM;.EXE;.CMD"}):
+            readme, script = orc.Path(self.root / "README.md"), orc.Path(self.root / "run.CMD")
+            with mock.patch.object(orc.os, "name", "nt"):
+                self.assertFalse(orc.is_program_file(readme))
+                self.assertTrue(orc.is_program_file(script))
 
     def test_read_scans_every_path(self):
         (self.root / "notes").mkdir()
@@ -854,6 +866,21 @@ class ProofTests(OrcCase):
         finished.wait()
         (scratch / "owner.pid").write_text(str(finished.pid))
         return scratch
+
+    def test_process_alive_tells_running_from_finished(self):
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.assertIs(orc.process_alive(child.pid), True)
+        child.communicate(b"\n")
+        self.assertIs(orc.process_alive(child.pid), False)
+        self.assertIs(orc.process_alive(os.getpid()), True)
+
+    def test_owner_that_cannot_be_asked_counts_as_alive_for_a_day(self):
+        scratch = self.stale_redgreen_tree()
+        with mock.patch.object(orc, "process_alive", return_value=None):
+            self.assertTrue(orc._owner_alive(scratch))
+            old = scratch.stat().st_mtime - 90000
+            os.utime(str(scratch), (old, old))
+            self.assertFalse(orc._owner_alive(scratch))
 
     def worktree_count(self):
         return len(subprocess.run(["git", "worktree", "list"], cwd=str(self.root), stdout=subprocess.PIPE,
@@ -1933,6 +1960,18 @@ class SessionHookTests(OrcCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), (SKILL / "OUTPUT_RULES.md").read_text().strip())
         self.assertFalse((self.root / ".orc").exists())
+
+    def test_prints_and_reads_utf8_whatever_the_system_code_page_is(self):
+        # A Windows code page (cp1252) refuses characters of the rules file; PYTHONIOENCODING stands in for it.
+        (self.root / "caf\u00e9").mkdir()
+        payload = json.dumps({"cwd": str(self.root / "caf\u00e9")}, ensure_ascii=False).encode("utf-8")
+        for page in ("cp1252", "ascii"):
+            done = subprocess.run([sys.executable, str(SKILL / "orc.py"), "hook-session"], input=payload,
+                                  env=dict(os.environ, PYTHONIOENCODING=page), cwd=str(self.root),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual((done.returncode, done.stderr), (0, b""))
+            rules = (SKILL / "OUTPUT_RULES.md").read_text(encoding="utf-8").strip()
+            self.assertEqual(done.stdout.decode("utf-8").replace("\r\n", "\n").strip(), rules)
 
     def test_runs_before_setup_and_ignores_bad_stdin(self):
         self.finish_setup(consented=False)

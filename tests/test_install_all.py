@@ -201,7 +201,7 @@ class FullInstallTests(InstallAllCase):
             self.assertEqual(rows[kit]["ref"], entry.get("ref", ""), kit)
         self.assertEqual(rows["research-workflow"]["dir"], str(rw.resolve()))
         self.assertEqual(rows["usage-gate"]["dir"], str((claude / "usage-gate").resolve()))
-        self.assertIn("python3 ~/.claude/skills/handoff/kitshare.py setup", out)
+        self.assertIn(install_all.SETUP_COMMAND, out)  # `python` and no `~` on Windows
         self.assertIn("SessionStart", out)
         self.assertIn("PreToolUse", out)
         self.assertIn("usage-gate hooks", out)

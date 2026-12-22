@@ -32,6 +32,7 @@ from pathlib import Path
 VERSION = 4
 KIT = "orchestrate"
 HERE = Path(__file__).resolve().parent
+PYTHON = "python" if os.name == "nt" else "python3"  # the interpreter's name in printed and stored commands
 OUTPUT_RULES_PATH = HERE / "OUTPUT_RULES.md"
 OUTPUT_RULES_OFF = "output-rules-off"
 CLAUDE_MD_MAX_LINES = 200
@@ -204,10 +205,15 @@ def sha256_text(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# git writes paths and messages in UTF-8 on every system. Read them so: with the locale's code page
+# (Windows) a non-ASCII folder name would be garbled or raise.
+GIT_TEXT = {"encoding": "utf-8", "errors": "replace"}
+
+
 def git(args, cwd, check=True):
     """Run git with a list of arguments (never a shell) and return stdout stripped."""
     result = subprocess.run(["git"] + list(args), cwd=str(cwd), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, universal_newlines=True)
+                            stderr=subprocess.PIPE, **GIT_TEXT)
     if check and result.returncode != 0:
         raise OrcError("git {} failed: {}".format(" ".join(args), result.stderr.strip()[:200]))
     return result.stdout.strip()
@@ -215,14 +221,14 @@ def git(args, cwd, check=True):
 
 def git_ok(args, cwd):
     result = subprocess.run(["git"] + list(args), cwd=str(cwd), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, universal_newlines=True)
+                            stderr=subprocess.PIPE, **GIT_TEXT)
     return result.returncode == 0
 
 
 def find_root(start=None):
     start = Path(start or os.getcwd())
     result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(start),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **GIT_TEXT)
     if result.returncode == 0 and result.stdout.strip():
         return Path(result.stdout.strip()).resolve()
     return start.resolve()
@@ -1574,6 +1580,16 @@ def lint_problems(project, path):
     return problems, card, text
 
 
+def is_program_file(path):
+    """True for a file the shell can run. Windows has no executable bit (os.access says yes to every
+    file): there the extension decides."""
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        return path.suffix.lower() in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").lower().split(";")
+    return os.access(str(path), os.X_OK)
+
+
 def command_is_no_op(command, root):
     """True when every part of a command (split at && || ; |) is a no-op such as `echo`, or the command
     is one word naming a file that is not executable (`README.md`)."""
@@ -1583,7 +1599,7 @@ def command_is_no_op(command, root):
     words = command.split()
     if len(words) == 1 and not shutil.which(words[0]) and words[0] not in SHELL_BUILTINS:
         target = Path(words[0]) if Path(words[0]).is_absolute() else Path(root) / words[0]
-        return target.exists() and not (target.is_file() and os.access(str(target), os.X_OK))
+        return target.exists() and not is_program_file(target)
     return False
 
 
@@ -2231,7 +2247,7 @@ def cmd_redgreen(project, args):
             raise OrcError("no such commit or branch: {}".format(ref or "(none)"))
     test_cmd = str(project.config.get("test_cmd", "") or "")
     if not test_cmd:
-        print("redgreen: NOT RUN (set test_cmd in orc.json, e.g. \"python3 -m pytest -q {file}\")")
+        print("redgreen: NOT RUN (set test_cmd in orc.json, e.g. \"{} -m pytest -q {{file}}\")".format(PYTHON))
         return 1
     changed = changed_files(project, base, head)
     globs = project.tests_globs()
@@ -2322,21 +2338,15 @@ def sigterm_as_exit():
             signal.signal(signal.SIGTERM, previous)
 
 
-def _owner_alive(scratch):
-    """Is the process that made this rg-* folder still running? Without a pid to ask (or on Windows,
-    which has no harmless probe), a folder younger than a day counts as in use."""
-    try:
-        pid = int((scratch / "owner.pid").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pid = None
-    if pid is None or os.name == "nt":
-        try:
-            age = datetime.datetime.now() - datetime.datetime.fromtimestamp(scratch.stat().st_mtime)
-        except OSError:
-            return False
-        return age.total_seconds() < 86400
+def process_alive(pid):
+    """True or False when the system can say whether a process is running, None when it cannot."""
     if pid == os.getpid():
         return True
+    if os.name == "nt":
+        try:
+            return _process_alive_windows(pid)
+        except Exception:
+            return None
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -2344,6 +2354,40 @@ def _owner_alive(scratch):
     except OSError:
         return True  # it exists but belongs to someone else
     return True
+
+
+def _process_alive_windows(pid):
+    """Ask the kernel: os.kill(pid, 0) is no harmless probe on Windows (0 is the Ctrl-C event)."""
+    import ctypes
+    synchronize, access_denied, wait_timeout = 0x00100000, 5, 0x102
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == access_denied  # it exists but belongs to someone else
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) == wait_timeout  # a finished process answers at once
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _owner_alive(scratch):
+    """Is the process that made this rg-* folder still running? Without an answer, a folder younger
+    than a day counts as in use."""
+    try:
+        pid = int((scratch / "owner.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = None
+    alive = None if pid is None else process_alive(pid)
+    if alive is None:
+        try:
+            age = datetime.datetime.now() - datetime.datetime.fromtimestamp(scratch.stat().st_mtime)
+        except OSError:
+            return False
+        return age.total_seconds() < 86400
+    return alive
 
 
 def stale_redgreen_dirs(project):
@@ -2433,7 +2477,7 @@ def worktree_status(path):
     (None, None) when git status fails."""
     result = subprocess.run(["git", "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"],
                             cwd=str(path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            universal_newlines=True)
+                            **GIT_TEXT)
     if result.returncode != 0:
         return None, None
     dirty, ignored = [], []
@@ -3522,8 +3566,7 @@ def claude_dir(project):
 
 def hook_command(folder, mark):
     """The command string of a hook entry that runs the orc.py in `folder`."""
-    python = "python" if os.name == "nt" else "python3"
-    return '{} "{}" {}'.format(python, (folder / "orc.py").as_posix(), mark)
+    return '{} "{}" {}'.format(PYTHON, (folder / "orc.py").as_posix(), mark)
 
 
 def is_our_hook(hook, mark):
@@ -3766,7 +3809,18 @@ def run_command(args):
     return COMMANDS[args.command](Project(), args)
 
 
+def set_utf8():
+    """Read and write UTF-8 on every system: hook input is UTF-8, and the output rules hold characters a
+    Windows code page garbles or refuses."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):  # replaced by a plain buffer, or already read from
+            pass
+
+
 def main(argv=None):
+    set_utf8()
     parser, _sub = build_parser()
     args = parser.parse_args(argv)
     if not args.command:

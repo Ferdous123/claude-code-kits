@@ -61,6 +61,7 @@ TEST_ENV.update({
     "HK_LOCAL_REMOTE_OK": "1",
 })
 
+PYTHON = "python" if os.name == "nt" else "python3"  # the name hk prints for this system
 OK_CMD = [sys.executable, "-c", "print('ok')"]
 
 
@@ -669,8 +670,8 @@ class TestCommands(ProjectCase):
         code, out, _ = self.p.hk("boot")
         self.assertEqual(code, 0, out)
         self.assertIn("NOT LOADED. Fetch a section when a step or question needs it:", out)
-        self.assertRegex(out, r"(?m)^Exists: 1 rows, 137 chars \u2014 python3 \S*hk\.py get docs/HANDOFF\.md#Exists$")
-        self.assertRegex(out, r"(?m)^Parked: 1 rows, \d+ chars \u2014 python3 \S*hk\.py get docs/HANDOFF\.md#Parked$")
+        self.assertRegex(out, r"(?m)^Exists: 1 rows, 137 chars \u2014 %s \S*hk\.py get docs/HANDOFF\.md#Exists$" % PYTHON)
+        self.assertRegex(out, r"(?m)^Parked: 1 rows, \d+ chars \u2014 %s \S*hk\.py get docs/HANDOFF\.md#Parked$" % PYTHON)
         self.assertNotIn("## Exists", out)
         self.assertNotIn("## Parked", out)
         self.assertIn("## Findings\n", out)
@@ -687,7 +688,8 @@ class TestCommands(ProjectCase):
         self.assertNotIn("## Machines", out)
         self.assertIn("NOT LOADED.", out)
         for name in ("Exists", "Parked", "Findings", "Decisions", "Machines"):
-            self.assertRegex(out, r"(?m)^%s: \d+ rows, \d+ chars \u2014 python3 \S*hk\.py get docs/HANDOFF\.md#%s$" % (name, name))
+            self.assertRegex(out, r"(?m)^%s: \d+ rows, \d+ chars \u2014 %s \S*hk\.py get docs/HANDOFF\.md#%s$"
+                             % (name, PYTHON, name))
 
     def test_boot_measure_lists_inlined_sections(self):
         """boot --measure lists each inlined section as its own part, and no index part."""
@@ -836,6 +838,17 @@ class TestCommands(ProjectCase):
         self.assertIn("a", log_text)
         self.assertEqual(row[7], hk.sha12(log_text))
         self.assertEqual(self.p.read("docs/CHECKS.tsv").count("\n"), 2)
+
+    def test_run_keeps_plain_newlines_whatever_the_child_prints(self):
+        """A child that ends lines with CR LF (every text program on Windows) leaves no CR in tail or log."""
+        code, out, _ = self.p.hk("run", "crlf", "--", sys.executable, "-c",
+                                 "import sys; sys.stdout.buffer.write(b'a' + bytes([13, 10]) + b'b' + bytes([13, 10]))")
+        self.assertEqual(code, 0, out)
+        lines = out.strip().split("\n")
+        self.assertEqual(lines[:2], ["a", "b"])
+        log_text = self.p.read(lines[2].split("log=")[1])
+        self.assertTrue(log_text.endswith("\na\nb\n"), log_text)
+        self.assertEqual(hk.parse_ledger(self.p.read(".hk/ledger.tsv"))[0][7], hk.sha12(log_text))
 
     def test_run_pass_and_dirty_flag(self):
         """run exits 0 on success and marks dirty=1 when the tree has changes."""

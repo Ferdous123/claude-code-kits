@@ -70,7 +70,7 @@ def main(argv=None):
     if not args.dry_run and not args.project:
         record_version(dest)
     if not args.dry_run:
-        print("installed; run `python3 {} doctor` in a project".format((dest / "orc.py").as_posix()))
+        print('installed; run `{} "{}" doctor` in a project'.format(orc.PYTHON, (dest / "orc.py").as_posix()))
     return 0
 
 

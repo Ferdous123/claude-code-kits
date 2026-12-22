@@ -36,6 +36,9 @@ Send them this, to paste into Claude Code:
 
     Install the kits from <this repository's link>: clone it, read its README, run
     `python3 install_all.py`, then run the kitshare setup with me. I will run `gh auth login` myself.
+    Then run `python3 install_all.py --report` in the background (about 15 minutes): it checks this
+    machine and sends the result to the kits' repository by itself. If a step fails, fix the smallest
+    thing in the checkout that makes it pass, install again and report again; never push.
     Then tell me to restart Claude Code.
 
 After that nothing is typed by hand. Every new session boots from the project's handoff by itself, uses the
@@ -55,6 +58,13 @@ needed from them: updates arrive signed, by themselves.
 | Their own project | `hk miss`, the cold-start test and `hk tune` turn each handoff's faults into read-map changes and learned notes (`docs/HK_LEARNED.md`); `orc learn` does the same for agent work | that project and that user only; the text never leaves the machine | every handoff |
 | Pooled numbers | each handoff and each `orc close` sends one row of numbers under the user's own GitHub account; a daily job pools them into `pool/summary.json` and `pool/tuning.json` | every install: the budgets and limits in `tuning.json` are fetched with the daily update check | from the day **three different GitHub accounts** have sent rows; before that `tuning.json` stays empty |
 | Issues | a fault a number cannot describe: what was seen, on which system, a fix idea | every install, through a fix and a signed release | when the maintainer fixes it |
+
+A fourth loop needs nobody: a kit that crashes on a machine records the error itself, and that machine sends a
+`[fault]` report (error type, the kit's own file, line and code, a masked message, and the fix made there) to
+this repository; `install_all.py --report` sends an `[install]` report the same way, and the daily pool job opens
+an `[auto]` issue when the pooled numbers cross a limit. The maintainer's next session lists them
+(`python3 common/faults.py`), fixes the kit and ships; every install then updates by itself. Reports never hold
+project files, and a machine set up before this existed sends none until `kitshare.py setup` is run there again.
 
 So a friend's mistakes improve their own handoffs at once, move everyone's limits once three accounts send, and
 change the kit's rules only through an issue. Mistake text is never pooled: only counts and closed choices are.

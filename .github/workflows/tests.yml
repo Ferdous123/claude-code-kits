@@ -55,6 +55,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p "test_kitshare.py"
           python -m unittest discover -s tests -p "test_install_all.py"
+          python -m unittest discover -s tests -p "test_faults.py"
+          python -m unittest discover -s tests -p "test_pool_signals.py"
 
       - name: orchestrate
         if: always()

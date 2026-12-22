@@ -1166,7 +1166,8 @@ def execute_run(root, label, command, record, ledger_path):
     except OSError as err:
         raise HkError("cannot run command: %s" % err)
     secs = "%.1f" % (time.time() - started)
-    output = proc.stdout.decode("utf-8", "replace")
+    # Plain newlines, so the log, its hash and the printed tail are the same on every system.
+    output = proc.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
     # The first log line names the commit, so a pass row can be tied to a real run of that commit.
     log_text = "hk run: label=%s commit=%s dirty=%d\n%s" % (clean_field(label), commit, dirty, output)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -2932,7 +2933,9 @@ def runs_of_this_handoff(root, cfg, previous):
     runs = read_tsv_rows(root, CHECK_RUNS, 2)
     if previous is None:
         return runs
-    runs = [r for r in runs if r[0] > previous["time"]]
+    # `hk record` empties the log after it takes its time, so a row of that same second is newer than the
+    # record (times have whole seconds, and a fast machine does it all within one).
+    runs = [r for r in runs if r[0] >= previous["time"]]
     old_text = None
     if cfg["_git"] and rev_parse(root, previous["commit"]):
         old_text = read_at(root, cfg["handoff"], previous["commit"])
@@ -3524,7 +3527,7 @@ def miss_counts(root, previous):
     """Return {tag: count} for the misses noted since the previous metrics row."""
     counts = dict((tag, 0) for tag in MISS_TAGS)
     for fields in read_tsv_rows(root, MISSES_LOG, 2):
-        if previous is not None and fields[0] <= previous["time"]:
+        if previous is not None and fields[0] < previous["time"]:  # the same second counts: see runs_of_this_handoff
             continue
         if fields[1] in counts:
             counts[fields[1]] += 1
@@ -3869,7 +3872,7 @@ INIT_BRIEF_TODO = "TODO name a brief in %s/"
 
 INIT_START_PROMPT = """# Start prompt
 
-1. Run `python3 <skill folder>/hk.py boot` and read nothing else.
+1. Run `python3 <skill folder>/hk.py boot` (Windows: `python`) and read nothing else.
    If boot prints `ASK FIRST`, put those open questions to the owner before any other step.
 2. When a Read-when trigger fires or a step names a file, `hk get <ref>` for that section, not the whole file.
 3. If the handoff turns out to be lacking, run `hk miss <tag>` (tags: {tags}).
@@ -4171,7 +4174,7 @@ END_RULE = ("Standing rule for this session: when the owner signals the end (don
 
 
 def boot_command():
-    """Return the shell command a new session is told to run."""
+    """Return the shell command a new session is told to run (bash, PowerShell and cmd all accept it)."""
     python = "python" if os.name == "nt" else "python3"
     return '%s "%s" boot' % (python, os.path.abspath(__file__).replace("\\", "/"))
 
@@ -4376,42 +4379,58 @@ def make_selftest_project(root):
     selftest_commit(root, "handoff")
 
 
-def selftest_argv(claude, model):
-    """Return the headless claude command: only this project's settings, no MCP servers, and permission for
-    exactly two things, reading files and the boot command the start hook names."""
-    allowed = ["Read", "Bash(%s)" % boot_command()]
-    if os.name == "nt":
-        allowed.append("PowerShell(%s)" % boot_command())
+def write_selftest_permissions(folder):
+    """Write the settings file that allows the session exactly two things: reading files, and the boot
+    command as the start hook prints it. Return its path.
+
+    A file, not --allowedTools: on Windows `claude` is often a .cmd script, and a rule with quotes in it
+    does not survive cmd's own quoting. There the boot may also go through the PowerShell tool."""
+    command = boot_command()
+    tools = ["Bash", "PowerShell"] if os.name == "nt" else ["Bash"]
+    allow = ["Read"] + ["%s(%s)" % (tool, form) for tool in tools for form in (command, command.replace('"', ""))]
+    path = os.path.join(folder, "permissions.json")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump({"permissions": {"allow": allow}}, fh)
+    return path
+
+
+def selftest_argv(claude, model, permissions):
+    """Return the headless claude command: only this project's settings plus the permissions file, no MCP servers."""
     return [claude, "-p", SELFTEST_PROMPT % SELFTEST_FILE, "--model", model, "--setting-sources", "project",
-            "--strict-mcp-config", "--no-session-persistence", "--allowedTools"] + allowed
+            "--settings", permissions, "--strict-mcp-config", "--no-session-persistence"]
 
 
 def stop_process_tree(proc):
     """Kill a child started in its own process group, with everything it started."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        try:
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
             os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # already gone, or no taskkill: the child itself is still killed below
     proc.kill()
 
 
 def run_selftest_session(root, argv, timeout):
-    """Run claude in the project. Return (how it ended, its output)."""
+    """Run claude in the project. Return (how it ended, its output).
+
+    The output goes to a file, not a pipe: a grandchild that survives the kill would hold a pipe open
+    and hang this command."""
     env = {name: value for name, value in os.environ.items() if name not in OUTER_SESSION_VARS}
-    proc = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
-    try:
-        output = proc.communicate(timeout=timeout)[0]
-        ended = "claude exit %d" % proc.returncode
-    except subprocess.TimeoutExpired:
-        stop_process_tree(proc)
-        output = proc.communicate()[0]
-        ended = "claude stopped after %d s" % timeout
-    return ended, output.decode("utf-8", "replace").strip()
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+        try:
+            ended = "claude exit %d" % proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_process_tree(proc)
+            proc.wait(timeout=30)
+            ended = "claude stopped after %d s" % timeout
+        log.seek(0)
+        output = log.read()
+    return ended, output.decode("utf-8", "replace").replace("\r\n", "\n").strip()
 
 
 def anchor_hook_works(root):
@@ -4445,10 +4464,13 @@ def cmd_selftest(args):
     if not claude:
         emit("SELFTEST SKIP: claude not found")
         return 3
-    root = tempfile.mkdtemp(prefix="hk-selftest-")
+    folder = tempfile.mkdtemp(prefix="hk-selftest-")
+    root = os.path.join(folder, "project")
     try:
+        os.mkdir(root)
         make_selftest_project(root)
-        ended, output = run_selftest_session(root, selftest_argv(claude, args.model), args.timeout)
+        argv = selftest_argv(claude, args.model, write_selftest_permissions(folder))
+        ended, output = run_selftest_session(root, argv, args.timeout)
         read_logged = any(row[2:4] == ["main", SELFTEST_FILE] for row in read_tsv_rows(root, READS_LOG, 5))
         checks = [
             (read_logged, "hook-read: the session's read of %s is in %s" % (SELFTEST_FILE, READS_LOG)),
@@ -4467,7 +4489,7 @@ def cmd_selftest(args):
         return 0 if good == len(checks) else 1
     finally:
         if not args.keep:
-            remove_folder(root)
+            remove_folder(folder)
 
 
 # ---------------------------------------------------------------------- main

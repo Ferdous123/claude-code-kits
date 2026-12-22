@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -113,6 +114,18 @@ class TestMutationCases(V5Case):
         out = self.hk_ok("record")
         row = self.metrics_rows()[-1]
         self.assertIn("C7", row["first_fails"].split(","), out)
+
+    def test_rows_of_the_same_second_as_the_last_record_count(self):
+        """A fast machine writes the record, a failing check and a miss within one second: neither is lost."""
+        self.assertOk()
+        self.hk_ok("record")
+        second = self.metrics_rows()[-1]["time"]
+        self.p.commit_push("metrics row")
+        self.p.write(".hk/check_runs.tsv", "\t".join([second, "0" * 40, "C7", "FAIL", "0.1", "0"]) + "\n")
+        self.p.write(".hk/misses.tsv", "time\ttag\tcommit\n%s\tstale_ref\tabc\n" % second)
+        self.hk_ok("record")
+        row = self.metrics_rows()[-1]
+        self.assertEqual((row["first_fails"], row["miss_stale_ref"]), ("C7", "1"))
 
     def test_e2_check_that_died_is_recorded_as_error(self):
         """E2: hk check against an unreachable remote, then record: ERROR, never '-'."""
@@ -1310,8 +1323,10 @@ class TestFaultCapture(unittest.TestCase):
 FAKE_CLAUDE = """
 import json, os, subprocess, sys, time
 mode = os.environ["FAKE_CLAUDE"]
+with open(sys.argv[sys.argv.index("--settings") + 1]) as fh:
+    allow = json.load(fh)["permissions"]["allow"]
 with open(os.environ["FAKE_CLAUDE_LOG"], "w") as fh:
-    json.dump({"argv": sys.argv[1:], "session_vars": [k for k in os.environ if k in (
+    json.dump({"argv": sys.argv[1:], "allow": allow, "session_vars": [k for k in os.environ if k in (
         "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SIMPLE")], "cwd": os.getcwd()}, fh)
 if mode == "hang":
     time.sleep(60)
@@ -1384,9 +1399,13 @@ class TestSelftest(unittest.TestCase):
         argv = seen["argv"]
         self.assertEqual(argv[0], "-p")
         self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
-        allowed = argv[argv.index("--allowedTools") + 1:]
+        allowed = seen["allow"]
         self.assertEqual(allowed[0], "Read")
         self.assertRegex(allowed[1], r'^Bash\(python3? ".*/hk\.py" boot\)$')
+        for rule in allowed[1:]:
+            self.assertRegex(rule, r'^(Bash|PowerShell)\(python3? "?[^"]*/hk\.py"? boot\)$')
+        # A `claude.cmd` passes its arguments through cmd: none of them may hold a quote.
+        self.assertFalse([word for word in argv if '"' in word])
         self.assertFalse([word for word in argv if "dangerously" in word or "bypass" in word])
         # The outer session's identity must not leak: CLAUDE_CODE_SIMPLE=1 would switch the hooks off.
         self.assertEqual(seen["session_vars"], [])
@@ -1414,13 +1433,29 @@ class TestSelftest(unittest.TestCase):
         self.assertIn("claude stopped after 2 s", out)
         self.assertEqual(out.strip().split("\n")[-1], "SELFTEST 1/3")
 
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX; Windows uses taskkill /T")
+    def test_stopping_also_stops_what_the_child_started(self):
+        code = ("import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                "print(p.pid, flush=True); time.sleep(60)")
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True)
+        grandchild = int(proc.stdout.readline())
+        hk.stop_process_tree(proc)
+        proc.wait(timeout=10)
+        proc.stdout.close()
+        for _ in range(100):
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(grandchild)], stdout=subprocess.PIPE).stdout.strip()
+            if not state or state.startswith(b"Z"):
+                return
+            time.sleep(0.1)
+        self.fail("the grandchild still runs")
+
     def test_keep_leaves_the_project_and_names_it(self):
         code, out, _ = self.selftest("ok", "--keep")
         self.assertEqual(code, 0, out)
         left = os.listdir(self.projects)
         self.assertEqual(len(left), 1)
         self.assertIn(left[0], out)
-        self.assertTrue(os.path.isfile(os.path.join(self.projects, left[0], ".hk", "reads.tsv")))
+        self.assertTrue(os.path.isfile(os.path.join(self.projects, left[0], "project", ".hk", "reads.tsv")))
 
     def test_missing_claude_is_a_skip_not_a_pass(self):
         out = io.StringIO()

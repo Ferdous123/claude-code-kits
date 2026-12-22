@@ -59,7 +59,16 @@ def has_keychain():
     return platform() == "darwin" and not testenv("USAGE_GATE_NO_KEYCHAIN") and shutil.which("security") is not None
 
 
-SELF = launcher() + " -I ~/.claude/usage-gate/gate.py"
+def self_command():
+    """How the model is told to run this kit. On Windows an absolute path: PowerShell and cmd do not expand `~` in a
+    program's arguments. Forward slashes work in every shell there, Git Bash included."""
+    if platform().startswith("win"):
+        return '%s -I "%s"' % (launcher(), GATE_FILE)
+    return launcher() + " -I ~/.claude/usage-gate/gate.py"
+
+
+GATE_FILE = os.path.join(GATE, "gate.py").replace("\\", "/")
+SELF = self_command()
 DEFAULT_SVC = "Claude Code-credentials"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -78,14 +87,19 @@ NEW_WORK = {"Agent", "Task", "Workflow", "ScheduleWakeup", "CronCreate", "Remote
 CLAUDE_CMD = re.compile(r"(^|[;&|]\s*)claude\b")  # a Bash command that starts another Claude session is new work
 
 
+SHELL_TOOLS = ("Bash", "PowerShell")  # Claude Code on Windows may run commands through PowerShell
+
+
 def is_new_work(tool, ti):
-    return tool in NEW_WORK or (tool == "Bash" and bool(CLAUDE_CMD.search((ti or {}).get("command", "") or "")))
+    return tool in NEW_WORK or (tool in SHELL_TOOLS and bool(CLAUDE_CMD.search((ti or {}).get("command", "") or "")))
 
 
 HARD_OK = {"Read", "TaskStop", "TaskOutput", "SendMessage", "PushNotification", "SubagentHandback"}
 # A command is auto-allowed only when it is one gate call and nothing else: no chaining, redirects, substitution,
 # quotes, newlines or env-var prefix (anything else goes through normal gating).
-GATE_CMD = re.compile(r"^[ \t]*(?:python3?)[ \t]+(?:-I[ \t]+)?~/\.claude/usage-gate/gate\.py[ \t]+"
+# The one quoted form accepted is the exact installed path, as self_command() prints it on Windows.
+GATE_CMD = re.compile(r"^[ \t]*(?:python3?)[ \t]+(?:-I[ \t]+)?"
+                      r"(?:~/\.claude/usage-gate/gate\.py|\"" + re.escape(GATE_FILE) + r"\")[ \t]+"
                       r"(?:arm|disarm|default|status|continue|resume|pause|timer|wait|listen|accounts|telegram)"
                       r"(?:[ \t]+[\w.,:=@/-]+)*[ \t]*$")
 WINDOWS = (("five_hour", "5-hour"), ("seven_day", "weekly"))
@@ -105,10 +119,24 @@ def log(msg):
         pass
 
 
+def windows_retry(action, tries=6):
+    """Run `action`, trying again when Windows refuses it for a moment (PermissionError) because another process has
+    the file open or is replacing it. Elsewhere a PermissionError is lasting, so it is raised at once."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            return action()
+        except PermissionError:
+            if not left or os.name != "nt":
+                raise
+            time.sleep(0.05)
+
+
 def rjson(path, default=None):
-    try:
+    def read():
         with open(path, encoding="utf-8-sig") as f:
             return json.load(f)
+    try:
+        return windows_retry(read)
     except Exception:
         return default
 
@@ -231,12 +259,12 @@ def locked(path, wait=True, timeout=None, stale=None):
                 os.close(fd)
             got = True
             break
-        except FileExistsError:
-            if not wait or now() >= end:
+        except OSError as e:
+            # Windows answers PermissionError, not FileExistsError, while the last owner's file is being deleted.
+            busy = isinstance(e, FileExistsError) or (os.name == "nt" and isinstance(e, PermissionError))
+            if not busy or not wait or now() >= end:
                 break
             time.sleep(0.02)
-        except OSError:
-            break
     try:
         yield got
     finally:
@@ -245,7 +273,7 @@ def locked(path, wait=True, timeout=None, stale=None):
                 with open(lk, encoding="utf-8") as f:
                     mine = f.read() == nonce
                 if mine:
-                    os.remove(lk)
+                    windows_retry(lambda: os.remove(lk))
             except OSError:
                 pass
 
@@ -333,6 +361,13 @@ def tg_send(c, text, email="", sid=""):
     return res
 
 
+def detached():
+    """Popen options for a child that outlives this process and never opens a window."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
 def notify(text, s=None, u=None):
     """macOS notification (macOS only) plus Telegram when configured. Never raises, never blocks long."""
     if testenv("USAGE_GATE_QUIET"):
@@ -360,7 +395,7 @@ def notify(text, s=None, u=None):
         # Detached child does the HTTP so a slow network can never delay the hook's decision.
         p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "telegram", "send",
                               (s or {}).get("email", ""), (s or {}).get("session", "")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+                             stderr=subprocess.DEVNULL, **detached())
         p.stdin.write(msg.encode())
         p.stdin.close()
     except Exception as e:
@@ -742,7 +777,7 @@ def start_poll_child():
                     f.write("x\n")
             subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "telegram", "poll", "--claimed"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+                             **detached())
     except Exception as e:
         log("telegram poll start failed: %s" % type(e).__name__)
 
@@ -1552,7 +1587,7 @@ def hard_allowed(tool, ti, sid):
         return True
     if tool in ("Write", "Edit"):
         p = os.path.abspath(os.path.expanduser(ti.get("file_path", "")))
-        return p.startswith(note_dir(sid) + os.sep)
+        return os.path.normcase(p).startswith(os.path.normcase(note_dir(sid) + os.sep))  # Windows: c:\ is C:\
     return False
 
 
@@ -1625,7 +1660,7 @@ def hook():
         BLOCKED_CALL["call"] = (sid, tool, ti, aid)
 
     # While the owner's phone /stop or /pause holds, the model may not lift it by any spelling.
-    if ev == "PreToolUse" and tool == "Bash" and sid:
+    if ev == "PreToolUse" and tool in SHELL_TOOLS and sid:
         cmd = ti.get("command", "")
         owner = (load_sess(sid) or {}).get("manual") if "gate.py" in cmd else None
         if owner and re.search(r"\b(continue|resume|disarm|arm)\b", cmd):
@@ -1634,11 +1669,11 @@ def hook():
                         "lift it yourself; carry out the stop or pause." % ("stopped" if owner == "stop" else "paused"))
 
     # Test overrides (USAGE_GATE_*) are never the model's to set: an armed session may not run such a command.
-    if ev == "PreToolUse" and tool == "Bash" and "USAGE_GATE_" in ti.get("command", "") and (load_sess(sid) or {}).get("armed"):
+    if ev == "PreToolUse" and tool in SHELL_TOOLS and "USAGE_GATE_" in ti.get("command", "") and (load_sess(sid) or {}).get("armed"):
         out("deny", "USAGE GATE: commands that name USAGE_GATE_* variables are not allowed while the gate is armed.")
 
     # Gate commands: always allowed; inject the session id so they work in any app.
-    if ev == "PreToolUse" and tool == "Bash" and GATE_CMD.match(ti.get("command", "")):
+    if ev == "PreToolUse" and tool in SHELL_TOOLS and GATE_CMD.match(ti.get("command", "")):
         cmd = ti["command"]
         if "--session" not in cmd and sid:
             new = dict(ti)
@@ -1831,7 +1866,18 @@ COMMANDS = ("arm", "disarm", "status", "default", "continue", "resume", "pause",
 INTERNAL_ERROR_EXIT = 70
 
 
+def set_utf8():
+    """Print UTF-8 on every system. The hook runs Python with -I, which ignores PYTHONUTF8, so Windows would use its
+    own code page: garbled text, or an error on a name it cannot write."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv):
+    set_utf8()
     try:
         return main2(argv)
     except SaveBusy as e:
