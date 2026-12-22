@@ -2,23 +2,23 @@
   "handoff": {
     "files": {
       "common/kitshare.py": {
-        "sha256": "e3ad7c5ab3155cd50b39fe82a3c885bc07ee44c0973f5babe02bb807d3ffe0f0",
+        "sha256": "b9983d4dd78d792f9af6d5cec51bab2aeddca102df4f610fd116f599f97282d2",
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "798751fa031ab54d0ad9a1b38945777df65a5425cd99bb2b8ce08d519e03d19a",
+        "sha256": "62487fb2d68f2a881eb9340ad643fd7c8e077ce2815db053b36bdde1c787be70",
         "to": "schema.json"
       },
       "skill/handoff/FORMAT.md": {
-        "sha256": "5e935b831581304024c457cd2ddb6d632ce07f3a35591210a2f33175a9fc124b",
+        "sha256": "d5db12db26f3f8ec1ca88e2fab46fbab0b3211fc0e9531bc924b072b43ef22e9",
         "to": "FORMAT.md"
       },
       "skill/handoff/SKILL.md": {
-        "sha256": "0de9c98a177e46ad2d3b52dd2348c3825b5ccc0db97b5805275663b88f19b778",
+        "sha256": "bd64e0e7d7e8c4c09a68f9dab501cdc6b8a57169151fce7498918c9ed2cf5cb5",
         "to": "SKILL.md"
       },
       "skill/handoff/hk.py": {
-        "sha256": "3f2e6658333a08c74eb63277dd35cb283651e6898e64b2e0a42e63a5b46b402e",
+        "sha256": "ba9a08168c683fa96967cada0cead400ff36526a8e727d0e9568ea4d7337e6a1",
         "to": "hk.py"
       }
     },
@@ -29,20 +29,21 @@
       8,
       9,
       10,
-      11
+      11,
+      12
     ],
     "notes": "update",
-    "ref": "552e37d6dfd737630874b113a407f2be672d0920",
-    "version": 11
+    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
+    "version": 12
   },
   "orchestrate": {
     "files": {
       "common/kitshare.py": {
-        "sha256": "e3ad7c5ab3155cd50b39fe82a3c885bc07ee44c0973f5babe02bb807d3ffe0f0",
+        "sha256": "b9983d4dd78d792f9af6d5cec51bab2aeddca102df4f610fd116f599f97282d2",
         "to": "kitshare.py"
       },
       "common/schema.json": {
-        "sha256": "798751fa031ab54d0ad9a1b38945777df65a5425cd99bb2b8ce08d519e03d19a",
+        "sha256": "62487fb2d68f2a881eb9340ad643fd7c8e077ce2815db053b36bdde1c787be70",
         "to": "schema.json"
       },
       "orchestrate/skill/OUTPUT_RULES.md": {
@@ -50,11 +51,11 @@
         "to": "OUTPUT_RULES.md"
       },
       "orchestrate/skill/SKILL.md": {
-        "sha256": "3c19261b1fbed08248735878bc93be1878cd45bbcb6c257b3c13def355866b50",
+        "sha256": "d7d57a374bd2294d56efe35e78e7da0a50c0140e0599d5745a69e40bd76d59b1",
         "to": "SKILL.md"
       },
       "orchestrate/skill/orc.py": {
-        "sha256": "63eca26915b6aab7b9b15e5b48f3716de80107172104195416d77d8a79a8fcc1",
+        "sha256": "094e54293e8f229aab65e32b7caae9b43c90e8eb85ebc11501ea10292ca1ac68",
         "to": "orc.py"
       }
     },
@@ -63,11 +64,12 @@
       2,
       3,
       4,
-      5
+      5,
+      6
     ],
     "notes": "update",
-    "ref": "304d6971b6609a48ae39fcc48ba76be3b3fe302e",
-    "version": 5
+    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
+    "version": 6
   },
   "research-workflow": {
     "dirs": {
@@ -75,7 +77,7 @@
     },
     "files": {
       "research-workflow/skill/SKILL.md": {
-        "sha256": "0a7a84923f72fd0ae2b46a56366f620586f35ad5574bf386e7be3f6c96e29bdc",
+        "sha256": "28a801d24997cb030b7add16b5d5c5fa57eaf24fac2d17e1f3d848ebd4baf2ed",
         "to": "SKILL.md"
       },
       "research-workflow/skill/candidates.json": {
@@ -87,7 +89,7 @@
         "to": "scripts/agree.py"
       },
       "research-workflow/skill/scripts/bakeoff.py": {
-        "sha256": "0770f0ab91541d2b211506ec1cb524af6455ccf7b001a849e7dce3590670975e",
+        "sha256": "6d1ca5b09a813e1a89d7e747dfd2bc63a8a1408077e22842ee1745d37ff3288b",
         "to": "scripts/bakeoff.py"
       },
       "research-workflow/skill/scripts/batch.py": {
@@ -127,7 +129,7 @@
         "to": "scripts/lint_wording.py"
       },
       "research-workflow/skill/scripts/local_run.py": {
-        "sha256": "8a73e7630d6ace8fc60c5d41700a32f4d177006e5396d509b5aa6cf3602527a1",
+        "sha256": "dbccbc5c5b7ced8ed8d51fbba43ce6544c368cfc7363670ec56c6845dbc35181",
         "to": "scripts/local_run.py"
       },
       "research-workflow/skill/scripts/make_plan.py": {
@@ -135,12 +137,20 @@
         "to": "scripts/make_plan.py"
       },
       "research-workflow/skill/scripts/metrics.py": {
-        "sha256": "0a547049ae15389b645bac11e3bf0f7f3bbc591f53c5a6282a1da32d9d04d73c",
+        "sha256": "65ea3b9a9598c69b05eb3dbece0608c95211b9ca5aaf50c992560176d5bd610d",
         "to": "scripts/metrics.py"
       },
+      "research-workflow/skill/scripts/model_api.py": {
+        "sha256": "886c453c85ae8efbb5ee315dfabcdda041bafa1d9826c5d5d515307dc09c9cdc",
+        "to": "scripts/model_api.py"
+      },
       "research-workflow/skill/scripts/ollama_api.py": {
-        "sha256": "a47cde9fbda490ac31295c785290ab548022c39b28e5dc398365d172276f4e10",
+        "sha256": "60b39df32e1afaa3115e1a8820e82346a03575b4987f69223b9e2d8c1805026a",
         "to": "scripts/ollama_api.py"
+      },
+      "research-workflow/skill/scripts/openai_api.py": {
+        "sha256": "01cbfa754078ceef7ef20908f225e7ea84bb71f8a264f7746bf9ad26a7a69d4c",
+        "to": "scripts/openai_api.py"
       },
       "research-workflow/skill/scripts/register.py": {
         "sha256": "a290b5145a69fb7e719141c32ad749bb2577dc678bcbe887b80a56b3e2acff1c",
@@ -155,8 +165,12 @@
         "to": "scripts/rwlib.py"
       },
       "research-workflow/skill/scripts/search.py": {
-        "sha256": "239ab867c2c41fe13982ef1e88253b3fe28591a8036ac5b3ae0c9863340b41ed",
+        "sha256": "9655386dd154575b7095cfe49ecf771882d84739aa34c0eb8587ce16d23dd822",
         "to": "scripts/search.py"
+      },
+      "research-workflow/skill/scripts/selftest.py": {
+        "sha256": "96062b34bc5c9fb8f421cf5488c9f5401fb1508af67d10c004d2be25e8cfd84e",
+        "to": "scripts/selftest.py"
       },
       "research-workflow/skill/scripts/selftest_data/facts_example_i5_gtx1660.json": {
         "sha256": "53e4d3e850b7ee2158c292779205834b13336cb364da77715371664b9a69dd1c",
@@ -407,7 +421,7 @@
         "to": "templates/schemas/paper_meta.schema.json"
       },
       "research-workflow/skill/templates/schemas/project.schema.json": {
-        "sha256": "f9387f30b74de84205a1c41fea7b4a978b61563c1ef0145e7340511a8dc30d8c",
+        "sha256": "493d57c58449728d799587f92f6e1988bc5936c986b9a3184378bedf98138f71",
         "to": "templates/schemas/project.schema.json"
       },
       "research-workflow/skill/templates/schemas/register.schema.json": {
@@ -452,24 +466,26 @@
       }
     },
     "history": [
-      1
+      1,
+      2
     ],
-    "notes": "first signed release",
-    "ref": "2f909a7390342cb317fb9122732146da1e0d0282",
-    "version": 1
+    "notes": "update",
+    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
+    "version": 2
   },
   "usage-gate": {
     "files": {
       "usage-gate/gate.py": {
-        "sha256": "38b07d63105f61d60d078300bae573794fa91349d7155c8f9af0e288020457b2",
+        "sha256": "751ba770aac53734a1e15a775f695e9abca92eef23d053d331fc01cfc201172d",
         "to": "gate.py"
       }
     },
     "history": [
-      1
+      1,
+      2
     ],
-    "notes": "first signed release",
-    "ref": "2f909a7390342cb317fb9122732146da1e0d0282",
-    "version": 1
+    "notes": "update",
+    "ref": "68c86d5eac5c02098390aa0795fbe65720de26aa",
+    "version": 2
   }
 }
