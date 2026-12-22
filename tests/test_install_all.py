@@ -106,6 +106,33 @@ class DryRunAndSkipTests(InstallAllCase):
         code, out = self.run_main("--dry-run", "--skip", "research-workflow")
         self.assertNotIn("warning: research-workflow", out)
 
+    def test_report_runs_every_check_and_hands_the_steps_to_kitshare(self):
+        """--report runs each check, marks a failing one, and passes all steps to `kitshare install-report`."""
+        seen = {}
+
+        def fake_step(name, command, cwd):
+            return {"name": name, "ok": "orchestrate" not in name, "detail": "out of " + name}
+
+        def fake_run(command):
+            seen["command"] = command
+            seen["steps"] = json.loads(Path(command[-1]).read_text())
+            return 0, "report posted\n"
+
+        with mock.patch.object(install_all, "run_report_step", side_effect=fake_step), \
+                mock.patch.object(install_all, "run_command", side_effect=fake_run):
+            code, out = self.run_main("--report", "--quick")
+        self.assertEqual(code, 1)  # one step failed
+        self.assertEqual(seen["command"][-3:-1], ["install-report", "--steps"])
+        names = [step["name"] for step in seen["steps"]]
+        self.assertEqual(names[0], "hooks in settings.json")
+        self.assertIn("live self-test (hooks in a real session)", names)
+        self.assertNotIn("tests: handoff", names)  # --quick leaves the long suites out
+        self.assertIn("FAIL  tests: orchestrate", out)
+        self.assertIn("FAIL", out)
+        self.assertIn("failed: ", out)
+        self.assertIn("never push it", out)
+        self.assertFalse(Path(seen["command"][-1]).exists())  # the temporary steps file is removed
+
     def test_skip_leaves_kits_out(self):
         code, out = self.run_main("--dry-run", "--skip", "usage-gate,research-workflow")
         self.assertEqual(code, 0, out)

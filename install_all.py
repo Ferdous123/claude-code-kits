@@ -13,10 +13,12 @@ that installer's output. It uses no network. Standard library only.
 """
 import argparse
 import filecmp
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -238,6 +240,100 @@ def ending(kits):
     return lines
 
 
+# ---------------------------------------------------------------- report: check this machine, tell GitHub
+
+REPORT_STEP_TIMEOUT_S = 1800
+REPORT_DETAIL_LINES = 40
+
+
+def report_commands(quick):
+    """(name, command, cwd) for every check of --report, in order. Commands use this Python."""
+    python = sys.executable or "python3"
+    claude = Path.home() / ".claude"
+    hk = str(claude / "skills" / "handoff" / "hk.py")
+    orc = str(claude / "skills" / "orchestrate" / "orc.py")
+    steps = [
+        ("handoff version", [python, hk, "version"], REPO),
+        ("orchestrate version", [python, orc, "version"], REPO),
+        ("handoff doctor", [python, hk, "doctor"], REPO),
+        ("tests: shared code", [python, "-m", "unittest", "discover", "-s", "tests", "-p", "test_kitshare.py"], REPO),
+        ("tests: orchestrate", [python, "-m", "unittest", "discover", "-s", "orchestrate/tests"], REPO),
+        ("tests: research-workflow", [python, "research-workflow/skill/scripts/selftest.py"], REPO),
+    ]
+    if not quick:
+        steps += [
+            ("tests: usage-gate", [python, "-m", "unittest", "tests/test_gate.py"], REPO / "usage-gate"),
+            ("tests: handoff", [python, "-m", "unittest", "discover", "-s", "tests", "-p", "test_hk*.py"], REPO),
+        ]
+    steps.append(("live self-test (hooks in a real session)", [python, hk, "selftest"], REPO))
+    if is_git_checkout():
+        steps.append(("changes made to the kit on this machine", ["git", "-C", str(REPO), "diff", "--stat", "-p"], REPO))
+    return steps
+
+
+def run_report_step(name, command, cwd):
+    """Run one check. Returns {"name", "ok", "detail"}; detail is the last lines of its output."""
+    try:
+        done = subprocess.run(command, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=REPORT_STEP_TIMEOUT_S)
+        text = done.stdout.decode("utf-8", "replace")
+        ok = done.returncode == 0
+    except subprocess.TimeoutExpired:
+        text, ok = "timed out after {} s".format(REPORT_STEP_TIMEOUT_S), False
+    except OSError as error:
+        text, ok = "could not start: {}".format(type(error).__name__), False
+    lines = text.rstrip().splitlines()
+    return {"name": name, "ok": ok, "detail": "\n".join(lines[-REPORT_DETAIL_LINES:])}
+
+
+def hooks_step():
+    """Which of the kits' hook entries are in the user's settings.json."""
+    path = Path.home() / ".claude" / "settings.json"
+    try:
+        hooks = json.dumps(json.loads(path.read_text(encoding="utf-8")).get("hooks", {}))
+    except (OSError, ValueError):
+        return {"name": "hooks in settings.json", "ok": False, "detail": "settings.json missing or not JSON"}
+    marks = ["hook-read", "hook-anchor", "hook-start", "hook-spawn", "hook-session"]
+    lines = ["{}: {}".format(mark, "present" if mark in hooks else "MISSING") for mark in marks]
+    return {"name": "hooks in settings.json", "ok": all(mark in hooks for mark in marks),
+            "detail": "\n".join(lines)}
+
+
+def report(quick):
+    """Run every check, print one line per step, and post the result as one GitHub issue through the
+    installed kitshare (masked there). Exit code 0 only when every step passed and the report was sent."""
+    steps = [hooks_step()]
+    for name, command, cwd in report_commands(quick):
+        print("checking: " + name, flush=True)
+        steps.append(run_report_step(name, command, cwd))
+    # The last step lists local changes: it is information, never a failure.
+    if steps[-1]["name"].startswith("changes made"):
+        steps[-1]["ok"] = True
+    for step in steps:
+        print("{}  {}".format("ok  " if step["ok"] else "FAIL", step["name"]))
+    kitshare_script = Path.home() / ".claude" / "skills" / "handoff" / "kitshare.py"
+    if not kitshare_script.is_file():
+        kitshare_script = REPO / "common" / "kitshare.py"
+    handle, name = tempfile.mkstemp(suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(steps, out)
+        code, output = run_command([sys.executable or "python3", str(kitshare_script), "install-report",
+                                    "--steps", name])
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+    print(output.rstrip())
+    failed = [step["name"] for step in steps if not step["ok"]]
+    if failed:
+        print("failed: " + "; ".join(failed))
+        print("Fix the smallest thing in this checkout that makes the step pass, run install_all.py again,"
+              " then --report again. The fix is sent with the report; never push it.")
+    return 0 if code == 0 and not failed else 1
+
+
 def parse_skip(text):
     names = [name.strip() for name in (text or "").split(",") if name.strip()]
     unknown = [name for name in names if name not in KITS]
@@ -250,9 +346,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Install every kit in this repository.")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     parser.add_argument("--skip", default="", help="comma-separated kits to leave out: " + ",".join(KITS))
+    parser.add_argument("--report", action="store_true",
+                        help="after install and setup: run every check on this machine and post the"
+                             " result to the kits' GitHub repository as one issue")
+    parser.add_argument("--quick", action="store_true",
+                        help="with --report: leave out the two long test suites (about 15 minutes)")
     parser.add_argument("--allow-stale", action="store_true",
                         help="install although this checkout is behind its upstream branch")
     args = parser.parse_args(argv)
+    if args.report:
+        return report(args.quick)
     try:
         skip = parse_skip(args.skip)
     except ValueError as error:
