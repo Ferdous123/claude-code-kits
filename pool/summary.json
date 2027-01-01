@@ -2,19 +2,19 @@
   "handoff": {
     "14": {
       "authors": 1,
-      "installs": 1,
+      "installs": 2,
       "medians": {
-        "boot_chars": 11775,
-        "budget_level": 3,
+        "boot_chars": 10890,
+        "budget_level": 0,
         "check_runs": 9,
         "check_seconds": 19.5,
         "coldstart_asked": 8,
         "coldstart_right": 8,
-        "fetched": 1,
+        "fetched": 0,
         "first_fail_count": 1,
-        "handoff_chars": 11976,
-        "handoffs_total": 7,
-        "learned_active": 3,
+        "handoff_chars": 11902,
+        "handoffs_total": 6,
+        "learned_active": 2,
         "learned_retired": 0,
         "miss_had_to_ask_owner": 0,
         "miss_missing_rule": 0,
@@ -23,12 +23,12 @@
         "miss_wrong_fact": 0,
         "miss_wrong_next": 0,
         "misses": 0,
-        "offmap": 10,
+        "offmap": 0,
         "session_tokens": 1242044.5,
         "tasks_changed": 7,
-        "tune_applied": 1,
-        "tune_proposed": 12,
-        "unused_when": 22,
+        "tune_applied": 0,
+        "tune_proposed": 0,
+        "unused_when": 15,
         "unverifiable": 0
       },
       "rates": {
@@ -37,7 +37,7 @@
         "coldstart_model=strongest": 0.0,
         "hooks": 1.0
       },
-      "rows": 3
+      "rows": 5
     }
   },
   "orchestrate": {
